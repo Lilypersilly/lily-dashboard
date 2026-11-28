@@ -12,8 +12,11 @@ assets/css/*
 !assets/css/tonal.css
 
 # Local / custom modules (only keep the 15 official modules tracked)
-modules/*.rs
-modules/*.txt
+modules/*
+!modules/example/
+!modules/example/**
+!modules/system/
+!modules/system/**
 !modules/calendar.rs
 !modules/clipboard.rs
 !modules/drive.rs
@@ -25,7 +28,6 @@ modules/*.txt
 !modules/plans.rs
 !modules/scicalc.rs
 !modules/services.rs
-!modules/system.rs
 !modules/tasks.rs
 !modules/timers.rs
 !modules/usb_drives.rs

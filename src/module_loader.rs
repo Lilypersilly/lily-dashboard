@@ -2,9 +2,9 @@
 //! and `src/modules_gen.rs` code generator.
 //!
 //! When the user clicks **Reload Dashboard**:
-//! 1. Scans `<repo>/modules/*.rs`.
-//! 2. Computes SHA-256 of every `.rs` file and compares against `OFFICIAL_MODULE_HASHES`
-//!    and `~/.config/lily-dashboard/trusted_modules.json`.
+//! 1. Scans `<repo>/modules/*.rs` and `<repo>/modules/<name>/mod.rs` folder modules.
+//! 2. Computes SHA-256 of every `.rs` file (or recursive `.rs` tree for folder modules) and
+//!    compares against `OFFICIAL_MODULE_HASHES` and `~/.config/lily-dashboard/trusted_modules.json`.
 //! 3. If any untrusted or modified third-party module is found, the caller presents a
 //!    confirmation dialog requiring the user to type `I am not an idiot.` before compiling.
 //! 4. Once trusted, generates `src/modules_gen.rs`, merges `// Dashpendencies:` into the
@@ -45,7 +45,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ("plans.rs", "48caab6f214a96d8745a09e723f029089e4085fcf0dee4cb189d210385c7e3be"),
     ("scicalc.rs", "19fbcb7574e64ec0909b68e9b6d672415dd02ce83f4589f5ab7abb14c18657b1"),
     ("services.rs", "a9a65ca8e7a2084bf3e9f8cd534495ba23d872e7bab4e43128b6d0e0486173c9"),
-    ("system.rs", "8b82668a88f23ea37bae3f4364b8edf204ed5b0c34f87e0de25f44571fef635c"),
+    ("system/mod.rs", "9a847f6cf3e4fbbbdb53fa7bb86ecf646716d2b02d0d451b9b6db146613d5166"),
     ("tasks.rs", "f5b54095008b3c3038995680c70273108d05a23c5347632412a6e7770903f380"),
     ("timers.rs", "ef1e566458af60f8c016a9a8801469d0888c2f2a617544d55c4bcb274ee8a6cc"),
     ("usb_drives.rs", "679b70a0497d139c7eaa79906c350efd4484569849899cafc76461bef1921d3c"),
@@ -119,6 +119,54 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         out.push_str(&format!("{:02x}", b));
     }
     out
+}
+
+fn collect_rs_files_sorted(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_rs_files_sorted(root, &path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+pub fn hash_module_dir(dir: &Path) -> std::io::Result<String> {
+    let mut files = Vec::new();
+    collect_rs_files_sorted(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (rel, full_path) in files {
+        let bytes = fs::read(&full_path)?;
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&bytes);
+        hasher.update(b"\0");
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{:02x}", b));
+    }
+    Ok(out)
 }
 
 fn sanitize_ident(stem: &str) -> String {
@@ -218,68 +266,66 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
         .unwrap_or(false);
     let mut modules = Vec::new();
 
-    if let Ok(rd) = fs::read_dir(&mod_dir) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let Some(file_name) = path.file_name().map(|s| s.to_string_lossy().to_string()) else {
+    let parse_module_meta = |entry_content: &str,
+                             stem: &str,
+                             extra_sources: &[String]|
+     -> (String, String, String, bool, bool, bool, Vec<(String, String)>) {
+        let mut id = sanitize_ident(stem);
+        let mut title = title_case(stem);
+        let mut lifecycle = "stateful".to_string();
+        let mut has_init = false;
+        let mut has_shutdown = false;
+        let mut has_visibility = false;
+        let mut dashpendencies = Vec::new();
+
+        // Only scan top 40 lines for metadata header comments
+        for line in entry_content.lines().take(40) {
+            let t = line.trim();
+            let Some(comment) = t.strip_prefix("//") else {
                 continue;
             };
-            if file_name.starts_with('.') || file_name == "mod.rs" {
-                continue;
+            let c = comment.trim();
+            if let Some(v) = c.strip_prefix("@dash-id:") {
+                let s = v.trim();
+                if !s.is_empty() {
+                    id = s.to_string();
+                }
+            } else if let Some(v) = c.strip_prefix("@dash-title:") {
+                let s = v.trim();
+                if !s.is_empty() {
+                    title = s.to_string();
+                }
+            } else if let Some(v) = c.strip_prefix("@dash-lifecycle:") {
+                let s = v.trim().to_lowercase();
+                if matches!(s.as_str(), "stateless" | "stateful" | "visible_only") {
+                    lifecycle = s;
+                }
+            } else if let Some(v) = c.strip_prefix("@dash-hooks:") {
+                for h in v.split(',').map(|x| x.trim().to_lowercase()) {
+                    match h.as_str() {
+                        "init" => has_init = true,
+                        "shutdown" => has_shutdown = true,
+                        "visibility" => has_visibility = true,
+                        _ => {}
+                    }
+                }
+            } else if let Some(v) = c
+                .strip_prefix("Dashpendencies:")
+                .or_else(|| c.strip_prefix("dashpendencies:"))
+                .or_else(|| c.strip_prefix("@dash-deps:"))
+            {
+                dashpendencies.extend(parse_dashpendencies_line(v));
             }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let sha256 = sha256_hex(&bytes);
-            let content = String::from_utf8_lossy(&bytes);
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "mod".to_string());
+        }
 
-            let mut id = sanitize_ident(&stem);
-            let mut title = title_case(&stem);
-            let mut lifecycle = "stateful".to_string();
-            let mut has_init = false;
-            let mut has_shutdown = false;
-            let mut has_visibility = false;
-            let mut dashpendencies = Vec::new();
-
-            // Only scan top 40 lines for metadata header comments
-            for line in content.lines().take(40) {
+        for extra in extra_sources {
+            for line in extra.lines().take(40) {
                 let t = line.trim();
                 let Some(comment) = t.strip_prefix("//") else {
                     continue;
                 };
                 let c = comment.trim();
-                if let Some(v) = c.strip_prefix("@dash-id:") {
-                    let s = v.trim();
-                    if !s.is_empty() {
-                        id = s.to_string();
-                    }
-                } else if let Some(v) = c.strip_prefix("@dash-title:") {
-                    let s = v.trim();
-                    if !s.is_empty() {
-                        title = s.to_string();
-                    }
-                } else if let Some(v) = c.strip_prefix("@dash-lifecycle:") {
-                    let s = v.trim().to_lowercase();
-                    if matches!(s.as_str(), "stateless" | "stateful" | "visible_only") {
-                        lifecycle = s;
-                    }
-                } else if let Some(v) = c.strip_prefix("@dash-hooks:") {
-                    for h in v.split(',').map(|x| x.trim().to_lowercase()) {
-                        match h.as_str() {
-                            "init" => has_init = true,
-                            "shutdown" => has_shutdown = true,
-                            "visibility" => has_visibility = true,
-                            _ => {}
-                        }
-                    }
-                } else if let Some(v) = c
+                if let Some(v) = c
                     .strip_prefix("Dashpendencies:")
                     .or_else(|| c.strip_prefix("dashpendencies:"))
                     .or_else(|| c.strip_prefix("@dash-deps:"))
@@ -287,6 +333,69 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
                     dashpendencies.extend(parse_dashpendencies_line(v));
                 }
             }
+        }
+
+        (
+            id,
+            title,
+            lifecycle,
+            has_init,
+            has_shutdown,
+            has_visibility,
+            dashpendencies,
+        )
+    };
+
+    if let Ok(rd) = fs::read_dir(&mod_dir) {
+        let mut dir_mods: Vec<(String, PathBuf)> = Vec::new();
+        let mut file_mods: Vec<(String, PathBuf)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                if name != "example" && path.join("mod.rs").is_file() {
+                    dir_mods.push((name, path));
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") && name != "mod.rs" {
+                file_mods.push((name, path));
+            }
+        }
+
+        let mut seen_idents = std::collections::HashSet::new();
+
+        for (dir_name, dir_path) in dir_mods {
+            let entry_path = dir_path.join("mod.rs");
+            let Ok(entry_bytes) = fs::read(&entry_path) else {
+                continue;
+            };
+            let Ok(sha256) = hash_module_dir(&dir_path) else {
+                continue;
+            };
+            let mod_ident = sanitize_ident(&dir_name);
+            if !seen_idents.insert(mod_ident.clone()) {
+                continue;
+            }
+
+            let mut rs_files = Vec::new();
+            let _ = collect_rs_files_sorted(&dir_path, &dir_path, &mut rs_files);
+            let mut extra_sources = Vec::new();
+            for (rel, full) in rs_files {
+                if rel != "mod.rs" {
+                    if let Ok(b) = fs::read(&full) {
+                        extra_sources.push(String::from_utf8_lossy(&b).to_string());
+                    }
+                }
+            }
+
+            let content = String::from_utf8_lossy(&entry_bytes);
+            let (id, title, lifecycle, has_init, has_shutdown, has_visibility, dashpendencies) =
+                parse_module_meta(&content, &dir_name, &extra_sources);
+            let file_name = format!("{}/mod.rs", dir_name);
 
             let is_official = OFFICIAL_MODULE_HASHES
                 .iter()
@@ -299,7 +408,49 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
 
             modules.push(ScannedModule {
                 file_name,
-                mod_ident: sanitize_ident(&stem),
+                mod_ident,
+                id,
+                title,
+                lifecycle,
+                has_init,
+                has_shutdown,
+                has_visibility,
+                dashpendencies,
+                sha256,
+                is_official,
+                is_trusted,
+            });
+        }
+
+        for (file_name, path) in file_mods {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "mod".to_string());
+            let mod_ident = sanitize_ident(&stem);
+            if !seen_idents.insert(mod_ident.clone()) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let sha256 = sha256_hex(&bytes);
+            let content = String::from_utf8_lossy(&bytes);
+            let (id, title, lifecycle, has_init, has_shutdown, has_visibility, dashpendencies) =
+                parse_module_meta(&content, &stem, &[]);
+
+            let is_official = OFFICIAL_MODULE_HASHES
+                .iter()
+                .any(|&(f, h)| f == file_name && h == sha256);
+            let is_user_trusted = trusted_map
+                .get(&file_name)
+                .map(|h| h == &sha256)
+                .unwrap_or(false);
+            let is_trusted = trust_all || is_official || is_user_trusted;
+
+            modules.push(ScannedModule {
+                file_name,
+                mod_ident,
                 id,
                 title,
                 lifecycle,
@@ -334,8 +485,8 @@ pub fn sync_modules_to_repo(
 
     // 1. Generate src/modules_gen.rs
     let mut gen = String::from(
-        "// AUTO-GENERATED by lily-dashboard module loader from `modules/*.rs`.\n\
-         // Do not edit by hand — drop `.rs` files in `modules/` and press Reload Dashboard.\n\n\
+        "// AUTO-GENERATED by lily-dashboard module loader from `modules/*.rs` & `modules/<name>/mod.rs`.\n\
+         // Do not edit by hand — drop `.rs` files or `<name>/mod.rs` folders in `modules/` and press Reload Dashboard.\n\n\
          use crate::module_api::{ModuleDescriptor, ModuleLifecycle};\n\n",
     );
 
@@ -427,5 +578,28 @@ pub fn restore_backup(repo_path: &Path, backup: &SyncBackup) {
     let gen_path = repo_path.join("src").join("modules_gen.rs");
     if let Some(ref prev) = backup.modules_gen_rs {
         let _ = fs::write(&gen_path, prev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_system_folder_module_is_scanned_and_trusted() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let res = scan_modules(repo);
+        assert!(
+            !res.modules.iter().any(|m| m.id == "example"),
+            "modules/example should not be loaded as an active module"
+        );
+        let sys = res
+            .modules
+            .iter()
+            .find(|m| m.id == "system")
+            .expect("system folder module should be scanned");
+        assert_eq!(sys.file_name, "system/mod.rs");
+        assert!(sys.is_official, "system/mod.rs hash must match OFFICIAL_MODULE_HASHES (got {})", sys.sha256);
+        assert!(sys.is_trusted, "official system module should be trusted");
     }
 }

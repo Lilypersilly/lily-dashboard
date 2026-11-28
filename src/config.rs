@@ -333,6 +333,8 @@ pub struct HyprlandConfig {
     pub active_border_color2: String,
     /// Hyprland active border gradient angle in degrees (0..=360)
     pub active_border_angle: i32,
+    /// Per-monitor Hyprland scale overrides (connector name -> scale factor)
+    pub monitor_scales: HashMap<String, f64>,
 }
 
 impl Default for HyprlandConfig {
@@ -357,6 +359,7 @@ impl Default for HyprlandConfig {
             active_border_color1: "accent".to_string(),
             active_border_color2: "accent2".to_string(),
             active_border_angle: 45,
+            monitor_scales: HashMap::new(),
         }
     }
 }
@@ -1518,6 +1521,18 @@ pub fn apply_hyprland_settings(h: &HyprlandConfig) {
             .args(["--batch", &batch.join(" ; ")])
             .spawn();
     }
+
+    if !h.monitor_scales.is_empty() {
+        let connected = list_hypr_monitors();
+        for (mon_name, &scale) in &h.monitor_scales {
+            if connected.iter().any(|m| m.name == *mon_name)
+                && scale.is_finite()
+                && (0.5..=3.0).contains(&scale)
+            {
+                hypr_set_monitor_scale(mon_name, scale);
+            }
+        }
+    }
 }
 
 /// Executes a modular power action ("shutdown", "reboot", "logout", "suspend", "lock").
@@ -1627,21 +1642,126 @@ pub fn list_installed_fonts() -> Vec<String> {
     fonts
 }
 
-/// Lists connected Hyprland monitor connector names (e.g. `["DP-3", "DVI-D-1"]`).
-pub fn list_connected_monitors() -> Vec<String> {
-    let mut out_names = Vec::new();
+#[derive(Clone, Debug)]
+pub struct HyprMonitorDetail {
+    pub name: String,
+    pub width: i64,
+    pub height: i64,
+    pub refresh: f64,
+    pub x: i64,
+    pub y: i64,
+    pub scale: f64,
+    pub transform: i64,
+    pub workspace: String,
+    pub focused: bool,
+}
+
+pub fn list_hypr_monitors() -> Vec<HyprMonitorDetail> {
+    let mut monitors = Vec::new();
     if let Ok(output) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
         if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
             if let Some(arr) = json.as_array() {
                 for m in arr {
-                    if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
-                        out_names.push(name.to_string());
-                    }
+                    let name = m
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Monitor")
+                        .to_string();
+                    let width = m.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let height = m.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let refresh = m
+                        .get("refreshRate")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(60.0);
+                    let x = m.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let y = m.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let scale = m.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                    let transform = m.get("transform").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let workspace = m
+                        .get("activeWorkspace")
+                        .and_then(|w| w.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let focused = m.get("focused").and_then(|v| v.as_bool()).unwrap_or(false);
+                    monitors.push(HyprMonitorDetail {
+                        name,
+                        width,
+                        height,
+                        refresh,
+                        x,
+                        y,
+                        scale,
+                        transform,
+                        workspace,
+                        focused,
+                    });
                 }
             }
         }
     }
-    out_names
+    monitors
+}
+
+fn format_scale_num(scale: f64) -> String {
+    let clamped = scale.clamp(0.5, 3.0);
+    let rounded = (clamped * 100.0).round() / 100.0;
+    let s = format!("{:.2}", rounded);
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() {
+        "1".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn hypr_set_monitor_scale(name: &str, scale: f64) {
+    let scale_str = format_scale_num(scale);
+    let monitors = list_hypr_monitors();
+    let found = monitors.into_iter().find(|m| m.name == name);
+
+    if is_hyprlua() {
+        let esc_name = name.replace('\\', "\\\\").replace('"', "\\\"");
+        let lua = if let Some(m) = found {
+            format!(
+                "hl.monitor({{ output = \"{}\", mode = \"{}x{}@{:.2}\", position = \"{}x{}\", scale = {}, transform = {} }})",
+                esc_name, m.width, m.height, m.refresh, m.x, m.y, scale_str, m.transform
+            )
+        } else {
+            format!(
+                "hl.monitor({{ output = \"{}\", mode = \"preferred\", position = \"auto\", scale = {} }})",
+                esc_name, scale_str
+            )
+        };
+        let _ = Command::new("hyprctl").args(["eval", &lua]).spawn();
+    } else {
+        let rule = if let Some(m) = found {
+            if m.transform != 0 {
+                format!(
+                    "{}, {}x{}@{:.2}, {}x{}, {}, transform, {}",
+                    name, m.width, m.height, m.refresh, m.x, m.y, scale_str, m.transform
+                )
+            } else {
+                format!(
+                    "{}, {}x{}@{:.2}, {}x{}, {}",
+                    name, m.width, m.height, m.refresh, m.x, m.y, scale_str
+                )
+            }
+        } else {
+            format!("{}, preferred, auto, {}", name, scale_str)
+        };
+        let _ = Command::new("hyprctl")
+            .args(["keyword", "monitor", &rule])
+            .spawn();
+    }
+}
+
+/// Lists connected Hyprland monitor connector names (e.g. `["DP-3", "DVI-D-1"]`).
+pub fn list_connected_monitors() -> Vec<String> {
+    list_hypr_monitors()
+        .into_iter()
+        .map(|m| m.name)
+        .collect()
 }
 
 // ==========================================

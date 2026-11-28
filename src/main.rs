@@ -528,7 +528,8 @@ fn init_theme() -> Rc<dyn Fn()> {
                 cfg.mono_font.trim().replace('\'', "")
             };
 
-            let fs_scale = cfg.font_scale.clamp(0.75, 1.35);
+            let metrics = current_dash_metrics(&cfg);
+            let fs_scale = (cfg.font_scale.clamp(0.75, 1.35) * metrics.ui_scale).clamp(0.72, 1.35);
             let sf = |base: f64| -> i32 { (base * fs_scale).round().max(8.0) as i32 };
             let fs_11 = sf(11.0);
             let fs_12 = sf(12.0);
@@ -538,13 +539,19 @@ fn init_theme() -> Rc<dyn Fn()> {
             let fs_16 = sf(16.0);
             let fs_19 = sf(19.0);
 
+            let sp = |px: f64| -> i32 { (px * metrics.ui_scale).round().max(1.0) as i32 };
+            let pad_nav_v = sp(6.0);
+            let pad_nav_h = sp(10.0);
+            let pad_fav_v = sp(6.0);
+            let pad_fav_h = sp(8.0);
+            let pad_row_v = sp(6.0);
+            let pad_row_h = sp(10.0);
+            let pad_pwr_v = sp(5.0);
+            let pwr_min_h = sp(28.0).max(20);
+
             let is_right = cfg.layout.side == "right";
             let anim_ms = cfg.layout.anim_duration_ms;
-            let trig_h = match cfg.layout.trigger_size.as_str() {
-                "small" => 72,
-                "large" => 140,
-                _ => 100,
-            };
+            let trig_h = metrics.trig_h;
             let dash_edge_css = if is_right {
                 format!("border-right: none; border-top-left-radius: {r_outer}px; border-bottom-left-radius: {r_outer}px;")
             } else {
@@ -556,7 +563,8 @@ fn init_theme() -> Rc<dyn Fn()> {
                 format!("border-left: none; border-top-right-radius: 100px; border-bottom-right-radius: 100px; min-height: {trig_h}px; transform: translateX(-36px);")
             };
             let closed_tx = if is_right { "415px" } else { "-415px" };
-            let panel_min_w = (cfg.layout.panel_width.clamp(340, 560) - 2).max(338);
+            let panel_min_w = (metrics.panel_w - 2).max(300);
+            let detail_min_w = metrics.detail_w;
 
             let sidebar_border_css = if is_right {
                 format!("border-left: 1px solid #{accent1}; border-right: none;")
@@ -579,7 +587,7 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .dash-box {{ background-color: {bg_main_glass}; border: 2px solid #{accent1}; {dash_edge_css} min-width: {panel_min_w}px; }}
                 .sidebar-column {{ background-color: {bg_recessed_glass}; {sidebar_border_css} }}
                 
-                .sidebar-nav-btn {{ background-color: transparent; border: none; border-radius: {r_md}px; padding: 6px 10px; margin: 1px 4px; box-shadow: none; transition: background-color 0.18s ease, color 0.18s ease; }}
+                .sidebar-nav-btn {{ background-color: transparent; border: none; border-radius: {r_md}px; padding: {pad_nav_v}px {pad_nav_h}px; margin: 1px 4px; box-shadow: none; transition: background-color 0.18s ease, color 0.18s ease; }}
                 .sidebar-nav-btn:hover {{ background-color: {accent1_15}; }}
                 .sidebar-nav-btn.selected {{ background-color: {fg_main_06}; }}
                 .sidebar-nav-btn label {{ color: #{fg_muted}; font-family: '{ui_font}', sans-serif; font-size: {fs_15}px; font-weight: bold; }}
@@ -595,7 +603,7 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .sidebar-folder-children .sidebar-nav-btn {{ padding: 5px 8px; margin: 1px 4px 1px 2px; }}
                 .sidebar-folder-children .sidebar-nav-btn label {{ font-size: {fs_14}px; }}
                 
-                .fav-item-btn, .music-item-album, .music-item-playlist {{ background-color: transparent; border: none; border-radius: {r_lg}px; padding: 6px 8px; transition: background-color 0.15s ease; box-shadow: none; }}
+                .fav-item-btn, .music-item-album, .music-item-playlist {{ background-color: transparent; border: none; border-radius: {r_lg}px; padding: {pad_fav_v}px {pad_fav_h}px; transition: background-color 0.15s ease; box-shadow: none; }}
                 .fav-item-btn:hover, .music-item-album:hover, .music-item-playlist:hover {{ background-color: {accent1_15}; }}
                 .fav-item-btn.pinned, .music-item-album.pinned, .music-item-playlist.pinned {{ background-color: #{selection}; border: none; }}
                 
@@ -629,7 +637,7 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .session-restore-btn:hover {{ background-color: {fg_main_15}; }}
                 .session-restore-lbl {{ color: #{accent2}; font-size: {fs_12}px; font-weight: bold; }}
 
-                .power-btn {{ background-color: {fg_main_08}; border: 1px solid transparent; border-radius: {r_md}px; padding: 5px 1px; min-width: 0; min-height: 28px; box-shadow: none; transition: background-color 0.16s ease; }}
+                .power-btn {{ background-color: {fg_main_08}; border: 1px solid transparent; border-radius: {r_md}px; padding: {pad_pwr_v}px 1px; min-width: 0; min-height: {pwr_min_h}px; box-shadow: none; transition: background-color 0.16s ease; }}
                 .power-btn:hover {{ background-color: {fg_main_15}; }}
                 .power-btn-lbl {{ color: #{accent2}; font-family: '{mono_font}', '{ui_font}', sans-serif; font-size: {fs_14}px; font-weight: bold; }}
                 .power-btn.active {{ background-color: {accent1_24}; }}
@@ -719,7 +727,7 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .fav-hide-btn {{ background-color: {fg_main_08}; border: none; border-radius: {r_sm}px; padding: 6px 12px; color: #{fg_main}; box-shadow: none; transition: background-color 0.15s ease; }}
                 .fav-hide-btn:hover {{ background-color: {fg_main_15}; }}
                 
-                .plan-detail-pane {{ background-color: {bg_main_glass}; {detail_border_css} min-width: 400px; }}
+                .plan-detail-pane {{ background-color: {bg_main_glass}; {detail_border_css} min-width: {detail_min_w}px; }}
                 .plan-divider {{ background-color: #{selection}; border-radius: 1px; }}
                 .plan-h1 {{ color: #{accent2}; font-weight: bold; font-size: {fs_19}px; }}
                 .plan-h2 {{ color: #{accent2}; font-weight: bold; font-size: {fs_16}px; }}
@@ -727,7 +735,7 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .plan-body {{ color: #{fg_main}; font-size: {fs_14}px; }}
                 .plan-subnote {{ color: #{accent2}; font-family: '{mono_font}', monospace; font-size: {fs_12}px; }}
                 .plan-checked-text {{ opacity: 0.55; text-decoration: line-through; }}
-                .plan-check-row {{ background-color: #{bg_recessed}; border: 1px solid #{selection}; border-radius: {r_md}px; padding: 6px 10px; }}
+                .plan-check-row {{ background-color: #{bg_recessed}; border: 1px solid #{selection}; border-radius: {r_md}px; padding: {pad_row_v}px {pad_row_h}px; }}
                 checkbutton.plan-checkbox > check {{ background-color: #{bg_pill}; border: 2px solid #{accent1}; border-radius: {r_chk}px; min-width: 18px; min-height: 18px; }}
                 checkbutton.plan-checkbox:checked > check {{ background-color: #{accent2}; border-color: #{accent2}; color: #{bg_main}; }}
                 
@@ -962,17 +970,125 @@ fn init_theme() -> Rc<dyn Fn()> {
     update_css
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DashMetrics {
+    ui_scale: f64,
+    panel_w: i32,
+    sidebar_w: i32,
+    stack_w: i32,
+    detail_w: i32,
+    win_w: i32,
+    margin_top: i32,
+    margin_bottom: i32,
+    trig_h: i32,
+}
+
+fn current_dash_metrics(cfg: &config::AppConfig) -> DashMetrics {
+    let (mon_w, mon_h) = ACTIVE_MON_LOGICAL_SIZE.with(|c| c.get());
+    let ui_scale = if mon_h > 0 && mon_h < 960 {
+        (mon_h as f64 / 960.0).clamp(0.78, 1.0)
+    } else {
+        1.0
+    };
+    let panel_w = ((cfg.layout.panel_width.clamp(340, 560) as f64) * ui_scale)
+        .round()
+        .clamp(310.0, 560.0) as i32;
+    let panel_w = panel_w.min((mon_w - TRIGGER_WIDTH - 16).max(300));
+    let sidebar_w = (126.0 * ui_scale).round().clamp(100.0, 126.0) as i32;
+    let stack_w = (panel_w - sidebar_w - 4).max(196);
+    let desired_detail = ((EXTENDED_PANE_WIDTH as f64) * ui_scale)
+        .round()
+        .clamp(280.0, EXTENDED_PANE_WIDTH as f64) as i32;
+    let max_detail = (mon_w - panel_w - TRIGGER_WIDTH - 8).max(240);
+    let detail_w = desired_detail.min(max_detail).max(240);
+    let win_w = (panel_w + detail_w + TRIGGER_WIDTH).min(mon_w.max(360));
+    let margin_top = if mon_h > 0 && mon_h < 900 { 4 } else { 8 };
+    let margin_bottom = if mon_h > 0 && mon_h < 900 { 6 } else { 12 };
+    let base_trig_h = match cfg.layout.trigger_size.as_str() {
+        "small" => 72,
+        "large" => 140,
+        _ => 100,
+    };
+    let trig_h = ((base_trig_h as f64) * ui_scale).round().clamp(56.0, 140.0) as i32;
+
+    DashMetrics {
+        ui_scale,
+        panel_w,
+        sidebar_w,
+        stack_w,
+        detail_w,
+        win_w,
+        margin_top,
+        margin_bottom,
+        trig_h,
+    }
+}
+
+fn set_active_monitor_logical_size(w: i32, h: i32) -> bool {
+    if w < 320 || h < 320 {
+        return false;
+    }
+    ACTIVE_MON_LOGICAL_SIZE.with(|c| {
+        let (pw, ph) = c.get();
+        if (w - pw).abs() > 2 || (h - ph).abs() > 2 {
+            c.set((w, h));
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn trigger_responsive_rescale() {
+    let theme_cb = THEME_RELOAD_GLOBAL.with(|slot| slot.borrow().clone());
+    if let Some(cb) = theme_cb {
+        cb();
+    }
+    let layout_cb = LAYOUT_REBUILD_GLOBAL.with(|slot| slot.borrow().clone());
+    if let Some(cb) = layout_cb {
+        cb();
+    }
+}
+
+fn sync_active_monitor_geometry_now() {
+    let applied = APPLIED_GDK_MON.with(|slot| slot.borrow().clone());
+    let Some(display) = gdk::Display::default() else { return };
+    let gdk_monitors = display.monitors();
+    for i in 0..gdk_monitors.n_items() {
+        if let Some(mon) = gdk_monitors.item(i).and_downcast::<gdk::Monitor>() {
+            let matches = if applied.is_empty() {
+                i == 0
+            } else {
+                mon.connector().map(|c| c == applied).unwrap_or(false)
+            };
+            if matches {
+                let g = mon.geometry();
+                if set_active_monitor_logical_size(g.width(), g.height()) {
+                    trigger_responsive_rescale();
+                }
+                break;
+            }
+        }
+    }
+}
+
 fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i32) {
     if let Some(surface) = window.surface() {
         let cfg = config::get();
+        let metrics = current_dash_metrics(&cfg);
         let is_right = cfg.layout.side == "right";
-        let trig_h = match cfg.layout.trigger_size.as_str() {
-            "small" => 72,
-            "large" => 140,
-            _ => 100,
+        let trig_h = metrics.trig_h;
+        let mon_h = ACTIVE_MON_LOGICAL_SIZE.with(|c| c.get().1);
+        let height = if window.height() > 0 {
+            window.height()
+        } else {
+            (mon_h - metrics.margin_top - metrics.margin_bottom).max(400)
         };
-        let height = window.height().max(1080);
-        let win_w = window.width().max(TOTAL_DASH_WIDTH + TRIGGER_WIDTH);
+        let win_w = if window.width() > 0 {
+            window.width()
+        } else {
+            metrics.win_w
+        };
         let region = if !is_open {
             let y = match cfg.layout.trigger_align.as_str() {
                 "top" => 16,
@@ -982,7 +1098,7 @@ fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i3
             let x = if is_right { (win_w - 10).max(0) } else { 0 };
             Region::create_rectangle(&RectangleInt::new(x, y, 10, trig_h + 12))
         } else {
-            let base_w = cfg.layout.panel_width.clamp(340, 560);
+            let base_w = metrics.panel_w;
             let w = if dash_width > 0 { dash_width } else { base_w };
             let total_w = w + TRIGGER_WIDTH;
             let x = if is_right { (win_w - total_w).max(0) } else { 0 };
@@ -995,6 +1111,10 @@ fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i3
 thread_local! {
     static FOCUSED_HYPR_MON: RefCell<String> = const { RefCell::new(String::new()) };
     static APPLIED_GDK_MON: RefCell<String> = const { RefCell::new(String::new()) };
+    static ACTIVE_MON_LOGICAL_SIZE: Cell<(i32, i32)> = const { Cell::new((1920, 1080)) };
+    static MONITOR_GEOM_HOOKED: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    static LAYOUT_REBUILD_GLOBAL: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static THEME_RELOAD_GLOBAL: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
 fn query_focused_monitor_fast() -> Option<String> {
@@ -1044,22 +1164,52 @@ fn move_to_monitor(window: &ApplicationWindow, target: Option<&str>) {
 
     let Some(target_name) = active_name else { return };
 
+    let Some(display) = gdk::Display::default() else { return };
+    let gdk_monitors = display.monitors();
+
     // Skip `window.set_monitor` when already bound to this connector — re-setting the same
     // monitor on a Wayland layer-shell surface triggers an unnecessary configure/repaint cycle!
     let already_applied = APPLIED_GDK_MON.with(|slot| *slot.borrow() == target_name);
     if already_applied {
+        for i in 0..gdk_monitors.n_items() {
+            if let Some(mon) = gdk_monitors.item(i).and_downcast::<gdk::Monitor>() {
+                if mon.connector().map(|c| c == target_name).unwrap_or(false) {
+                    let g = mon.geometry();
+                    if set_active_monitor_logical_size(g.width(), g.height()) {
+                        trigger_responsive_rescale();
+                    }
+                    break;
+                }
+            }
+        }
         return;
     }
-
-    let Some(display) = gdk::Display::default() else { return };
-    let gdk_monitors = display.monitors();
 
     for i in 0..gdk_monitors.n_items() {
         if let Some(mon) = gdk_monitors.item(i).and_downcast::<gdk::Monitor>() {
             if let Some(conn) = mon.connector() {
                 if conn == target_name {
+                    let conn_str = conn.to_string();
+                    let need_hook = MONITOR_GEOM_HOOKED.with(|set| set.borrow_mut().insert(conn_str.clone()));
+                    if need_hook {
+                        let hook_conn = conn_str.clone();
+                        mon.connect_geometry_notify(move |m| {
+                            let is_active = APPLIED_GDK_MON.with(|slot| *slot.borrow() == hook_conn);
+                            if is_active {
+                                let g = m.geometry();
+                                if set_active_monitor_logical_size(g.width(), g.height()) {
+                                    trigger_responsive_rescale();
+                                }
+                            }
+                        });
+                    }
                     APPLIED_GDK_MON.with(|slot| *slot.borrow_mut() = target_name);
+                    let g = mon.geometry();
+                    let changed = set_active_monitor_logical_size(g.width(), g.height());
                     window.set_monitor(&mon);
+                    if changed {
+                        trigger_responsive_rescale();
+                    }
                     break;
                 }
             }
@@ -1133,6 +1283,7 @@ fn build_ui(
 
     let stack = Stack::new();
     stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
     stack.set_size_request(288, -1);
     stack.set_hexpand(false);
     stack.set_vexpand(true);
@@ -1145,8 +1296,10 @@ fn build_ui(
 
     let sidebar_clamp = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::External) // <-- NEVER stretches parent!
-        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .overlay_scrolling(true)
         .propagate_natural_width(false)                // <-- Locks width strictly!
+        .propagate_natural_height(false)
         .min_content_width(126)
         .max_content_width(126)
         .width_request(126)
@@ -2448,6 +2601,7 @@ fn build_ui(
                         } else {
                             dash_for_mods.append(dp);
                         }
+                        dp.set_width_request(current_dash_metrics(&config::get()).detail_w);
                     }
                     handles_sync.borrow_mut().insert(active_id.to_string(), handle);
                 }
@@ -2472,8 +2626,10 @@ fn build_ui(
 
     let stack_clamp = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .overlay_scrolling(true)
         .propagate_natural_width(false)
+        .propagate_natural_height(false)
         .min_content_width(288)
         .max_content_width(288)
         .width_request(288)
@@ -2543,7 +2699,11 @@ fn build_ui(
         Rc::new(move || {
             let cfg = config::get();
             let lay = &cfg.layout;
+            let metrics = current_dash_metrics(&cfg);
             let is_right = lay.side == "right";
+
+            win_l.set_margin(Edge::Top, metrics.margin_top);
+            win_l.set_margin(Edge::Bottom, metrics.margin_bottom);
 
             // 1. Anchor & mirror entire layout (trigger + detail panes + sidebar column!)
             win_l.set_anchor(Edge::Left, !is_right);
@@ -2586,16 +2746,22 @@ fn build_ui(
             tw_l.set_margin_top(if lay.trigger_align == "top" { 16 } else { 0 });
             tw_l.set_margin_bottom(if lay.trigger_align == "bottom" { 16 } else { 0 });
 
-            // 3. Panel width
-            let pw = lay.panel_width.clamp(340, 560);
-            let stack_w = (pw - 112).max(220);
-            db_l.set_width_request(pw);
-            mc_l.set_width_request(pw - 2);
-            sc_l.set_min_content_width(stack_w);
-            sc_l.set_max_content_width(stack_w);
-            sc_l.set_width_request(stack_w);
-            stk_l.set_size_request(stack_w, -1);
-            win_l.set_size_request((pw + 456).max(TOTAL_DASH_WIDTH) + TRIGGER_WIDTH, -1);
+            // 3. Responsive Panel & Detail Widths
+            sbc_l.set_min_content_width(metrics.sidebar_w);
+            sbc_l.set_max_content_width(metrics.sidebar_w);
+            sbc_l.set_width_request(metrics.sidebar_w);
+            db_l.set_width_request(metrics.panel_w);
+            mc_l.set_width_request(metrics.panel_w - 2);
+            sc_l.set_min_content_width(metrics.stack_w);
+            sc_l.set_max_content_width(metrics.stack_w);
+            sc_l.set_width_request(metrics.stack_w);
+            stk_l.set_size_request(metrics.stack_w, -1);
+            for h in handles_l.borrow().values() {
+                if let Some(ref dp) = h.detail_pane {
+                    dp.set_width_request(metrics.detail_w);
+                }
+            }
+            win_l.set_size_request(metrics.win_w, -1);
 
             // 4. Chrome toggles & Vim mode indicator
             ws_w.set_visible(lay.chrome.show_top_bar);
@@ -2615,6 +2781,8 @@ fn build_ui(
         })
     };
     *layout_rebuild_slot.borrow_mut() = Some(apply_layout_and_chrome.clone());
+    LAYOUT_REBUILD_GLOBAL.with(|slot| *slot.borrow_mut() = Some(apply_layout_and_chrome.clone()));
+    THEME_RELOAD_GLOBAL.with(|slot| *slot.borrow_mut() = Some(reload_theme.clone()));
 
     {
         let vb_f = vim_mode_badge.clone();
@@ -2992,12 +3160,21 @@ fn build_ui(
     {
         let geom_realize = schedule_geometry_sync.clone();
         window.connect_realize(move |win| {
+            sync_active_monitor_geometry_now();
             geom_realize();
             if let Some(surface) = win.surface() {
                 let g_w = geom_realize.clone();
                 surface.connect_width_notify(move |_| g_w());
                 let g_h = geom_realize.clone();
-                surface.connect_height_notify(move |_| g_h());
+                surface.connect_height_notify(move |_| {
+                    sync_active_monitor_geometry_now();
+                    g_h();
+                });
+                let g_s = geom_realize.clone();
+                surface.connect_scale_factor_notify(move |_| {
+                    sync_active_monitor_geometry_now();
+                    g_s();
+                });
             }
         });
     }
@@ -3006,6 +3183,7 @@ fn build_ui(
     enum HyprIpcEvent {
         Monitor(String),
         ExternalFocus,
+        MonitorsChanged,
     }
     let (tx_ipc, rx_ipc) = std::sync::mpsc::channel::<HyprIpcEvent>();
 
@@ -3022,6 +3200,11 @@ fn build_ui(
                         if let Some((mon_name, _)) = rest.split_once(',') {
                             let _ = tx_ipc.send(HyprIpcEvent::Monitor(mon_name.to_string()));
                         }
+                    } else if line.starts_with("monitoradded>>")
+                        || line.starts_with("monitorremoved>>")
+                        || line.starts_with("configreloaded>>")
+                    {
+                        let _ = tx_ipc.send(HyprIpcEvent::MonitorsChanged);
                     } else if line.starts_with("activewindowv2>>")
                         || line.starts_with("workspace>>")
                         || line.starts_with("openwindow>>")
@@ -3041,15 +3224,29 @@ fn build_ui(
     glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
         let mut latest_mon: Option<String> = None;
         let mut yield_focus = false;
+        let mut mons_changed = false;
         while let Ok(ev) = rx_ipc.try_recv() {
             match ev {
                 HyprIpcEvent::Monitor(mon) => latest_mon = Some(mon),
                 HyprIpcEvent::ExternalFocus => yield_focus = true,
+                HyprIpcEvent::MonitorsChanged => mons_changed = true,
             }
         }
 
         if yield_focus && open_focus.get() {
             win_focus.set_keyboard_mode(KeyboardMode::OnDemand);
+        }
+
+        if mons_changed {
+            APPLIED_GDK_MON.with(|slot| slot.borrow_mut().clear());
+            move_to_monitor(&win_focus, None);
+            let win_region = win_focus.clone();
+            let o = open_focus.get();
+            let db_w = dash_box_ipc.width();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+                sync_active_monitor_geometry_now();
+                update_input_region(&win_region, o, db_w);
+            });
         }
 
         if let Some(mon_name) = latest_mon {
@@ -3060,6 +3257,7 @@ fn build_ui(
             let db_w = dash_box_ipc.width();
 
             glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+                sync_active_monitor_geometry_now();
                 update_input_region(&win_region, o, db_w);
             });
         }
