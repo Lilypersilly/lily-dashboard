@@ -117,7 +117,9 @@ impl ModuleStorage {
         }
         let tmp = parent.join(format!(
             ".{}.{}.{}.tmp",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("module"),
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("module"),
             std::process::id(),
             self.state.borrow().generation
         ));
@@ -200,7 +202,10 @@ pub enum DashboardEvent {
     LockerLocked,
     DrawerToggled(bool),
     StyleReloaded,
-    Custom { name: String, payload: serde_json::Value },
+    Custom {
+        name: String,
+        payload: serde_json::Value,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,7 +219,9 @@ impl EventFilter {
     fn matches(&self, event: &DashboardEvent) -> bool {
         match self {
             Self::Any => true,
-            Self::Custom(name) => matches!(event, DashboardEvent::Custom { name: event_name, .. } if name == event_name),
+            Self::Custom(name) => {
+                matches!(event, DashboardEvent::Custom { name: event_name, .. } if name == event_name)
+            }
             Self::Core(name) => match (name, event) {
                 ("theme_changed", DashboardEvent::ThemeChanged)
                 | ("wallpaper_changed", DashboardEvent::WallpaperChanged)
