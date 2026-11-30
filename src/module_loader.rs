@@ -321,7 +321,6 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
         bool,
         bool,
         bool,
-        bool,
         Vec<(String, String)>,
     ) {
         let mut id = sanitize_ident(stem);
