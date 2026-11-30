@@ -448,11 +448,7 @@ mod module_api_tests {
             }
         });
 
-        events.publish_custom(
-            "pomodoro",
-            "finished",
-            serde_json::json!({"cycles": 4}),
-        );
+        events.publish_custom("pomodoro", "finished", serde_json::json!({"cycles": 4}));
         assert_eq!(
             observed.borrow().as_ref(),
             Some(&(
