@@ -51,7 +51,7 @@ pub struct ModuleContext {
     pub switch_tab: Rc<dyn Fn(&str)>,
     pub play_sound: Rc<dyn Fn(&str)>,
     pub events: Rc<RefCell<EventBus>>,
-    storage_registry: Rc<ModuleStorageRegistry>,
+    pub(crate) storage_registry: Rc<ModuleStorageRegistry>,
 }
 
 pub struct SystemSubTab {
