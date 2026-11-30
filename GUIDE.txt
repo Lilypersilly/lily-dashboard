@@ -61,7 +61,7 @@ but declaring them explicitly is recommended:
         - `visible_only` : Built lazily, with `on_show` / `on_hide` called
                            every time you enter or leave the tab.
 
-  // @dash-hooks: init, shutdown, visibility
+  // @dash-hooks: init, shutdown, visibility, drawer_state, drawer_state
       Optional comma-separated lifecycle functions exported by your module:
         - `init`       -> `pub fn init()`
                           Called once when Lily Dashboard starts.
@@ -70,6 +70,19 @@ but declaring them explicitly is recommended:
         - `visibility` -> `pub fn set_enabled(enabled: bool)`
                           Called when the user loads/unloads your tab in
                           Settings -> Sidebar Tabs.
+        - `drawer_state` -> `pub fn on_drawer_state(open: bool)`
+                          Called whenever the dashboard drawer opens or closes.
+
+  // @dash-kind: overlay
+      Makes the module headless: it is initialized at startup but does not
+      occupy a sidebar tab or Stack slot. `@dash-headless: true` is an alias.
+        - `drawer_state` -> `pub fn on_drawer_state(open: bool)`
+                          Called when the dashboard drawer opens or closes.
+
+  // @dash-kind: overlay
+      Makes the module headless: it is initialized at startup but does not
+      occupy a sidebar tab or Stack slot. Use `@dash-headless: true` as an
+      alias. Overlay modules can use `drawer_state` and `visibility` hooks.
 
   // Dashpendencies: rand = "0.8", chrono = { version = "0.4", features = ["serde"] }
       Extra crates your module needs from crates.io. You can use multiple

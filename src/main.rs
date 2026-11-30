@@ -2565,7 +2565,10 @@ fn build_ui(
     // ==========================================
     // DYNAMIC MODULAR TAB REGISTRY (`modules/*.rs`)
     // ==========================================
-    let compiled_modules = modules_gen::all_modules();
+    let compiled_modules: Vec<_> = modules_gen::all_modules()
+        .into_iter()
+        .filter(|m| m.kind == module_api::ModuleKind::Tab)
+        .collect();
     let module_slots: Rc<std::collections::HashMap<String, Box>> = {
         let mut map = std::collections::HashMap::new();
         for desc in &compiled_modules {
@@ -2614,6 +2617,7 @@ fn build_ui(
                 stk_sw.set_visible_child_name(id);
             })
         },
+        play_sound: Rc::new(sounds::play_by_name),
         events: events.clone(),
         storage_registry,
     };
@@ -3202,6 +3206,11 @@ fn build_ui(
             events_toggle
                 .borrow()
                 .publish(module_api::DashboardEvent::DrawerToggled(true));
+            for module in modules_gen::all_modules() {
+                if let Some(callback) = module.on_drawer_state {
+                    callback(true);
+                }
+            }
             media_for_toggle.set_dashboard_open(true);
             stickies_for_toggle.set_dashboard_open(true);
 
@@ -3271,6 +3280,11 @@ fn build_ui(
             events_toggle
                 .borrow()
                 .publish(module_api::DashboardEvent::DrawerToggled(false));
+            for module in modules_gen::all_modules() {
+                if let Some(callback) = module.on_drawer_state {
+                    callback(false);
+                }
+            }
             media_for_toggle.set_dashboard_open(false);
             stickies_for_toggle.set_dashboard_open(false);
 

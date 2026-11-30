@@ -36,6 +36,12 @@ pub enum ModuleLifecycle {
     VisibleOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleKind {
+    Tab,
+    Overlay,
+}
+
 #[derive(Clone)]
 pub struct ModuleContext {
     pub popover_guard: Rc<Cell<usize>>,
@@ -43,6 +49,7 @@ pub struct ModuleContext {
     pub reload_theme: Rc<dyn Fn()>,
     pub apply_tabs: Rc<dyn Fn()>,
     pub switch_tab: Rc<dyn Fn(&str)>,
+    pub play_sound: Rc<dyn Fn(&str)>,
     pub events: Rc<RefCell<EventBus>>,
     storage_registry: Rc<ModuleStorageRegistry>,
 }
@@ -355,11 +362,13 @@ pub struct ModuleDescriptor {
     pub id: &'static str,
     pub title: &'static str,
     pub lifecycle: ModuleLifecycle,
+    pub kind: ModuleKind,
     pub build: fn(&ModuleContext) -> ModuleHandle,
     pub init: Option<fn()>,
     pub shutdown: Option<fn()>,
     pub on_visibility: Option<fn(bool)>,
     pub system_tab: Option<fn(&ModuleContext) -> SystemSubTab>,
+    pub on_drawer_state: Option<fn(bool)>,
 }
 
 // ==========================================
