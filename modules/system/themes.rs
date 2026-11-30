@@ -98,51 +98,52 @@ pub(super) fn render_themes_page(
         .build();
 
     let init_t = cur_cfg.theme_targets.clone();
-    let make_target_chip = |label: &str, tooltip: &str, initial: bool, key: &'static str| -> Button {
-        let mut cls = vec!["fav-item-btn".to_string()];
-        if initial {
-            cls.push("pinned".to_string());
-        }
-        let b = Button::builder()
-            .label(if initial {
-                format!("✓ {}", label)
-            } else {
-                format!("  {}", label)
-            })
-            .tooltip_text(tooltip)
-            .css_classes(cls)
-            .hexpand(true)
-            .build();
-        let lbl_str = label.to_string();
-        b.connect_clicked(move |btn| {
-            let mut next_val = true;
-            crate::config::update(|c| {
-                let slot = match key {
-                    "hyprland" => &mut c.theme_targets.hyprland,
-                    "gtk" => &mut c.theme_targets.gtk,
-                    "qt_dolphin" => &mut c.theme_targets.qt_dolphin,
-                    "papirus_folders" => &mut c.theme_targets.papirus_folders,
-                    "terminals" => &mut c.theme_targets.terminals,
-                    "yazi" => &mut c.theme_targets.yazi,
-                    "launchers" => &mut c.theme_targets.launchers,
-                    "notifications" => &mut c.theme_targets.notifications,
-                    "apps" => &mut c.theme_targets.apps,
-                    "hook_script" => &mut c.theme_targets.hook_script,
-                    _ => return,
-                };
-                *slot = !*slot;
-                next_val = *slot;
-            });
-            if next_val {
-                btn.add_css_class("pinned");
-                btn.set_label(&format!("✓ {}", lbl_str));
-            } else {
-                btn.remove_css_class("pinned");
-                btn.set_label(&format!("  {}", lbl_str));
+    let make_target_chip =
+        |label: &str, tooltip: &str, initial: bool, key: &'static str| -> Button {
+            let mut cls = vec!["fav-item-btn".to_string()];
+            if initial {
+                cls.push("pinned".to_string());
             }
-        });
-        b
-    };
+            let b = Button::builder()
+                .label(if initial {
+                    format!("✓ {}", label)
+                } else {
+                    format!("  {}", label)
+                })
+                .tooltip_text(tooltip)
+                .css_classes(cls)
+                .hexpand(true)
+                .build();
+            let lbl_str = label.to_string();
+            b.connect_clicked(move |btn| {
+                let mut next_val = true;
+                crate::config::update(|c| {
+                    let slot = match key {
+                        "hyprland" => &mut c.theme_targets.hyprland,
+                        "gtk" => &mut c.theme_targets.gtk,
+                        "qt_dolphin" => &mut c.theme_targets.qt_dolphin,
+                        "papirus_folders" => &mut c.theme_targets.papirus_folders,
+                        "terminals" => &mut c.theme_targets.terminals,
+                        "yazi" => &mut c.theme_targets.yazi,
+                        "launchers" => &mut c.theme_targets.launchers,
+                        "notifications" => &mut c.theme_targets.notifications,
+                        "apps" => &mut c.theme_targets.apps,
+                        "hook_script" => &mut c.theme_targets.hook_script,
+                        _ => return,
+                    };
+                    *slot = !*slot;
+                    next_val = *slot;
+                });
+                if next_val {
+                    btn.add_css_class("pinned");
+                    btn.set_label(&format!("✓ {}", lbl_str));
+                } else {
+                    btn.remove_css_class("pinned");
+                    btn.set_label(&format!("  {}", lbl_str));
+                }
+            });
+            b
+        };
 
     for chip in [
         make_target_chip(
@@ -410,7 +411,14 @@ pub(super) fn render_themes_page(
     let wheel_hsv: Rc<Cell<(f64, f64, f64)>> = Rc::new(Cell::new((315.0, 0.5, 0.91)));
     let active_slot_idx: Rc<Cell<usize>> = Rc::new(Cell::new(3)); // default to Accent
     let syncing_hex: Rc<Cell<bool>> = Rc::new(Cell::new(false));
-    let slot_names: [&str; 6] = ["Background", "Surface", "Text", "Accent", "Selection", "Secondary"];
+    let slot_names: [&str; 6] = [
+        "Background",
+        "Surface",
+        "Text",
+        "Accent",
+        "Selection",
+        "Secondary",
+    ];
     let slot_entries: Rc<RefCell<Vec<Entry>>> = Rc::new(RefCell::new(Vec::new()));
     let slot_swatches: Rc<RefCell<Vec<DrawingArea>>> = Rc::new(RefCell::new(Vec::new()));
 
@@ -448,12 +456,8 @@ pub(super) fn render_themes_page(
     // Pre-render 168x168 Hue+Saturation wheel surface once for 120 FPS dragging
     const WHEEL_SZ: i32 = 168;
     let wheel_surface: Rc<Option<gtk4::cairo::ImageSurface>> = {
-        let mut surf = gtk4::cairo::ImageSurface::create(
-            gtk4::cairo::Format::ARgb32,
-            WHEEL_SZ,
-            WHEEL_SZ,
-        )
-        .ok();
+        let mut surf =
+            gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, WHEEL_SZ, WHEEL_SZ).ok();
         if let Some(ref mut s) = surf {
             let stride = s.stride() as usize;
             if let Ok(mut data) = s.data() {
@@ -506,7 +510,11 @@ pub(super) fn render_themes_page(
             let cy = h as f64 / 2.0;
             let radius = (w.min(h) as f64 / 2.0) - 2.0;
             if let Some(ref surf) = *surf_rc {
-                let _ = cr.set_source_surface(surf, cx - (WHEEL_SZ as f64 / 2.0), cy - (WHEEL_SZ as f64 / 2.0));
+                let _ = cr.set_source_surface(
+                    surf,
+                    cx - (WHEEL_SZ as f64 / 2.0),
+                    cy - (WHEEL_SZ as f64 / 2.0),
+                );
                 let _ = cr.paint();
             }
             let (hue, sat, val) = hsv_rc.get();
@@ -547,10 +555,34 @@ pub(super) fn render_themes_page(
             let rw = (wf - 4.0).max(1.0);
             let rh = (hf - 6.0).max(1.0);
             cr.new_sub_path();
-            cr.arc(x0 + rw - r_rad, y0 + r_rad, r_rad, -std::f64::consts::FRAC_PI_2, 0.0);
-            cr.arc(x0 + rw - r_rad, y0 + rh - r_rad, r_rad, 0.0, std::f64::consts::FRAC_PI_2);
-            cr.arc(x0 + r_rad, y0 + rh - r_rad, r_rad, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-            cr.arc(x0 + r_rad, y0 + r_rad, r_rad, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+            cr.arc(
+                x0 + rw - r_rad,
+                y0 + r_rad,
+                r_rad,
+                -std::f64::consts::FRAC_PI_2,
+                0.0,
+            );
+            cr.arc(
+                x0 + rw - r_rad,
+                y0 + rh - r_rad,
+                r_rad,
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.arc(
+                x0 + r_rad,
+                y0 + rh - r_rad,
+                r_rad,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+            );
+            cr.arc(
+                x0 + r_rad,
+                y0 + r_rad,
+                r_rad,
+                std::f64::consts::PI,
+                1.5 * std::f64::consts::PI,
+            );
             cr.close_path();
             let _ = cr.set_source(&pat);
             let _ = cr.fill_preserve();
@@ -672,101 +704,111 @@ pub(super) fn render_themes_page(
     );
     wheel_box.append(&val_bar);
 
-    let make_color_row = |slot_idx: usize, label: &str, init_hex: &str| -> (Box, Entry, DrawingArea) {
-        let row = Box::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(8)
-            .build();
-        let lbl = Label::builder()
-            .label(label)
-            .halign(Align::Start)
-            .width_chars(11)
-            .css_classes(vec!["plan-body".to_string()])
-            .build();
-        let swatch = DrawingArea::builder()
-            .content_width(26)
-            .content_height(26)
-            .valign(Align::Center)
-            .tooltip_text("Click to open Color Wheel for this slot")
-            .build();
-        let entry = Entry::builder()
-            .text(&format!("#{}", init_hex))
-            .hexpand(true)
-            .build();
+    let make_color_row =
+        |slot_idx: usize, label: &str, init_hex: &str| -> (Box, Entry, DrawingArea) {
+            let row = Box::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(8)
+                .build();
+            let lbl = Label::builder()
+                .label(label)
+                .halign(Align::Start)
+                .width_chars(11)
+                .css_classes(vec!["plan-body".to_string()])
+                .build();
+            let swatch = DrawingArea::builder()
+                .content_width(26)
+                .content_height(26)
+                .valign(Align::Center)
+                .tooltip_text("Click to open Color Wheel for this slot")
+                .build();
+            let entry = Entry::builder()
+                .text(&format!("#{}", init_hex))
+                .hexpand(true)
+                .build();
 
-        let e_for_draw = entry.clone();
-        let active_draw = active_slot_idx.clone();
-        let wb_draw = wheel_box.clone();
-        swatch.set_draw_func(move |_, cr, w, h| {
-            let (r, g, b) = parse_hex_rgb(e_for_draw.text().as_str());
-            cr.set_source_rgb(r, g, b);
-            cr.arc(w as f64 / 2.0, h as f64 / 2.0, 9.5, 0.0, std::f64::consts::TAU);
-            let _ = cr.fill_preserve();
-            if wb_draw.is_visible() && active_draw.get() == slot_idx {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
-                cr.set_line_width(2.2);
-            } else {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
-                cr.set_line_width(1.2);
+            let e_for_draw = entry.clone();
+            let active_draw = active_slot_idx.clone();
+            let wb_draw = wheel_box.clone();
+            swatch.set_draw_func(move |_, cr, w, h| {
+                let (r, g, b) = parse_hex_rgb(e_for_draw.text().as_str());
+                cr.set_source_rgb(r, g, b);
+                cr.arc(
+                    w as f64 / 2.0,
+                    h as f64 / 2.0,
+                    9.5,
+                    0.0,
+                    std::f64::consts::TAU,
+                );
+                let _ = cr.fill_preserve();
+                if wb_draw.is_visible() && active_draw.get() == slot_idx {
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+                    cr.set_line_width(2.2);
+                } else {
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+                    cr.set_line_width(1.2);
+                }
+                let _ = cr.stroke();
+            });
+
+            // Clicking a swatch selects it & opens the inline Color Wheel
+            let click = gtk4::GestureClick::new();
+            {
+                let e_c = entry.clone();
+                let active_c = active_slot_idx.clone();
+                let hsv_c = wheel_hsv.clone();
+                let wb_c = wheel_box.clone();
+                let tl_c = wheel_target_lbl.clone();
+                let wa_c = wheel_area.clone();
+                let vb_c = val_bar.clone();
+                let all_sw = slot_swatches.clone();
+                click.connect_pressed(move |_, _, _, _| {
+                    let already_open_same = wb_c.is_visible() && active_c.get() == slot_idx;
+                    if already_open_same {
+                        wb_c.set_visible(false);
+                    } else {
+                        active_c.set(slot_idx);
+                        let (r, g, b) = parse_hex_rgb(e_c.text().as_str());
+                        hsv_c.set(rgb_to_hsv(r, g, b));
+                        tl_c.set_label(&format!(
+                            "Picking: {} (drag wheel & brightness)",
+                            slot_names[slot_idx]
+                        ));
+                        wb_c.set_visible(true);
+                        wa_c.queue_draw();
+                        vb_c.queue_draw();
+                    }
+                    for sw in all_sw.borrow().iter() {
+                        sw.queue_draw();
+                    }
+                });
             }
-            let _ = cr.stroke();
-        });
+            swatch.add_controller(click);
 
-        // Clicking a swatch selects it & opens the inline Color Wheel
-        let click = gtk4::GestureClick::new();
-        {
-            let e_c = entry.clone();
+            let sw_c = swatch.clone();
+            let sync_c = syncing_hex.clone();
             let active_c = active_slot_idx.clone();
             let hsv_c = wheel_hsv.clone();
-            let wb_c = wheel_box.clone();
-            let tl_c = wheel_target_lbl.clone();
             let wa_c = wheel_area.clone();
             let vb_c = val_bar.clone();
-            let all_sw = slot_swatches.clone();
-            click.connect_pressed(move |_, _, _, _| {
-                let already_open_same = wb_c.is_visible() && active_c.get() == slot_idx;
-                if already_open_same {
-                    wb_c.set_visible(false);
-                } else {
-                    active_c.set(slot_idx);
-                    let (r, g, b) = parse_hex_rgb(e_c.text().as_str());
+            entry.connect_changed(move |e| {
+                sw_c.queue_draw();
+                if !sync_c.get() && active_c.get() == slot_idx {
+                    let (r, g, b) = parse_hex_rgb(e.text().as_str());
                     hsv_c.set(rgb_to_hsv(r, g, b));
-                    tl_c.set_label(&format!("Picking: {} (drag wheel & brightness)", slot_names[slot_idx]));
-                    wb_c.set_visible(true);
                     wa_c.queue_draw();
                     vb_c.queue_draw();
                 }
-                for sw in all_sw.borrow().iter() {
-                    sw.queue_draw();
-                }
             });
-        }
-        swatch.add_controller(click);
 
-        let sw_c = swatch.clone();
-        let sync_c = syncing_hex.clone();
-        let active_c = active_slot_idx.clone();
-        let hsv_c = wheel_hsv.clone();
-        let wa_c = wheel_area.clone();
-        let vb_c = val_bar.clone();
-        entry.connect_changed(move |e| {
-            sw_c.queue_draw();
-            if !sync_c.get() && active_c.get() == slot_idx {
-                let (r, g, b) = parse_hex_rgb(e.text().as_str());
-                hsv_c.set(rgb_to_hsv(r, g, b));
-                wa_c.queue_draw();
-                vb_c.queue_draw();
-            }
-        });
+            slot_entries.borrow_mut().push(entry.clone());
+            slot_swatches.borrow_mut().push(swatch.clone());
 
-        slot_entries.borrow_mut().push(entry.clone());
-        slot_swatches.borrow_mut().push(swatch.clone());
-
-        row.append(&lbl);
-        row.append(&swatch);
-        row.append(&entry);
-        (row, entry, swatch)
-    };
+            row.append(&lbl);
+            row.append(&swatch);
+            row.append(&entry);
+            (row, entry, swatch)
+        };
 
     let (r_bg, e_bg, _) = make_color_row(0, "Background", &default_def.bg_main);
     let (r_pill, e_pill, _) = make_color_row(1, "Surface", &default_def.bg_pill);
@@ -1030,12 +1072,18 @@ pub(super) fn render_themes_page(
             };
             st_t.set_label(&format!(
                 "Syncing {} theme to current wallpaper...",
-                if scope == "global" { "Global" } else { "Dashboard" }
+                if scope == "global" {
+                    "Global"
+                } else {
+                    "Dashboard"
+                }
             ));
             st_t.set_visible(true);
             let tx_bg = tx_t.clone();
             std::thread::spawn(move || {
-                let msg = match super::wallpapers::extract_and_apply_tied_wallpaper_theme(&wall_path, &scope, &mode) {
+                let msg = match super::wallpapers::extract_and_apply_tied_wallpaper_theme(
+                    &wall_path, &scope, &mode,
+                ) {
                     Ok(m) => m,
                     Err(e) => e,
                 };
@@ -1182,7 +1230,11 @@ pub(super) fn render_themes_page(
             .css_classes(vec!["plan-body".to_string()])
             .build();
         let resolved_folder = theme.resolved_folder_color();
-        let source_tag = if theme.json_path.is_some() { " • JSON" } else { "" };
+        let source_tag = if theme.json_path.is_some() {
+            " • JSON"
+        } else {
+            ""
+        };
         let sub_lbl = Label::builder()
             .label(&format!(
                 "{} • folders: {}{}",
@@ -1225,7 +1277,10 @@ pub(super) fn render_themes_page(
             let st_c = status_lbl.clone();
             global_btn.connect_clicked(move |_| {
                 crate::config::update(|c| c.wallpaper_theme_sync = "off".to_string());
-                st_c.set_label(&format!("Applying {} globally (including Dolphin & folders)...", t_clone.name));
+                st_c.set_label(&format!(
+                    "Applying {} globally (including Dolphin & folders)...",
+                    t_clone.name
+                ));
                 st_c.set_visible(true);
                 let td = t_clone.clone();
                 let tx_bg = tx_c.clone();
@@ -1285,7 +1340,11 @@ pub(super) fn render_themes_page(
                     "dark"
                 };
                 *ms.borrow_mut() = m.to_string();
-                mb.set_label(if m == "light" { "Mode: Light" } else { "Mode: Dark" });
+                mb.set_label(if m == "light" {
+                    "Mode: Light"
+                } else {
+                    "Mode: Dark"
+                });
                 let fc = if t_clone.folder_color.is_empty() {
                     "auto".to_string()
                 } else {
@@ -1331,4 +1390,3 @@ pub(super) fn render_themes_page(
         container.append(&card);
     }
 }
-

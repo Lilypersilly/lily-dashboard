@@ -23,32 +23,71 @@ const DEP_START: &str = "# --- BEGIN MODULE DEPENDENCIES (managed by lily-dashbo
 const DEP_END: &str = "# --- END MODULE DEPENDENCIES ---";
 
 /// Core dependencies already present in Cargo.toml that modules must not duplicate.
-const CORE_CRATES: &[&str] = &[
-    "gtk4",
-    "gtk4-layer-shell",
-    "serde",
-    "serde_json",
-    "sha2",
-];
+const CORE_CRATES: &[&str] = &["gtk4", "gtk4-layer-shell", "serde", "serde_json", "sha2"];
 
 /// Built-in SHA-256 safe list for official authored modules shipped with lily-dashboard.
 /// Populated for each release; any third-party or modified module triggers the trust gate.
 pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
-    ("calendar.rs", "c4ca163b679e95358df5506de473ee06e2abd9fda61a660c4255e41e9e0e20ff"),
-    ("clipboard.rs", "23392f864a9b3ba7bd405d96e56ed08f32721ff50fb4e17f16024004185ffe1d"),
-    ("drive.rs", "98a880b6151fef85787b8ba3d28f49eb09d2578308345c2279ba2dc8b316a593"),
-    ("favorites.rs", "72b05148295f1222d134faf34e129e1e4e43e661861aa8bdc4e18eb916b85d53"),
-    ("launcher.rs", "dc1bb2f1e58ea96e46b6a6fbd60fa894013079f178aa6c8abfc5fe7a6a128a4c"),
-    ("locker.rs", "4cee3389b7c0d76fda7094faf1ce95ff0cb5ff9acfef8161eb4de2d45c66abdc"),
-    ("music.rs", "7a4de93471ee2cf7fe8ee545879b0ae99b59b951947d7f980ddacc119cfe3933"),
-    ("passwords.rs", "bc367dccb91b44197cd3e0ef4f5d37fb7f954d8840c102713107d6bbec610070"),
-    ("plans.rs", "48caab6f214a96d8745a09e723f029089e4085fcf0dee4cb189d210385c7e3be"),
-    ("scicalc.rs", "19fbcb7574e64ec0909b68e9b6d672415dd02ce83f4589f5ab7abb14c18657b1"),
-    ("services.rs", "a9a65ca8e7a2084bf3e9f8cd534495ba23d872e7bab4e43128b6d0e0486173c9"),
-    ("system/mod.rs", "9a847f6cf3e4fbbbdb53fa7bb86ecf646716d2b02d0d451b9b6db146613d5166"),
-    ("tasks.rs", "f5b54095008b3c3038995680c70273108d05a23c5347632412a6e7770903f380"),
-    ("timers.rs", "ef1e566458af60f8c016a9a8801469d0888c2f2a617544d55c4bcb274ee8a6cc"),
-    ("usb_drives.rs", "679b70a0497d139c7eaa79906c350efd4484569849899cafc76461bef1921d3c"),
+    (
+        "calendar.rs",
+        "c4ca163b679e95358df5506de473ee06e2abd9fda61a660c4255e41e9e0e20ff",
+    ),
+    (
+        "clipboard.rs",
+        "23392f864a9b3ba7bd405d96e56ed08f32721ff50fb4e17f16024004185ffe1d",
+    ),
+    (
+        "drive.rs",
+        "98a880b6151fef85787b8ba3d28f49eb09d2578308345c2279ba2dc8b316a593",
+    ),
+    (
+        "favorites.rs",
+        "72b05148295f1222d134faf34e129e1e4e43e661861aa8bdc4e18eb916b85d53",
+    ),
+    (
+        "launcher.rs",
+        "dc1bb2f1e58ea96e46b6a6fbd60fa894013079f178aa6c8abfc5fe7a6a128a4c",
+    ),
+    (
+        "locker.rs",
+        "4cee3389b7c0d76fda7094faf1ce95ff0cb5ff9acfef8161eb4de2d45c66abdc",
+    ),
+    (
+        "music.rs",
+        "7a4de93471ee2cf7fe8ee545879b0ae99b59b951947d7f980ddacc119cfe3933",
+    ),
+    (
+        "passwords.rs",
+        "bc367dccb91b44197cd3e0ef4f5d37fb7f954d8840c102713107d6bbec610070",
+    ),
+    (
+        "plans.rs",
+        "48caab6f214a96d8745a09e723f029089e4085fcf0dee4cb189d210385c7e3be",
+    ),
+    (
+        "scicalc.rs",
+        "19fbcb7574e64ec0909b68e9b6d672415dd02ce83f4589f5ab7abb14c18657b1",
+    ),
+    (
+        "services.rs",
+        "a9a65ca8e7a2084bf3e9f8cd534495ba23d872e7bab4e43128b6d0e0486173c9",
+    ),
+    (
+        "system/mod.rs",
+        "9a847f6cf3e4fbbbdb53fa7bb86ecf646716d2b02d0d451b9b6db146613d5166",
+    ),
+    (
+        "tasks.rs",
+        "f5b54095008b3c3038995680c70273108d05a23c5347632412a6e7770903f380",
+    ),
+    (
+        "timers.rs",
+        "ef1e566458af60f8c016a9a8801469d0888c2f2a617544d55c4bcb274ee8a6cc",
+    ),
+    (
+        "usb_drives.rs",
+        "679b70a0497d139c7eaa79906c350efd4484569849899cafc76461bef1921d3c",
+    ),
 ];
 
 #[derive(Clone, Debug)]
@@ -61,6 +100,7 @@ pub struct ScannedModule {
     pub has_init: bool,
     pub has_shutdown: bool,
     pub has_visibility: bool,
+    pub has_system_tab: bool,
     pub dashpendencies: Vec<(String, String)>,
     pub sha256: String,
     #[allow(dead_code)]
@@ -269,13 +309,23 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
     let parse_module_meta = |entry_content: &str,
                              stem: &str,
                              extra_sources: &[String]|
-     -> (String, String, String, bool, bool, bool, Vec<(String, String)>) {
+     -> (
+        String,
+        String,
+        String,
+        bool,
+        bool,
+        bool,
+        bool,
+        Vec<(String, String)>,
+    ) {
         let mut id = sanitize_ident(stem);
         let mut title = title_case(stem);
         let mut lifecycle = "stateful".to_string();
         let mut has_init = false;
         let mut has_shutdown = false;
         let mut has_visibility = false;
+        let mut has_system_tab = false;
         let mut dashpendencies = Vec::new();
 
         // Only scan top 40 lines for metadata header comments
@@ -306,6 +356,7 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
                         "init" => has_init = true,
                         "shutdown" => has_shutdown = true,
                         "visibility" => has_visibility = true,
+                        "system_tab" => has_system_tab = true,
                         _ => {}
                     }
                 }
@@ -342,6 +393,7 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
             has_init,
             has_shutdown,
             has_visibility,
+            has_system_tab,
             dashpendencies,
         )
     };
@@ -393,8 +445,16 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
             }
 
             let content = String::from_utf8_lossy(&entry_bytes);
-            let (id, title, lifecycle, has_init, has_shutdown, has_visibility, dashpendencies) =
-                parse_module_meta(&content, &dir_name, &extra_sources);
+            let (
+                id,
+                title,
+                lifecycle,
+                has_init,
+                has_shutdown,
+                has_visibility,
+                has_system_tab,
+                dashpendencies,
+            ) = parse_module_meta(&content, &dir_name, &extra_sources);
             let file_name = format!("{}/mod.rs", dir_name);
 
             let is_official = OFFICIAL_MODULE_HASHES
@@ -415,6 +475,7 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
                 has_init,
                 has_shutdown,
                 has_visibility,
+                has_system_tab,
                 dashpendencies,
                 sha256,
                 is_official,
@@ -436,8 +497,16 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
             };
             let sha256 = sha256_hex(&bytes);
             let content = String::from_utf8_lossy(&bytes);
-            let (id, title, lifecycle, has_init, has_shutdown, has_visibility, dashpendencies) =
-                parse_module_meta(&content, &stem, &[]);
+            let (
+                id,
+                title,
+                lifecycle,
+                has_init,
+                has_shutdown,
+                has_visibility,
+                has_system_tab,
+                dashpendencies,
+            ) = parse_module_meta(&content, &stem, &[]);
 
             let is_official = OFFICIAL_MODULE_HASHES
                 .iter()
@@ -457,6 +526,7 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
                 has_init,
                 has_shutdown,
                 has_visibility,
+                has_system_tab,
                 dashpendencies,
                 sha256,
                 is_official,
@@ -479,8 +549,8 @@ pub fn sync_modules_to_repo(
     let cargo_path = repo_path.join("Cargo.toml");
     let gen_path = repo_path.join("src").join("modules_gen.rs");
 
-    let old_cargo = fs::read_to_string(&cargo_path)
-        .map_err(|e| format!("Failed to read Cargo.toml: {}", e))?;
+    let old_cargo =
+        fs::read_to_string(&cargo_path).map_err(|e| format!("Failed to read Cargo.toml: {}", e))?;
     let old_gen = fs::read_to_string(&gen_path).ok();
 
     // 1. Generate src/modules_gen.rs
@@ -519,6 +589,11 @@ pub fn sync_modules_to_repo(
         } else {
             "None".to_string()
         };
+        let system_tab_expr = if m.has_system_tab {
+            format!("Some({}::build_system_tab)", m.mod_ident)
+        } else {
+            "None".to_string()
+        };
         gen.push_str(&format!(
             "        ModuleDescriptor {{\n\
              \x20           id: {:?},\n\
@@ -528,14 +603,14 @@ pub fn sync_modules_to_repo(
              \x20           init: {},\n\
              \x20           shutdown: {},\n\
              \x20           on_visibility: {},\n\
+             \x20           system_tab: {},\n\
              \x20       }},\n",
-            m.id, m.title, lc, m.mod_ident, init_expr, shut_expr, vis_expr
+            m.id, m.title, lc, m.mod_ident, init_expr, shut_expr, vis_expr, system_tab_expr
         ));
     }
     gen.push_str("    ]\n}\n");
 
-    fs::write(&gen_path, &gen)
-        .map_err(|e| format!("Failed to write src/modules_gen.rs: {}", e))?;
+    fs::write(&gen_path, &gen).map_err(|e| format!("Failed to write src/modules_gen.rs: {}", e))?;
 
     // 2. Merge Dashpendencies into Cargo.toml fenced block
     let mut deps: BTreeMap<String, String> = BTreeMap::new();
@@ -555,12 +630,18 @@ pub fn sync_modules_to_repo(
     }
     dep_block.push_str(DEP_END);
 
-    let new_cargo = if let (Some(s_idx), Some(e_idx)) = (old_cargo.find(DEP_START), old_cargo.find(DEP_END)) {
-        let end_after = e_idx + DEP_END.len();
-        format!("{}{}{}", &old_cargo[..s_idx], dep_block, &old_cargo[end_after..])
-    } else {
-        format!("{}\n{}\n", old_cargo.trim_end(), dep_block)
-    };
+    let new_cargo =
+        if let (Some(s_idx), Some(e_idx)) = (old_cargo.find(DEP_START), old_cargo.find(DEP_END)) {
+            let end_after = e_idx + DEP_END.len();
+            format!(
+                "{}{}{}",
+                &old_cargo[..s_idx],
+                dep_block,
+                &old_cargo[end_after..]
+            )
+        } else {
+            format!("{}\n{}\n", old_cargo.trim_end(), dep_block)
+        };
 
     if new_cargo != old_cargo {
         fs::write(&cargo_path, &new_cargo)
@@ -599,7 +680,11 @@ mod tests {
             .find(|m| m.id == "system")
             .expect("system folder module should be scanned");
         assert_eq!(sys.file_name, "system/mod.rs");
-        assert!(sys.is_official, "system/mod.rs hash must match OFFICIAL_MODULE_HASHES (got {})", sys.sha256);
+        assert!(
+            sys.is_official,
+            "system/mod.rs hash must match OFFICIAL_MODULE_HASHES (got {})",
+            sys.sha256
+        );
         assert!(sys.is_trusted, "official system module should be trusted");
     }
 }

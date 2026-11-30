@@ -126,7 +126,7 @@ impl Drop for UnlockedSession {
 enum WorkerEvent {
     Progress(f64, String),
     AddDone(Result<VaultFileEntry, String>),
-    ReplaceDone(Result<( usize, VaultFileEntry), String>),
+    ReplaceDone(Result<(usize, VaultFileEntry), String>),
     ExtractDone(Result<(PathBuf, bool), String>),
     VacuumDone(Result<VaultIndex, String>),
 }
@@ -166,7 +166,14 @@ fn generate_quantum_bytes(len: usize) -> Vec<u8> {
 
     let url = "https://lizaonair.com/qrng/?min=100000000&max=999999999";
     if let Ok(output) = Command::new("curl")
-        .args(["-sL", "-H", "Accept: application/json", "--max-time", "2", url])
+        .args([
+            "-sL",
+            "-H",
+            "Accept: application/json",
+            "--max-time",
+            "2",
+            url,
+        ])
         .output()
     {
         if output.status.success() {
@@ -865,7 +872,10 @@ fn run_atomic_vacuum(
         let pct = (b_idx + 1) as f64 / fragmented_blocks.len() as f64;
         let _ = tx.send(WorkerEvent::Progress(
             pct,
-            format!("Vacuumed block {:03} -> {:03}...", old_block_id, new_block_id),
+            format!(
+                "Vacuumed block {:03} -> {:03}...",
+                old_block_id, new_block_id
+            ),
         ));
     }
 
@@ -1055,12 +1065,12 @@ pub fn build_locker_ui(popover_guard: Rc<Cell<usize>>) -> Box {
         .build();
 
     let vault_hdr_lbl = Label::builder()
-     .label("VAULT")
-     .halign(Align::Start)
-     .hexpand(true)
-     .width_chars(1)
-     .css_classes(vec!["fav-group-header".to_string()])
-     .build();
+        .label("VAULT")
+        .halign(Align::Start)
+        .hexpand(true)
+        .width_chars(1)
+        .css_classes(vec!["fav-group-header".to_string()])
+        .build();
 
     let vacuum_btn = Button::builder()
         .label("Vacuum")
@@ -1229,15 +1239,15 @@ pub fn build_locker_ui(popover_guard: Rc<Cell<usize>>) -> Box {
             ));
 
             if dead_bytes > 0 {
-             vac_btn_r.add_css_class("active");
-             vac_btn_r.set_tooltip_text(Some(&format!(
-                 "Reclaim {} of dead space",
-                 format_bytes(dead_bytes)
-             )));
+                vac_btn_r.add_css_class("active");
+                vac_btn_r.set_tooltip_text(Some(&format!(
+                    "Reclaim {} of dead space",
+                    format_bytes(dead_bytes)
+                )));
             } else {
-             vac_btn_r.remove_css_class("active");
-             vac_btn_r.set_tooltip_text(Some("No dead space to vacuum"));
-             }
+                vac_btn_r.remove_css_class("active");
+                vac_btn_r.set_tooltip_text(Some("No dead space to vacuum"));
+            }
 
             let q = query_r.borrow().clone();
             let mut shown = 0;
@@ -1248,9 +1258,7 @@ pub fn build_locker_ui(popover_guard: Rc<Cell<usize>>) -> Box {
                 }
                 shown += 1;
 
-                let row_box = Box::builder()
-                    .orientation(Orientation::Horizontal)
-                    .build();
+                let row_box = Box::builder().orientation(Orientation::Horizontal).build();
 
                 let btn = Button::builder()
                     .css_classes(vec!["fav-item-btn".to_string()])
@@ -1617,10 +1625,7 @@ pub fn build_locker_ui(popover_guard: Rc<Cell<usize>>) -> Box {
 
             stk_l.set_visible_child_name("lock");
             if let Some(key_path) = find_usb_keyfile() {
-                usb_lbl_l.set_label(&format!(
-                    "USB Keyfile Ready:\n{}",
-                    key_path.display()
-                ));
+                usb_lbl_l.set_label(&format!("USB Keyfile Ready:\n{}", key_path.display()));
                 pin_l.set_visible(true);
                 pin_l.grab_focus();
             } else {

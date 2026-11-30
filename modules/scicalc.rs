@@ -250,7 +250,8 @@ fn tokenize(input: &str, implicit_mul: bool) -> Result<Vec<Token>, String> {
             i += 1;
             continue;
         }
-        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) {
+        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
             let start = i;
             let mut has_dot = false;
             while i < chars.len() {
@@ -621,38 +622,119 @@ impl<'a> EvalCtx<'a> {
                     }
                 };
                 match name.as_str() {
-                    "sin" => { need(1)?; Ok(self.to_rad(vals[0]).sin()) }
-                    "cos" => { need(1)?; Ok(self.to_rad(vals[0]).cos()) }
-                    "tan" => { need(1)?; Ok(self.to_rad(vals[0]).tan()) }
-                    "csc" => { need(1)?; Ok(1.0 / self.to_rad(vals[0]).sin()) }
-                    "sec" => { need(1)?; Ok(1.0 / self.to_rad(vals[0]).cos()) }
-                    "cot" => { need(1)?; Ok(1.0 / self.to_rad(vals[0]).tan()) }
-                    "asin" => { need(1)?; Ok(self.from_rad(vals[0].asin())) }
-                    "acos" => { need(1)?; Ok(self.from_rad(vals[0].acos())) }
-                    "atan" => { need(1)?; Ok(self.from_rad(vals[0].atan())) }
-                    "atan2" => { need(2)?; Ok(self.from_rad(vals[0].atan2(vals[1]))) }
-                    "sinh" => { need(1)?; Ok(vals[0].sinh()) }
-                    "cosh" => { need(1)?; Ok(vals[0].cosh()) }
-                    "tanh" => { need(1)?; Ok(vals[0].tanh()) }
-                    "asinh" => { need(1)?; Ok(vals[0].asinh()) }
-                    "acosh" => { need(1)?; Ok(vals[0].acosh()) }
-                    "atanh" => { need(1)?; Ok(vals[0].atanh()) }
-                    "ln" => { need(1)?; Ok(vals[0].ln()) }
-                    "log10" => { need(1)?; Ok(vals[0].log10()) }
-                    "log2" => { need(1)?; Ok(vals[0].log2()) }
+                    "sin" => {
+                        need(1)?;
+                        Ok(self.to_rad(vals[0]).sin())
+                    }
+                    "cos" => {
+                        need(1)?;
+                        Ok(self.to_rad(vals[0]).cos())
+                    }
+                    "tan" => {
+                        need(1)?;
+                        Ok(self.to_rad(vals[0]).tan())
+                    }
+                    "csc" => {
+                        need(1)?;
+                        Ok(1.0 / self.to_rad(vals[0]).sin())
+                    }
+                    "sec" => {
+                        need(1)?;
+                        Ok(1.0 / self.to_rad(vals[0]).cos())
+                    }
+                    "cot" => {
+                        need(1)?;
+                        Ok(1.0 / self.to_rad(vals[0]).tan())
+                    }
+                    "asin" => {
+                        need(1)?;
+                        Ok(self.from_rad(vals[0].asin()))
+                    }
+                    "acos" => {
+                        need(1)?;
+                        Ok(self.from_rad(vals[0].acos()))
+                    }
+                    "atan" => {
+                        need(1)?;
+                        Ok(self.from_rad(vals[0].atan()))
+                    }
+                    "atan2" => {
+                        need(2)?;
+                        Ok(self.from_rad(vals[0].atan2(vals[1])))
+                    }
+                    "sinh" => {
+                        need(1)?;
+                        Ok(vals[0].sinh())
+                    }
+                    "cosh" => {
+                        need(1)?;
+                        Ok(vals[0].cosh())
+                    }
+                    "tanh" => {
+                        need(1)?;
+                        Ok(vals[0].tanh())
+                    }
+                    "asinh" => {
+                        need(1)?;
+                        Ok(vals[0].asinh())
+                    }
+                    "acosh" => {
+                        need(1)?;
+                        Ok(vals[0].acosh())
+                    }
+                    "atanh" => {
+                        need(1)?;
+                        Ok(vals[0].atanh())
+                    }
+                    "ln" => {
+                        need(1)?;
+                        Ok(vals[0].ln())
+                    }
+                    "log10" => {
+                        need(1)?;
+                        Ok(vals[0].log10())
+                    }
+                    "log2" => {
+                        need(1)?;
+                        Ok(vals[0].log2())
+                    }
                     "log" => match vals.len() {
                         1 => Ok(vals[0].log10()),
                         2 => Ok(vals[1].log(vals[0])),
                         _ => Err("log() takes 1 arg log(x) or 2 args log(base, x)".to_string()),
                     },
-                    "exp" => { need(1)?; Ok(vals[0].exp()) }
-                    "sqrt" => { need(1)?; Ok(vals[0].sqrt()) }
-                    "cbrt" => { need(1)?; Ok(vals[0].cbrt()) }
-                    "pow" => { need(2)?; Ok(vals[0].powf(vals[1])) }
-                    "abs" => { need(1)?; Ok(vals[0].abs()) }
-                    "floor" => { need(1)?; Ok(vals[0].floor()) }
-                    "ceil" => { need(1)?; Ok(vals[0].ceil()) }
-                    "round" => { need(1)?; Ok(vals[0].round()) }
+                    "exp" => {
+                        need(1)?;
+                        Ok(vals[0].exp())
+                    }
+                    "sqrt" => {
+                        need(1)?;
+                        Ok(vals[0].sqrt())
+                    }
+                    "cbrt" => {
+                        need(1)?;
+                        Ok(vals[0].cbrt())
+                    }
+                    "pow" => {
+                        need(2)?;
+                        Ok(vals[0].powf(vals[1]))
+                    }
+                    "abs" => {
+                        need(1)?;
+                        Ok(vals[0].abs())
+                    }
+                    "floor" => {
+                        need(1)?;
+                        Ok(vals[0].floor())
+                    }
+                    "ceil" => {
+                        need(1)?;
+                        Ok(vals[0].ceil())
+                    }
+                    "round" => {
+                        need(1)?;
+                        Ok(vals[0].round())
+                    }
                     "sign" => {
                         need(1)?;
                         Ok(if vals[0] > 0.0 {
@@ -679,9 +761,18 @@ impl<'a> EvalCtx<'a> {
                         need(3)?;
                         Ok(vals[0].clamp(vals[1].min(vals[2]), vals[1].max(vals[2])))
                     }
-                    "deg" => { need(1)?; Ok(vals[0].to_degrees()) }
-                    "rad" => { need(1)?; Ok(vals[0].to_radians()) }
-                    "gamma" => { need(1)?; Ok(gamma_fn(vals[0])) }
+                    "deg" => {
+                        need(1)?;
+                        Ok(vals[0].to_degrees())
+                    }
+                    "rad" => {
+                        need(1)?;
+                        Ok(vals[0].to_radians())
+                    }
+                    "gamma" => {
+                        need(1)?;
+                        Ok(gamma_fn(vals[0]))
+                    }
                     "ncr" | "comb" => {
                         need(2)?;
                         let n = vals[0];
@@ -696,14 +787,21 @@ impl<'a> EvalCtx<'a> {
                     }
                     "gcd" => {
                         need(2)?;
-                        Ok(gcd_u64(vals[0].abs().round() as u64, vals[1].abs().round() as u64) as f64)
+                        Ok(
+                            gcd_u64(vals[0].abs().round() as u64, vals[1].abs().round() as u64)
+                                as f64,
+                        )
                     }
                     "lcm" => {
                         need(2)?;
                         let a = vals[0].abs().round() as u64;
                         let b = vals[1].abs().round() as u64;
                         let g = gcd_u64(a, b);
-                        Ok(if g == 0 { 0.0 } else { ((a / g).saturating_mul(b)) as f64 })
+                        Ok(if g == 0 {
+                            0.0
+                        } else {
+                            ((a / g).saturating_mul(b)) as f64
+                        })
                     }
                     _ => Err(format!("Unknown function '{}()'", name)),
                 }
@@ -924,8 +1022,10 @@ impl AppState {
                 && var_name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_');
-            let reserved = matches!(var_name.as_str(), "pi" | "tau" | "e" | "phi" | "ans" | "x" | "y")
-                || is_known_function(&var_name);
+            let reserved = matches!(
+                var_name.as_str(),
+                "pi" | "tau" | "e" | "phi" | "ans" | "x" | "y"
+            ) || is_known_function(&var_name);
 
             if valid_var && !reserved {
                 let ast = parse_expression(rhs.trim(), self.settings.implicit_mul)?;
@@ -1068,7 +1168,11 @@ fn draw_graph(cr: &cairo::Context, w: i32, h: i32, st: &AppState) {
 
     // 3. Axis Tick Labels
     if st.settings.show_labels {
-        cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.select_font_face(
+            "monospace",
+            cairo::FontSlant::Normal,
+            cairo::FontWeight::Normal,
+        );
         cr.set_font_size(9.5);
         cr.set_source_rgba(0.92, 0.92, 0.98, 0.65);
 
@@ -1321,14 +1425,56 @@ pub fn build(_ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modu
         .build();
 
     let keys: [[(&str, &str); 5]; 8] = [
-        [("sin", "sin("), ("cos", "cos("), ("tan", "tan("), ("asin", "asin("), ("acos", "acos(")],
-        [("atan", "atan("), ("ln", "ln("), ("log", "log("), ("√", "sqrt("), ("abs", "abs(")],
-        [("π", "pi"), ("e", "e"), ("^", "^"), ("x!", "!"), ("ans", "ans")],
-        [("MC", "__MC"), ("MR", "__MR"), ("M+", "__M+"), ("(", "("), (")", ")")],
-        [("7", "7"), ("8", "8"), ("9", "9"), ("÷", "/"), ("⌫", "__BS")],
-        [("4", "4"), ("5", "5"), ("6", "6"), ("×", "*"), ("C", "__CLR")],
+        [
+            ("sin", "sin("),
+            ("cos", "cos("),
+            ("tan", "tan("),
+            ("asin", "asin("),
+            ("acos", "acos("),
+        ],
+        [
+            ("atan", "atan("),
+            ("ln", "ln("),
+            ("log", "log("),
+            ("√", "sqrt("),
+            ("abs", "abs("),
+        ],
+        [
+            ("π", "pi"),
+            ("e", "e"),
+            ("^", "^"),
+            ("x!", "!"),
+            ("ans", "ans"),
+        ],
+        [
+            ("MC", "__MC"),
+            ("MR", "__MR"),
+            ("M+", "__M+"),
+            ("(", "("),
+            (")", ")"),
+        ],
+        [
+            ("7", "7"),
+            ("8", "8"),
+            ("9", "9"),
+            ("÷", "/"),
+            ("⌫", "__BS"),
+        ],
+        [
+            ("4", "4"),
+            ("5", "5"),
+            ("6", "6"),
+            ("×", "*"),
+            ("C", "__CLR"),
+        ],
         [("1", "1"), ("2", "2"), ("3", "3"), ("−", "-"), ("x", "x")],
-        [("0", "0"), (".", "."), ("%", "%"), ("+", "+"), ("=", "__EQ")],
+        [
+            ("0", "0"),
+            (".", "."),
+            ("%", "%"),
+            ("+", "+"),
+            ("=", "__EQ"),
+        ],
     ];
 
     // Plot Shortcut Button
@@ -1565,7 +1711,11 @@ pub fn build(_ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modu
             });
             let m_txt = format!(
                 "M: {}",
-                format_number(st.memory, st.settings.num_format, st.settings.precision.min(4))
+                format_number(
+                    st.memory,
+                    st.settings.num_format,
+                    st.settings.precision.min(4)
+                )
             );
             mb.set_label(&m_txt);
         })
@@ -2057,7 +2207,11 @@ pub fn build(_ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modu
                 .spacing(5)
                 .homogeneous(true)
                 .build();
-            for &(sval, lbl) in &[(300usize, "Fast 300"), (600, "High 600"), (1200, "Ultra 1200")] {
+            for &(sval, lbl) in &[
+                (300usize, "Fast 300"),
+                (600, "High 600"),
+                (1200, "Ultra 1200"),
+            ] {
                 let b = Button::builder()
                     .label(lbl)
                     .css_classes(if cfg.graph_samples == sval {
@@ -2131,7 +2285,12 @@ pub fn build(_ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modu
             {
                 let st_c = st_s.clone();
                 let cv = canv.clone();
-                let (x0, x1, y0, y1) = (e_xmin.clone(), e_xmax.clone(), e_ymin.clone(), e_ymax.clone());
+                let (x0, x1, y0, y1) = (
+                    e_xmin.clone(),
+                    e_xmax.clone(),
+                    e_ymin.clone(),
+                    e_ymax.clone(),
+                );
                 apply_bounds_btn.connect_clicked(move |_| {
                     let mut st = st_c.borrow_mut();
                     let imp = st.settings.implicit_mul;

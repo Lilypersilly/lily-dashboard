@@ -112,6 +112,15 @@ What `ModuleContext` gives you:
         guard unsubscribes automatically. Publish namespaced JSON events with
         `DashboardEvent::Custom`.
 
+To contribute a settings page to the System tab, add `system_tab` to the
+`@dash-hooks` header and export:
+
+  `pub fn build_system_tab(ctx: &ModuleContext) -> SystemSubTab`
+
+The returned descriptor supplies an ID, title, icon/group, and a widget builder.
+The page is created only when selected and is shown under System → Module
+Settings when the module remains enabled in the sidebar.
+
 What `ModuleHandle` returns:
   - `ModuleHandle::simple(widget)`
         Shortest way to return a single GTK4 widget with no detail pane/hooks.
@@ -300,4 +309,3 @@ keep these three GTK4 GSK renderer tips in mind for maximum FPS on onscreen rows
      `.pinned`, `.active`, or `.selected`. Because `.fav-item-btn` appears 20+
      times simultaneously in visible list viewports, keeping its idle state lean
      reduces onscreen GPU render nodes ~5x with nearly identical visuals.
-

@@ -24,9 +24,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{
-    Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
-    mpsc,
+    mpsc, Mutex, OnceLock,
 };
 use std::time::Duration;
 
@@ -482,9 +481,7 @@ fn build_file_row(
     is_pinned: bool,
     state_rc: &Rc<RefCell<FavoritesState>>,
 ) -> Box {
-    let row_box = Box::builder()
-        .orientation(Orientation::Horizontal)
-        .build();
+    let row_box = Box::builder().orientation(Orientation::Horizontal).build();
 
     let mut btn_classes = vec!["fav-item-btn".to_string()];
     if is_pinned {
@@ -530,7 +527,9 @@ fn build_file_row(
     btn.connect_clicked(move |_| {
         if let Ok(uri) = glib::filename_to_uri(&path_open, None) {
             let _ = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>);
-            state_open.borrow_mut().record_event(path_open.clone(), 2, true);
+            state_open
+                .borrow_mut()
+                .record_event(path_open.clone(), 2, true);
             refresh_list(&state_open);
         }
     });

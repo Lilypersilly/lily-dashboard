@@ -11,14 +11,14 @@
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box, Button, Entry, FlowBox, Label, Orientation, Picture,
-    PolicyType, Scale, ScrolledWindow, SelectionMode, Stack, StackTransitionType,
+    Align, Box, Button, Entry, FlowBox, Label, Orientation, Picture, PolicyType, Scale,
+    ScrolledWindow, SelectionMode, Stack, StackTransitionType,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::{Mutex, mpsc};
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 pub(super) static LAST_PICKED_COLOR: Mutex<Option<(u8, u8, u8)>> = Mutex::new(None);
@@ -118,7 +118,9 @@ fn launch_color_picker_inner(
                 if !slurp_out.status.success() {
                     return None;
                 }
-                let geom = String::from_utf8_lossy(&slurp_out.stdout).trim().to_string();
+                let geom = String::from_utf8_lossy(&slurp_out.stdout)
+                    .trim()
+                    .to_string();
                 if geom.is_empty() {
                     return None;
                 }
@@ -192,7 +194,6 @@ impl SystemUi {
     }
 }
 
-
 mod audio;
 mod bluetooth;
 mod displays;
@@ -233,7 +234,6 @@ enum SystemMsg {
     WallpaperApplied(String),
 }
 
-
 pub(super) fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
     let clean = hex.trim().trim_start_matches('#');
     if clean.len() >= 6 {
@@ -248,11 +248,11 @@ pub(super) fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
     (0.5, 0.5, 0.5)
 }
 
-
 pub fn build_system_ui(
     close_drawer: Rc<dyn Fn()>,
     reload_theme: Rc<dyn Fn()>,
     apply_tabs: Rc<dyn Fn()>,
+    module_ctx: crate::module_api::ModuleContext,
 ) -> SystemUi {
     let (tx, rx) = mpsc::channel::<SystemMsg>();
 
@@ -441,6 +441,48 @@ pub fn build_system_ui(
     detail_stack.set_hexpand(true);
     detail_stack.set_vexpand(true);
     detail_view.append(&detail_stack);
+
+    let enabled_ids = crate::config::get().layout.sidebar_items;
+    let external_tabs: Vec<_> = crate::modules_gen::all_modules()
+        .into_iter()
+        .filter_map(|desc| {
+            if desc.id == "system" || !enabled_ids.iter().any(|id| id == desc.id) {
+                return None;
+            }
+            desc.system_tab.map(|factory| {
+                let tab = factory(&module_ctx);
+                (tab.id, tab.title, tab.icon, tab.group, tab.build)
+            })
+        })
+        .collect();
+    if !external_tabs.is_empty() {
+        let module_hdr = Label::builder()
+            .label("MODULE SETTINGS")
+            .halign(Align::Start)
+            .margin_top(8)
+            .css_classes(vec!["fav-group-header".to_string()])
+            .build();
+        cat_list.append(&module_hdr);
+        for (id, title, icon, group, build) in external_tabs {
+            let button = make_cat_btn(icon, title, group);
+            let detail_stack_click = detail_stack.clone();
+            let detail_view_click = detail_view.clone();
+            let detail_title_click = detail_title.clone();
+            let ctx_click = module_ctx.clone();
+            let page_id = format!("module-settings-{id}");
+            let title_text = title.to_string();
+            button.connect_clicked(move |_| {
+                if detail_stack_click.child_by_name(&page_id).is_none() {
+                    let widget = build(&ctx_click);
+                    detail_stack_click.add_named(&widget, Some(&page_id));
+                }
+                detail_title_click.set_label(&title_text);
+                detail_stack_click.set_visible_child_name(&page_id);
+                detail_view_click.set_visible(true);
+            });
+            cat_list.append(&button);
+        }
+    }
 
     let make_scroll_page = || -> (ScrolledWindow, Box) {
         let sc = ScrolledWindow::builder()
@@ -635,7 +677,16 @@ pub fn build_system_ui(
             // Ignore bare modifier presses until the actual key is struck
             if matches!(
                 ks,
-                "Super_L" | "Super_R" | "Shift_L" | "Shift_R" | "Control_L" | "Control_R" | "Alt_L" | "Alt_R" | "Meta_L" | "Meta_R"
+                "Super_L"
+                    | "Super_R"
+                    | "Shift_L"
+                    | "Shift_R"
+                    | "Control_L"
+                    | "Control_R"
+                    | "Alt_L"
+                    | "Alt_R"
+                    | "Meta_L"
+                    | "Meta_R"
             ) {
                 return glib::Propagation::Stop;
             }
@@ -684,8 +735,16 @@ pub fn build_system_ui(
         ("killactive", "Close Win", ""),
         ("togglefloating", "Float", ""),
         ("fullscreen", "Fullscreen", ""),
-        ("workspace", "Workspace", "Workspace number or name (e.g. 1)..."),
-        ("custom", "Custom", "Raw Hyprlua expr or classic dispatcher, param..."),
+        (
+            "workspace",
+            "Workspace",
+            "Workspace number or name (e.g. 1)...",
+        ),
+        (
+            "custom",
+            "Custom",
+            "Raw Hyprlua expr or classic dispatcher, param...",
+        ),
     ];
     for &(ak, albl, ph) in act_presets {
         let b = Button::builder()
@@ -868,8 +927,10 @@ pub fn build_system_ui(
     let active_section: Rc<RefCell<String>> = Rc::new(RefCell::new("sound".to_string()));
     let cpu_state: Rc<RefCell<Option<(u64, u64)>>> = Rc::new(RefCell::new(None));
     let wifi_pw_target: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let keybinds_cache: Rc<RefCell<Vec<keybinds::KeybindEntry>>> = Rc::new(RefCell::new(Vec::new()));
-    let last_overview_snap: Rc<RefCell<Option<overview::OverviewSnapshot>>> = Rc::new(RefCell::new(None));
+    let keybinds_cache: Rc<RefCell<Vec<keybinds::KeybindEntry>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let last_overview_snap: Rc<RefCell<Option<overview::OverviewSnapshot>>> =
+        Rc::new(RefCell::new(None));
     let wall_thumb_cache: Rc<RefCell<HashMap<String, gtk4::gdk::Texture>>> =
         Rc::new(RefCell::new(HashMap::new()));
     let wall_img_slots: Rc<RefCell<HashMap<String, Picture>>> =
@@ -901,7 +962,11 @@ pub fn build_system_ui(
             let tx_bg = tx_ref.clone();
             match section {
                 "settings" => {
-                    settings::render_settings_page(&sett_box_ref, &reload_theme_ref, &apply_tabs_ref);
+                    settings::render_settings_page(
+                        &sett_box_ref,
+                        &reload_theme_ref,
+                        &apply_tabs_ref,
+                    );
                 }
                 "styling" => {
                     styling::render_styling_page(&style_box_ref, &reload_theme_ref);
@@ -913,12 +978,15 @@ pub fn build_system_ui(
                 }
                 "network" => {
                     std::thread::spawn(move || {
-                        let _ = tx_bg.send(SystemMsg::Network(network::fetch_network_snapshot(rescan_wifi)));
+                        let _ = tx_bg.send(SystemMsg::Network(network::fetch_network_snapshot(
+                            rescan_wifi,
+                        )));
                     });
                 }
                 "bluetooth" => {
                     std::thread::spawn(move || {
-                        let _ = tx_bg.send(SystemMsg::Bluetooth(bluetooth::fetch_bluetooth_snapshot()));
+                        let _ =
+                            tx_bg.send(SystemMsg::Bluetooth(bluetooth::fetch_bluetooth_snapshot()));
                     });
                 }
                 "themes" => {
@@ -928,19 +996,23 @@ pub fn build_system_ui(
                 }
                 "wallpapers" => {
                     std::thread::spawn(move || {
-                        let _ = tx_bg.send(SystemMsg::Wallpapers(wallpapers::fetch_wallpapers_snapshot()));
+                        let _ = tx_bg.send(SystemMsg::Wallpapers(
+                            wallpapers::fetch_wallpapers_snapshot(),
+                        ));
                     });
                 }
                 "displays" => {
                     std::thread::spawn(move || {
-                        let _ = tx_bg.send(SystemMsg::Displays(displays::fetch_displays_snapshot()));
+                        let _ =
+                            tx_bg.send(SystemMsg::Displays(displays::fetch_displays_snapshot()));
                     });
                 }
                 "keybinds" => {
                     keybinds::render_dashboard_binds_tab(&kbd_dash_ref, &apply_tabs_ref, &tx_ref);
                     keybinds::render_vim_binds_tab(&kbd_vim_ref, &apply_tabs_ref);
                     std::thread::spawn(move || {
-                        let _ = tx_bg.send(SystemMsg::Keybinds(keybinds::fetch_keybinds_snapshot()));
+                        let _ =
+                            tx_bg.send(SystemMsg::Keybinds(keybinds::fetch_keybinds_snapshot()));
                     });
                 }
                 "overview" => {
@@ -1264,7 +1336,12 @@ pub fn build_system_ui(
                 SystemMsg::Keybinds(binds) => {
                     *kbd_cache_r.borrow_mut() = binds;
                     let q = kbd_search_r.text().to_string();
-                    keybinds::render_keybinds_page(&kbd_box_r, &kbd_cache_r.borrow(), &q, &refresh_for_ui);
+                    keybinds::render_keybinds_page(
+                        &kbd_box_r,
+                        &kbd_cache_r.borrow(),
+                        &q,
+                        &refresh_for_ui,
+                    );
                 }
                 SystemMsg::Overview(snap) => {
                     *last_ov_r.borrow_mut() = Some(snap.clone());
@@ -1310,13 +1387,11 @@ pub fn build_system_ui(
     }
 }
 
-
 pub(super) fn clear_box(b: &Box) {
     while let Some(child) = b.first_child() {
         b.remove(&child);
     }
 }
-
 
 pub(super) fn attach_apply_on_release(scale: &Scale, on_commit: Rc<dyn Fn()>) {
     let is_pressed = Rc::new(Cell::new(false));
@@ -1364,12 +1439,12 @@ pub(super) fn attach_apply_on_release(scale: &Scale, on_commit: Rc<dyn Fn()>) {
     });
 }
 
-
 pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::ModuleHandle {
     let ui = std::rc::Rc::new(build_system_ui(
         ctx.close_drawer.clone(),
         ctx.reload_theme.clone(),
         ctx.apply_tabs.clone(),
+        ctx.clone(),
     ));
     let ui_show = ui.clone();
     crate::module_api::ModuleHandle {

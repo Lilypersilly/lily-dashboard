@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 enum UploadMsg {
@@ -180,7 +180,7 @@ pub fn build_drive_ui() -> Box {
             .title("Select File")
             .action(FileChooserAction::Open)
             .build();
-            
+
         let path_cb = path_clone_f.clone();
         let lbl_cb = lbl_clone_f.clone();
         dialog.connect_response(move |d, res| {
@@ -205,7 +205,7 @@ pub fn build_drive_ui() -> Box {
             .title("Select Folder")
             .action(FileChooserAction::SelectFolder)
             .build();
-            
+
         let path_cb = path_clone_d.clone();
         let lbl_cb = lbl_clone_d.clone();
         dialog.connect_response(move |d, res| {
@@ -270,7 +270,11 @@ pub fn build_drive_ui() -> Box {
         let src_path = Path::new(&local_path);
         let dest_path = if src_path.is_dir() {
             let folder_name = src_path.file_name().unwrap_or_default().to_string_lossy();
-            let separator = if remote.ends_with('/') || remote.ends_with(':') { "" } else { "/" };
+            let separator = if remote.ends_with('/') || remote.ends_with(':') {
+                ""
+            } else {
+                "/"
+            };
             format!("{}{}{}", remote, separator, folder_name)
         } else {
             remote

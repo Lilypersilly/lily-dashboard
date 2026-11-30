@@ -503,11 +503,7 @@ where
                         .iter()
                         .enumerate()
                         .filter_map(|(idx, r)| {
-                            let s = app_match_score(
-                                &r.app,
-                                query,
-                                pin_set.contains(&r.app.name),
-                            )?;
+                            let s = app_match_score(&r.app, query, pin_set.contains(&r.app.name))?;
                             Some((s, idx))
                         })
                         .collect();
@@ -686,10 +682,7 @@ where
         launch_activate();
     });
 
-    LauncherUi {
-        root,
-        search_entry,
-    }
+    LauncherUi { root, search_entry }
 }
 
 /// Scores an app against a non-empty lowercase query so exact/prefix/word-start name & binary
@@ -866,7 +859,8 @@ fn eval_quick_math(raw: &str) -> Option<(String, String)> {
             toks.push(MathTok::Num(v));
             continue;
         }
-        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) {
+        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
             let start = i;
             let mut dot = false;
             while i < chars.len() {
@@ -933,14 +927,31 @@ fn eval_quick_math(raw: &str) -> Option<(String, String)> {
     let is_fn = |s: &str| {
         matches!(
             s,
-            "sqrt" | "cbrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "ln" | "log" | "log2" | "abs" | "round" | "floor" | "ceil"
+            "sqrt"
+                | "cbrt"
+                | "sin"
+                | "cos"
+                | "tan"
+                | "asin"
+                | "acos"
+                | "atan"
+                | "ln"
+                | "log"
+                | "log2"
+                | "abs"
+                | "round"
+                | "floor"
+                | "ceil"
         )
     };
     for tok in toks {
         if let Some(prev) = full.last() {
             let ins = match (prev, &tok) {
                 (MathTok::Num(_), MathTok::Ident(_) | MathTok::LParen) => true,
-                (MathTok::RParen | MathTok::Bang, MathTok::Num(_) | MathTok::Ident(_) | MathTok::LParen) => true,
+                (
+                    MathTok::RParen | MathTok::Bang,
+                    MathTok::Num(_) | MathTok::Ident(_) | MathTok::LParen,
+                ) => true,
                 (MathTok::Ident(id), MathTok::LParen) => !is_fn(id),
                 _ => false,
             };
@@ -1102,9 +1113,7 @@ fn build_cached_app_row(
     let is_pinned = pinned_rc.borrow().contains(&app.name);
     let is_preloaded = preloaded_rc.borrow().contains(&app.name);
 
-    let row_box = Box::builder()
-        .orientation(Orientation::Horizontal)
-        .build();
+    let row_box = Box::builder().orientation(Orientation::Horizontal).build();
 
     let mut btn_classes = vec!["fav-item-btn".to_string()];
     if is_pinned || is_preload_section {
@@ -1214,7 +1223,11 @@ fn build_cached_app_row(
         let cur_preloaded = preloaded_ctx.borrow().contains(&app_ctx.name);
 
         let pin_btn = Button::builder()
-            .label(if cur_pinned { "Unpin App" } else { "Pin App to Top" })
+            .label(if cur_pinned {
+                "Unpin App"
+            } else {
+                "Pin App to Top"
+            })
             .css_classes(vec!["fav-hide-btn".to_string()])
             .build();
 

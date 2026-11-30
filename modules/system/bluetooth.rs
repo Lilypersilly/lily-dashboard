@@ -25,7 +25,6 @@ pub(super) struct BluetoothSnapshot {
     devices: Vec<BluetoothDevice>,
 }
 
-
 pub(super) fn fetch_bluetooth_snapshot() -> BluetoothSnapshot {
     if !crate::config::bin_exists("bluetoothctl") {
         return BluetoothSnapshot {
@@ -173,7 +172,6 @@ pub(super) fn bt_device_glyph(icon: &str) -> &'static str {
     }
 }
 
-
 pub(super) fn render_bluetooth_page(
     container: &Box,
     status_lbl: &Label,
@@ -270,7 +268,10 @@ pub(super) fn render_bluetooth_page(
                 let msg = if ok {
                     format!("Bluetooth turned {}", arg)
                 } else {
-                    format!("Failed to turn Bluetooth {} (is bluetooth.service running?)", arg)
+                    format!(
+                        "Failed to turn Bluetooth {} (is bluetooth.service running?)",
+                        arg
+                    )
                 };
                 let _ = tx_bg.send(SystemMsg::BluetoothAction(msg));
             });
@@ -278,7 +279,11 @@ pub(super) fn render_bluetooth_page(
     }
 
     let scan_btn = Button::builder()
-        .label(if snap.discovering { "Scanning..." } else { "Scan (8s)" })
+        .label(if snap.discovering {
+            "Scanning..."
+        } else {
+            "Scan (8s)"
+        })
         .css_classes(vec!["fav-item-btn".to_string()])
         .sensitive(snap.powered && !snap.discovering)
         .hexpand(true)
@@ -296,7 +301,9 @@ pub(super) fn render_bluetooth_page(
                 let _ = Command::new("bluetoothctl")
                     .args(["--timeout", "8", "scan", "on"])
                     .output();
-                let _ = tx_bg.send(SystemMsg::BluetoothAction("Bluetooth scan complete".to_string()));
+                let _ = tx_bg.send(SystemMsg::BluetoothAction(
+                    "Bluetooth scan complete".to_string(),
+                ));
             });
         });
     }
@@ -332,8 +339,16 @@ pub(super) fn render_bluetooth_page(
         return;
     }
 
-    let paired_devs: Vec<&BluetoothDevice> = snap.devices.iter().filter(|d| d.paired || d.connected).collect();
-    let avail_devs: Vec<&BluetoothDevice> = snap.devices.iter().filter(|d| !d.paired && !d.connected).collect();
+    let paired_devs: Vec<&BluetoothDevice> = snap
+        .devices
+        .iter()
+        .filter(|d| d.paired || d.connected)
+        .collect();
+    let avail_devs: Vec<&BluetoothDevice> = snap
+        .devices
+        .iter()
+        .filter(|d| !d.paired && !d.connected)
+        .collect();
 
     let render_dev_list = |title: &str, devs: &[&BluetoothDevice]| {
         if devs.is_empty() {
@@ -542,4 +557,3 @@ pub(super) fn render_bluetooth_page(
     render_dev_list("PAIRED & CONNECTED", &paired_devs);
     render_dev_list("DISCOVERED NEARBY", &avail_devs);
 }
-

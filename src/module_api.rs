@@ -9,7 +9,7 @@
 //! // @dash-id: my_tab
 //! // @dash-title: My Tab
 //! // @dash-lifecycle: stateful   // stateless | stateful | visible_only
-//! // @dash-hooks: init, shutdown, visibility
+//! // @dash-hooks: init, shutdown, visibility, system_tab
 //! // Dashpendencies: reqwest = "0.12", chrono = "0.4"
 //! ```
 
@@ -45,6 +45,14 @@ pub struct ModuleContext {
     pub switch_tab: Rc<dyn Fn(&str)>,
     pub events: Rc<RefCell<EventBus>>,
     storage_registry: Rc<ModuleStorageRegistry>,
+}
+
+pub struct SystemSubTab {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub group: &'static str,
+    pub build: fn(&ModuleContext) -> Widget,
 }
 
 impl ModuleContext {
@@ -184,9 +192,7 @@ impl ModuleStorageRegistry {
                 generation: 0,
             })),
         };
-        self.stores
-            .borrow_mut()
-            .insert(module_id, storage.clone());
+        self.stores.borrow_mut().insert(module_id, storage.clone());
         storage
     }
 
@@ -353,6 +359,7 @@ pub struct ModuleDescriptor {
     pub init: Option<fn()>,
     pub shutdown: Option<fn()>,
     pub on_visibility: Option<fn(bool)>,
+    pub system_tab: Option<fn(&ModuleContext) -> SystemSubTab>,
 }
 
 // ==========================================
@@ -597,10 +604,7 @@ pub fn load_or_create_vault_passwords() -> Result<String, String> {
 
 pub fn save_vault_passwords(content: &str) -> Result<(), String> {
     let lock = VAULT_BRIDGE.get_or_init(|| Mutex::new(None));
-    let func = lock
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|b| b.save));
+    let func = lock.lock().ok().and_then(|g| g.as_ref().map(|b| b.save));
     match func {
         Some(f) => f(content),
         None => Err("Locker module is not installed in modules/.".to_string()),
@@ -728,7 +732,9 @@ pub fn launch_color_picker_with_cb(
                 if !slurp_out.status.success() {
                     return None;
                 }
-                let geom = String::from_utf8_lossy(&slurp_out.stdout).trim().to_string();
+                let geom = String::from_utf8_lossy(&slurp_out.stdout)
+                    .trim()
+                    .to_string();
                 if geom.is_empty() {
                     return None;
                 }

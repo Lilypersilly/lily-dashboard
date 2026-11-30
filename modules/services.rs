@@ -779,10 +779,32 @@ pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modul
             re();
         });
     };
-    let f_btns = [btn_f_all.clone(), btn_f_active.clone(), btn_f_failed.clone()];
-    wire_filter(&btn_f_all, FilterMode::All, f_btns.clone(), cur_filter.clone(), rerender_list.clone());
-    wire_filter(&btn_f_active, FilterMode::Active, f_btns.clone(), cur_filter.clone(), rerender_list.clone());
-    wire_filter(&btn_f_failed, FilterMode::Failed, f_btns, cur_filter.clone(), rerender_list.clone());
+    let f_btns = [
+        btn_f_all.clone(),
+        btn_f_active.clone(),
+        btn_f_failed.clone(),
+    ];
+    wire_filter(
+        &btn_f_all,
+        FilterMode::All,
+        f_btns.clone(),
+        cur_filter.clone(),
+        rerender_list.clone(),
+    );
+    wire_filter(
+        &btn_f_active,
+        FilterMode::Active,
+        f_btns.clone(),
+        cur_filter.clone(),
+        rerender_list.clone(),
+    );
+    wire_filter(
+        &btn_f_failed,
+        FilterMode::Failed,
+        f_btns,
+        cur_filter.clone(),
+        rerender_list.clone(),
+    );
 
     // Wire Search Bar
     {
@@ -872,14 +894,7 @@ pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modul
                                 .unwrap_or(false);
                             if matches_open && dv_l.is_visible() {
                                 render_detail_pane(
-                                    &dv_l,
-                                    &detail,
-                                    &cfg_l,
-                                    &sel_l,
-                                    &st_l,
-                                    &open_l,
-                                    &act_l,
-                                    &re_l,
+                                    &dv_l, &detail, &cfg_l, &sel_l, &st_l, &open_l, &act_l, &re_l,
                                 );
                             }
                         }
@@ -988,7 +1003,11 @@ fn render_service_list(
             .cmp(&a.is_failed())
             .then_with(|| b.frozen.cmp(&a.frozen))
             .then_with(|| b.is_running().cmp(&a.is_running()))
-            .then_with(|| a.short_name.to_lowercase().cmp(&b.short_name.to_lowercase()))
+            .then_with(|| {
+                a.short_name
+                    .to_lowercase()
+                    .cmp(&b.short_name.to_lowercase())
+            })
     };
 
     pinned.sort_by(sort_cmp);
@@ -1022,7 +1041,11 @@ fn render_service_list(
     let cap = if query.is_empty() { 60 } else { 100 };
     if !others.is_empty() {
         let hdr_text = if others.len() > cap {
-            format!("ALL SERVICES (showing {} of {} — search to filter)", cap, others.len())
+            format!(
+                "ALL SERVICES (showing {} of {} — search to filter)",
+                cap,
+                others.len()
+            )
         } else {
             format!("SERVICES ({})", others.len())
         };
@@ -1079,9 +1102,7 @@ fn build_service_row(
     trigger_action: &Rc<dyn Fn(Scope, String, &'static str, &'static [&'static str])>,
     rerender_weak: &Rc<RefCell<Option<Rc<dyn Fn()>>>>,
 ) -> Box {
-    let row_box = Box::builder()
-        .orientation(Orientation::Horizontal)
-        .build();
+    let row_box = Box::builder().orientation(Orientation::Horizontal).build();
 
     let mut classes = vec!["fav-item-btn".to_string()];
     if is_selected || (is_pinned && item.is_running()) {
@@ -1216,25 +1237,23 @@ fn build_service_row(
             .spacing(4)
             .build();
 
-        let add_action_btn = |label: &str,
-                              css: &str,
-                              action: &'static str,
-                              extra: &'static [&'static str]| {
-            let b = Button::builder()
-                .label(label)
-                .css_classes(vec![css.to_string()])
-                .build();
-            let pop_w = popover.downgrade();
-            let act_c = act_ctx.clone();
-            let u_c = item_ctx.unit.clone();
-            b.connect_clicked(move |_| {
-                if let Some(p) = pop_w.upgrade() {
-                    p.popdown();
-                }
-                act_c(scope, u_c.clone(), action, extra);
-            });
-            menu_box.append(&b);
-        };
+        let add_action_btn =
+            |label: &str, css: &str, action: &'static str, extra: &'static [&'static str]| {
+                let b = Button::builder()
+                    .label(label)
+                    .css_classes(vec![css.to_string()])
+                    .build();
+                let pop_w = popover.downgrade();
+                let act_c = act_ctx.clone();
+                let u_c = item_ctx.unit.clone();
+                b.connect_clicked(move |_| {
+                    if let Some(p) = pop_w.upgrade() {
+                        p.popdown();
+                    }
+                    act_c(scope, u_c.clone(), action, extra);
+                });
+                menu_box.append(&b);
+            };
 
         // 1. Start or Stop
         if item_ctx.is_running() {
@@ -1416,7 +1435,10 @@ fn render_detail_pane(
     }
 
     let state_text = if is_frozen {
-        format!("PAUSED (frozen) • {} ({})", detail.active_state, detail.sub_state)
+        format!(
+            "PAUSED (frozen) • {} ({})",
+            detail.active_state, detail.sub_state
+        )
     } else {
         format!("{} ({})", detail.active_state, detail.sub_state)
     };
@@ -1448,7 +1470,10 @@ fn render_detail_pane(
     add_kv("Unit", &detail.unit);
     add_kv("State", &state_text);
     add_kv("Boot", &detail.boot_state);
-    add_kv("PID / RAM", &format!("{}  •  {}", detail.main_pid, detail.memory_str));
+    add_kv(
+        "PID / RAM",
+        &format!("{}  •  {}", detail.main_pid, detail.memory_str),
+    );
     if detail.since != "—" {
         add_kv("Since", &detail.since);
     }

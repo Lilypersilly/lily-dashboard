@@ -38,7 +38,6 @@ pub(super) struct NetworkSnapshot {
     saved_inactive: Vec<SavedConn>,
 }
 
-
 pub(super) fn split_nmcli_terse(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
@@ -188,7 +187,6 @@ pub(super) fn fetch_network_snapshot(rescan_wifi: bool) -> NetworkSnapshot {
     snap
 }
 
-
 pub(super) fn render_network_page(
     container: &Box,
     status_lbl: &Label,
@@ -293,7 +291,11 @@ pub(super) fn render_network_page(
             .css_classes(vec!["fav-group-header".to_string()])
             .build();
         let wifi_toggle = Button::builder()
-            .label(if snap.wifi_enabled { "Wi-Fi: ON" } else { "Wi-Fi: OFF" })
+            .label(if snap.wifi_enabled {
+                "Wi-Fi: ON"
+            } else {
+                "Wi-Fi: OFF"
+            })
             .css_classes(if snap.wifi_enabled {
                 vec!["plan-fmt-btn".to_string(), "active".to_string()]
             } else {
@@ -419,10 +421,7 @@ pub(super) fn render_network_page(
                 if net.in_use {
                     classes.push("pinned".to_string());
                 }
-                let btn = Button::builder()
-                    .css_classes(classes)
-                    .hexpand(true)
-                    .build();
+                let btn = Button::builder().css_classes(classes).hexpand(true).build();
                 let row = Box::builder()
                     .orientation(Orientation::Horizontal)
                     .spacing(8)
@@ -565,4 +564,3 @@ pub(super) fn render_network_page(
         }
     }
 }
-

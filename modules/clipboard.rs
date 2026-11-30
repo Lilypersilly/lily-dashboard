@@ -23,8 +23,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{
-    Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
+    Mutex, OnceLock,
 };
 use std::time::Duration;
 
@@ -52,7 +52,10 @@ impl ClipItem {
             ClipPayload::ImagePng(bytes) => {
                 let kb = bytes.len() / 1024;
                 if kb >= 1024 {
-                    format!("󰋩 Image ({:.1} MB PNG)", bytes.len() as f64 / (1024.0 * 1024.0))
+                    format!(
+                        "󰋩 Image ({:.1} MB PNG)",
+                        bytes.len() as f64 / (1024.0 * 1024.0)
+                    )
                 } else {
                     format!("󰋩 Image ({} KB PNG)", kb.max(1))
                 }
@@ -106,8 +109,16 @@ fn encode_base64(input: &[u8]) -> String {
     let mut i = 0;
     while i < input.len() {
         let b0 = input[i] as u32;
-        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let b1 = if i + 1 < input.len() {
+            input[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < input.len() {
+            input[i + 2] as u32
+        } else {
+            0
+        };
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
         out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
@@ -311,7 +322,10 @@ fn spawn_wl_paste_watcher(mime_type: &'static str, is_image: bool) {
             return;
         };
 
-        if let Ok(mut list) = WATCHER_CHILDREN.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        if let Ok(mut list) = WATCHER_CHILDREN
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+        {
             list.push(child);
         }
 
@@ -686,10 +700,16 @@ fn build_clip_row(
     let tooltip = match &item.payload {
         ClipPayload::Text(full) => {
             let truncated: String = full.chars().take(400).collect();
-            format!("Left-click to copy | Right-click to Pin or Delete\n\n{}", truncated)
+            format!(
+                "Left-click to copy | Right-click to Pin or Delete\n\n{}",
+                truncated
+            )
         }
         ClipPayload::ImagePng(_) => {
-            format!("Left-click to copy image | Right-click to Pin or Delete\n{}", preview)
+            format!(
+                "Left-click to copy image | Right-click to Pin or Delete\n{}",
+                preview
+            )
         }
     };
 

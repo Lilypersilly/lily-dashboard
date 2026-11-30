@@ -222,4 +222,3 @@ pub(super) fn render_displays_page(
     });
     container.append(&reload_hypr_btn);
 }
-

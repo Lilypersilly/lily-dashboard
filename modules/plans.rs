@@ -266,10 +266,7 @@ fn populate_plan_buttons(
 
     if plans.is_empty() {
         let empty = Label::builder()
-            .label(&format!(
-                "No .txt/.md files found in\n{}",
-                dir.display()
-            ))
+            .label(&format!("No .txt/.md files found in\n{}", dir.display()))
             .wrap(true)
             .css_classes(vec!["fav-score-badge".to_string()])
             .margin_top(16)
@@ -332,13 +329,7 @@ fn populate_plan_buttons(
                         }
                     }
                 }
-                populate_plan_buttons(
-                    &files_save,
-                    &detail_save,
-                    &guard_save,
-                    &expand_save,
-                    None,
-                );
+                populate_plan_buttons(&files_save, &detail_save, &guard_save, &expand_save, None);
             });
 
             let commit_btn = commit_rename.clone();
@@ -376,9 +367,7 @@ fn populate_plan_buttons(
             "->".to_string()
         };
 
-        let row_box = Box::builder()
-            .orientation(Orientation::Horizontal)
-            .build();
+        let row_box = Box::builder().orientation(Orientation::Horizontal).build();
 
         let btn = Button::builder()
             .css_classes(vec!["fav-item-btn".to_string()])
@@ -1009,9 +998,7 @@ fn render_plan_file(
                 );
             });
 
-            let drag_source = DragSource::builder()
-                .actions(gdk::DragAction::MOVE)
-                .build();
+            let drag_source = DragSource::builder().actions(gdk::DragAction::MOVE).build();
 
             let src_idx = line_idx as u32;
             drag_source.connect_prepare(move |_, _, _| {
@@ -1063,13 +1050,7 @@ fn render_plan_file(
                         let expand_re = expand_drop.clone();
                         glib::idle_add_local_once(move || {
                             render_plan_file(
-                                &path_re,
-                                &files_re,
-                                &detail_re,
-                                &guard_re,
-                                &expand_re,
-                                true,
-                                None,
+                                &path_re, &files_re, &detail_re, &guard_re, &expand_re, true, None,
                             );
                         });
                         return true;
@@ -1141,10 +1122,7 @@ fn build_composer_dock(
         if kind == FormatKind::Check {
             classes.push("active".to_string());
         }
-        let btn = Button::builder()
-            .label(label)
-            .css_classes(classes)
-            .build();
+        let btn = Button::builder().label(label).css_classes(classes).build();
         mode_buttons.push(btn);
     }
 

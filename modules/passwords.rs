@@ -196,12 +196,11 @@ fn delete_entry(target_line_idx: usize) {
     }
 }
 
-/// Pulls cryptographically secure local bytes and modulates them using a 
+/// Pulls cryptographically secure local bytes and modulates them using a
 /// Quantum-Seeded Random API. Falls back to pure local entropy if offline.
 fn generate_quantum_password(len: usize) -> (String, bool) {
-    const CHARSET: &[u8] =
-        b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*-_";
-    
+    const CHARSET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*-_";
+
     // 1. Base Entropy: Generate local cryptographically secure bytes
     let mut random_bytes = vec![0u8; len * 2];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -211,22 +210,24 @@ fn generate_quantum_password(len: usize) -> (String, bool) {
     // 2. Quantum Modulation: Fetch a 9-digit quantum number from Lizaonair API
     let mut quantum_success = false;
     let url = "https://lizaonair.com/qrng/?min=100000000&max=999999999";
-    
+
     if let Ok(output) = std::process::Command::new("curl")
         .args([
-            "-sL", 
-            "-H", "Accept: application/json", 
-            "--max-time", "2", 
-            url
+            "-sL",
+            "-H",
+            "Accept: application/json",
+            "--max-time",
+            "2",
+            url,
         ])
-        .output() 
+        .output()
     {
         if output.status.success() {
             if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                 // Ensure "value" is an actual number (not null!)
                 if let Some(num) = json.get("value").and_then(|v| v.as_u64()) {
                     let quantum_entropy = num.to_string().into_bytes();
-                    
+
                     if !quantum_entropy.is_empty() {
                         for (i, byte) in random_bytes.iter_mut().enumerate() {
                             let q_byte = quantum_entropy[i % quantum_entropy.len()];
@@ -241,7 +242,7 @@ fn generate_quantum_password(len: usize) -> (String, bool) {
 
     // 3. Convert modulated bytes to characters using Rejection Sampling
     let mut password = String::new();
-    let max_valid = 256 - (256 % CHARSET.len()); 
+    let max_valid = 256 - (256 % CHARSET.len());
 
     for byte in random_bytes {
         let b = byte as usize;
@@ -277,10 +278,7 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
-pub fn build_passwords_ui(
-    popover_guard: Rc<Cell<usize>>,
-    open_locker_cb: Rc<dyn Fn()>,
-) -> Box {
+pub fn build_passwords_ui(popover_guard: Rc<Cell<usize>>, open_locker_cb: Rc<dyn Fn()>) -> Box {
     let root = Box::builder()
         .orientation(Orientation::Vertical)
         .spacing(8)
@@ -407,7 +405,7 @@ pub fn build_passwords_ui(
                 Ok((pwd, is_quantum)) => {
                     pass_entry_clone.set_text(&pwd);
                     btn_clone.set_sensitive(true);
-                    
+
                     if is_quantum {
                         // Success! Flash "Quantum!" so you know it used the API
                         btn_clone.set_label("Quantum!");
@@ -442,7 +440,9 @@ pub fn build_passwords_ui(
     let target_btn = Button::builder()
         .label("Save to: 󰌾 Locker")
         .css_classes(vec!["plan-fmt-btn".to_string(), "active".to_string()])
-        .tooltip_text("Toggle whether new logins save to the encrypted Locker or plaintext passwords.txt")
+        .tooltip_text(
+            "Toggle whether new logins save to the encrypted Locker or plaintext passwords.txt",
+        )
         .visible(is_locker_loaded())
         .build();
 
@@ -654,7 +654,13 @@ pub fn build_passwords_ui(
         form_save.set_visible(false);
         toggle_save.set_visible(true);
         sync_save();
-        populate_password_list(&list_save, &query_save.borrow(), &rev_save, &guard_save, &sync_save);
+        populate_password_list(
+            &list_save,
+            &query_save.borrow(),
+            &rev_save,
+            &guard_save,
+            &sync_save,
+        );
     });
 
     let commit_btn = commit_save.clone();
@@ -698,7 +704,14 @@ fn populate_password_list(
                     continue;
                 }
             }
-            append_entry_row(container, &item, query, revealed_set, popover_guard, sync_locker_ui);
+            append_entry_row(
+                container,
+                &item,
+                query,
+                revealed_set,
+                popover_guard,
+                sync_locker_ui,
+            );
             locker_shown += 1;
             total_shown += 1;
         }
@@ -734,7 +747,14 @@ fn populate_password_list(
                 continue;
             }
         }
-        append_entry_row(container, &item, query, revealed_set, popover_guard, sync_locker_ui);
+        append_entry_row(
+            container,
+            &item,
+            query,
+            revealed_set,
+            popover_guard,
+            sync_locker_ui,
+        );
         plain_shown += 1;
         total_shown += 1;
     }
@@ -765,9 +785,7 @@ fn append_entry_row(
     let key = (item.from_locker, item.line_idx);
     let is_revealed = revealed_set.borrow().contains(&key);
 
-    let row_box = Box::builder()
-        .orientation(Orientation::Horizontal)
-        .build();
+    let row_box = Box::builder().orientation(Orientation::Horizontal).build();
 
     let btn = Button::builder()
         .css_classes(vec!["fav-item-btn".to_string()])

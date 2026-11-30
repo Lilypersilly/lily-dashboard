@@ -25,7 +25,7 @@ pub mod plans;
 pub mod scicalc;
 #[path = "../modules/services.rs"]
 pub mod services;
-#[path = "../modules/system.rs"]
+#[path = "../modules/system/mod.rs"]
 pub mod system;
 #[path = "../modules/tasks.rs"]
 pub mod tasks;
@@ -44,6 +44,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "clipboard",
@@ -53,6 +54,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: Some(clipboard::init),
             shutdown: Some(clipboard::shutdown),
             on_visibility: Some(clipboard::set_enabled),
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "drive",
@@ -62,6 +64,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "favs",
@@ -71,6 +74,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: Some(favorites::set_enabled),
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "run",
@@ -80,6 +84,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: Some(launcher::init),
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "locker",
@@ -89,6 +94,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: Some(locker::init),
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "music",
@@ -98,6 +104,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "passwords",
@@ -107,6 +114,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: Some(passwords::init),
             shutdown: Some(passwords::shutdown),
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "plans",
@@ -116,6 +124,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "scicalc",
@@ -125,6 +134,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "services",
@@ -134,6 +144,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "system",
@@ -143,6 +154,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "tasks",
@@ -152,6 +164,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "timers",
@@ -161,6 +174,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: None,
             shutdown: None,
             on_visibility: None,
+            system_tab: None,
         },
         ModuleDescriptor {
             id: "usb",
@@ -170,6 +184,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
             init: Some(usb_drives::init),
             shutdown: None,
             on_visibility: Some(usb_drives::set_enabled),
+            system_tab: None,
         },
     ]
 }

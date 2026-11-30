@@ -133,7 +133,12 @@ pub(super) fn append_collapsible_section(
     container.append(&hdr_btn);
     container.append(body);
 
-    let mut kw = format!("{} {} {}", key, title.to_lowercase(), summary.to_lowercase());
+    let mut kw = format!(
+        "{} {} {}",
+        key,
+        title.to_lowercase(),
+        summary.to_lowercase()
+    );
     collect_widget_keywords(body.upcast_ref(), &mut kw);
     SETTINGS_SECTIONS_REG.with(|reg| {
         reg.borrow_mut()
@@ -339,8 +344,17 @@ pub(super) fn render_settings_page(
     let sound_sum = if !cfg.sounds_enabled {
         "Sounds OFF".to_string()
     } else if let Some(sk) = crate::sounds::active_sound_style_key(&cfg) {
-        let link_tag = if cfg.sound_unlinked { "Unlinked" } else { "Linked" };
-        format!("{} ({}) · {}%", sk, link_tag, (cfg.sound_volume * 100.0).round() as i32)
+        let link_tag = if cfg.sound_unlinked {
+            "Unlinked"
+        } else {
+            "Linked"
+        };
+        format!(
+            "{} ({}) · {}%",
+            sk,
+            link_tag,
+            (cfg.sound_volume * 100.0).round() as i32
+        )
     } else {
         "Silent".to_string()
     };
@@ -784,7 +798,11 @@ pub(super) fn render_settings_page(
             &lay_card,
             "Edge Trigger Activation",
             &[("click", "Click Only"), ("hover", "Hover to Open")],
-            if cfg.layout.trigger_hover_open { "hover" } else { "click" },
+            if cfg.layout.trigger_hover_open {
+                "hover"
+            } else {
+                "click"
+            },
             Rc::new(move |val| {
                 let hov = val == "hover";
                 crate::config::update(|c| c.layout.trigger_hover_open = hov);
@@ -796,7 +814,8 @@ pub(super) fn render_settings_page(
     // Monitor pinning
     {
         let monitors = crate::config::list_connected_monitors();
-        let mut mon_opts: Vec<(String, String)> = vec![("".to_string(), "Follow Active".to_string())];
+        let mut mon_opts: Vec<(String, String)> =
+            vec![("".to_string(), "Follow Active".to_string())];
         for m in monitors {
             mon_opts.push((m.clone(), m));
         }
@@ -1036,12 +1055,11 @@ pub(super) fn render_settings_page(
                 };
                 let mut candidate = base.clone();
                 let mut n = 2usize;
-                while c
-                    .layout
-                    .sidebar_items
-                    .iter()
-                    .any(|it| it.strip_prefix("folder:").map(|f| f.trim() == candidate).unwrap_or(false))
-                {
+                while c.layout.sidebar_items.iter().any(|it| {
+                    it.strip_prefix("folder:")
+                        .map(|f| f.trim() == candidate)
+                        .unwrap_or(false)
+                }) {
                     candidate = format!("{} {}", base, n);
                     n += 1;
                 }
@@ -1142,7 +1160,10 @@ pub(super) fn render_settings_page(
                 .css_classes(vec!["plan-fmt-btn".to_string()])
                 .tooltip_text("Click to load into sidebar")
                 .build();
-            let row_inner = Box::builder().orientation(Orientation::Horizontal).spacing(4).build();
+            let row_inner = Box::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(4)
+                .build();
             row_inner.append(
                 &Label::builder()
                     .label(title)
@@ -1417,7 +1438,9 @@ pub(super) fn render_settings_page(
             .actions(gtk4::gdk::DragAction::MOVE)
             .build();
         drag_src.connect_prepare(move |_, _, _| {
-            Some(gtk4::gdk::ContentProvider::for_value(&idx.to_string().to_value()))
+            Some(gtk4::gdk::ContentProvider::for_value(
+                &idx.to_string().to_value(),
+            ))
         });
         let row_d1 = row.clone();
         drag_src.connect_drag_begin(move |_, _| {
@@ -1607,7 +1630,10 @@ pub(super) fn render_settings_page(
         100.0,
         1.0,
         init_r_pct,
-        format!("{}%  (H {}px · D {}px)", init_r_pct as i32, init_hypr_px, init_dash_px),
+        format!(
+            "{}%  (H {}px · D {}px)",
+            init_r_pct as i32, init_hypr_px, init_dash_px
+        ),
     );
     {
         let lbl = round_val_lbl.clone();
@@ -1621,7 +1647,10 @@ pub(super) fn render_settings_page(
             });
             let hypr_px = crate::config::hypr_rounding_px(&updated.hyprland);
             let dash_px = (16.0 * t).round() as i32;
-            lbl.set_label(&format!("{}%  (H {}px · D {}px)", pct as i32, hypr_px, dash_px));
+            lbl.set_label(&format!(
+                "{}%  (H {}px · D {}px)",
+                pct as i32, hypr_px, dash_px
+            ));
             crate::config::hypr_set_keyword("decoration:rounding", &hypr_px.to_string());
             rel_t();
             flush();
@@ -1775,7 +1804,8 @@ pub(super) fn render_settings_page(
             ],
             &cfg.hyprland.active_border_mode,
             Rc::new(move |mode| {
-                let updated = crate::config::update(|c| c.hyprland.active_border_mode = mode.clone());
+                let updated =
+                    crate::config::update(|c| c.hyprland.active_border_mode = mode.clone());
                 if mode == "config" {
                     crate::config::hypr_reload_preserving_overrides();
                 } else {
@@ -1795,7 +1825,8 @@ pub(super) fn render_settings_page(
                 .margin_top(2)
                 .build();
 
-            let resolved_hex = crate::config::resolve_border_color_hex(current_spec, &palette_for_borders);
+            let resolved_hex =
+                crate::config::resolve_border_color_hex(current_spec, &palette_for_borders);
             let r_f = u8::from_str_radix(&resolved_hex[0..2], 16).unwrap_or(233) as f64 / 255.0;
             let g_f = u8::from_str_radix(&resolved_hex[2..4], 16).unwrap_or(117) as f64 / 255.0;
             let b_f = u8::from_str_radix(&resolved_hex[4..6], 16).unwrap_or(202) as f64 / 255.0;
@@ -1817,11 +1848,21 @@ pub(super) fn render_settings_page(
                 .build();
             swatch.set_draw_func(move |_, cr, w, h| {
                 cr.set_source_rgba(r_f, g_f, b_f, 1.0);
-                cr.rectangle(1.0, 1.0, (w as f64 - 2.0).max(2.0), (h as f64 - 2.0).max(2.0));
+                cr.rectangle(
+                    1.0,
+                    1.0,
+                    (w as f64 - 2.0).max(2.0),
+                    (h as f64 - 2.0).max(2.0),
+                );
                 let _ = cr.fill();
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
                 cr.set_line_width(1.0);
-                cr.rectangle(0.5, 0.5, (w as f64 - 1.0).max(2.0), (h as f64 - 1.0).max(2.0));
+                cr.rectangle(
+                    0.5,
+                    0.5,
+                    (w as f64 - 1.0).max(2.0),
+                    (h as f64 - 1.0).max(2.0),
+                );
                 let _ = cr.stroke();
             });
             let hex_lbl = Label::builder()
@@ -2584,7 +2625,8 @@ pub(super) fn render_settings_page(
                         .map(|e| e.eq_ignore_ascii_case("lua"))
                         .unwrap_or(false);
                     if target_lua && (c.paths.keybinds_file.trim().is_empty() || cur_ext_is_conf) {
-                        c.paths.keybinds_file = crate::config::detect_default_keybinds_file_for(true);
+                        c.paths.keybinds_file =
+                            crate::config::detect_default_keybinds_file_for(true);
                     } else if !target_lua
                         && (c.paths.keybinds_file.trim().is_empty() || cur_ext_is_lua)
                     {
@@ -2742,7 +2784,13 @@ pub(super) fn render_settings_page(
         });
     }
     paths_card.append(&save_paths_btn);
-    append_collapsible_section(container, "paths", "PATHS & DEFAULTS", "6 paths", &paths_card);
+    append_collapsible_section(
+        container,
+        "paths",
+        "PATHS & DEFAULTS",
+        "6 paths",
+        &paths_card,
+    );
 
     if !saved_q.trim().is_empty() {
         apply_settings_filter_query(&saved_q);
@@ -2758,4 +2806,3 @@ pub(super) fn render_settings_page(
         }
     }
 }
-
