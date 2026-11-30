@@ -101,6 +101,16 @@ What `ModuleContext` gives you:
         Refreshes sidebar tab layout & chrome settings.
   - `ctx.switch_tab: Rc<dyn Fn(&str)>`
         Jumps to another tab by ID (e.g. `(ctx.switch_tab)("music")`).
+  - `ctx.storage("module_id")`
+        Typed JSON storage in `~/.config/lily-dashboard/modules/`. Calls to
+        `save` are coalesced for 900ms and written atomically; call
+        `save_sensitive` to use owner-only permissions. Pending writes flush
+        automatically when the dashboard exits.
+  - `ctx.events: Rc<RefCell<EventBus>>`
+        Main-thread event bus. Use `EventBus::subscribe_guard` with an
+        `EventFilter` to receive `DashboardEvent` values; dropping the returned
+        guard unsubscribes automatically. Publish namespaced JSON events with
+        `DashboardEvent::Custom`.
 
 What `ModuleHandle` returns:
   - `ModuleHandle::simple(widget)`
@@ -290,5 +300,4 @@ keep these three GTK4 GSK renderer tips in mind for maximum FPS on onscreen rows
      `.pinned`, `.active`, or `.selected`. Because `.fav-item-btn` appears 20+
      times simultaneously in visible list viewports, keeping its idle state lean
      reduces onscreen GPU render nodes ~5x with nearly identical visuals.
-
 

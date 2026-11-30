@@ -76,6 +76,7 @@ fn main() {
         *reload_theme_startup.borrow_mut() = Some(reload_cb);
     });
     app.connect_shutdown(|_| {
+        module_api::flush_storage();
         for m in modules_gen::all_modules() {
             if let Some(shut) = m.shutdown {
                 shut();
@@ -1241,6 +1242,10 @@ fn build_ui(
     stickies_handle: stickies::StickiesHandle,
     reload_theme: Rc<dyn Fn()>,
 ) -> DashHandle {
+    let storage_registry = module_api::ModuleStorageRegistry::new();
+    module_api::install_storage_registry(storage_registry.clone());
+    let events = Rc::new(RefCell::new(module_api::EventBus::new()));
+
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Lily Dashboard")
@@ -2609,6 +2614,8 @@ fn build_ui(
                 stk_sw.set_visible_child_name(id);
             })
         },
+        events: events.clone(),
+        storage_registry,
     };
 
     // Event-driven 4-frame geometry burst synchronizer (replaces permanent VSync tick loops so
@@ -3179,6 +3186,7 @@ fn build_ui(
     let dash_box_btn = dash_box.clone();
     let sidebar_col_btn = sidebar_column.clone();
     let ws_widget_btn = workspaces_widget.clone();
+    let events_toggle = events.clone();
     let slide_gen = Rc::new(Cell::new(0u64));
 
     trigger_btn.connect_clicked(move |btn| {
@@ -3191,6 +3199,9 @@ fn build_ui(
             open_click.set(true);
             closing_click.set(false);
             sounds::play(sounds::SoundEvent::DashOpen);
+            events_toggle
+                .borrow()
+                .publish(module_api::DashboardEvent::DrawerToggled(true));
             media_for_toggle.set_dashboard_open(true);
             stickies_for_toggle.set_dashboard_open(true);
 
@@ -3257,6 +3268,9 @@ fn build_ui(
             closing_click.set(true);
             hovered_click.set(false);
             sounds::play(sounds::SoundEvent::DashClose);
+            events_toggle
+                .borrow()
+                .publish(module_api::DashboardEvent::DrawerToggled(false));
             media_for_toggle.set_dashboard_open(false);
             stickies_for_toggle.set_dashboard_open(false);
 

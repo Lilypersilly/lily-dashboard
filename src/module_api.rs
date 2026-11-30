@@ -15,7 +15,12 @@
 
 use gtk4::prelude::*;
 use gtk4::Widget;
+use serde::{de::DeserializeOwned, Serialize};
 use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
@@ -38,6 +43,262 @@ pub struct ModuleContext {
     pub reload_theme: Rc<dyn Fn()>,
     pub apply_tabs: Rc<dyn Fn()>,
     pub switch_tab: Rc<dyn Fn(&str)>,
+    pub events: Rc<RefCell<EventBus>>,
+    storage_registry: Rc<ModuleStorageRegistry>,
+}
+
+impl ModuleContext {
+    /// Returns debounced, per-module JSON storage under `~/.config/lily-dashboard/modules`.
+    pub fn storage(&self, module_id: &str) -> ModuleStorage {
+        self.storage_registry.for_module(module_id)
+    }
+}
+
+#[derive(Clone)]
+pub struct ModuleStorage {
+    module_id: String,
+    state: Rc<RefCell<StorageState>>,
+}
+
+struct StorageState {
+    pending: Option<(String, bool)>,
+    generation: u64,
+}
+
+impl ModuleStorage {
+    pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>, String> {
+        let path = self.path();
+        match fs::read_to_string(path) {
+            Ok(data) => serde_json::from_str(&data)
+                .map(Some)
+                .map_err(|e| format!("failed to parse {} storage: {e}", self.module_id)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("failed to read {} storage: {e}", self.module_id)),
+        }
+    }
+
+    pub fn save<T: Serialize>(&self, value: &T) -> Result<(), String> {
+        self.save_with_options(value, false)
+    }
+
+    pub fn save_sensitive<T: Serialize>(&self, value: &T) -> Result<(), String> {
+        self.save_with_options(value, true)
+    }
+
+    fn save_with_options<T: Serialize>(&self, value: &T, sensitive: bool) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(value)
+            .map_err(|e| format!("failed to serialize {} storage: {e}", self.module_id))?;
+        let generation = {
+            let mut state = self.state.borrow_mut();
+            state.generation = state.generation.wrapping_add(1);
+            state.pending = Some((json, sensitive));
+            state.generation
+        };
+        let storage = self.clone();
+        gtk4::glib::timeout_add_local_once(Duration::from_millis(900), move || {
+            if storage.state.borrow().generation == generation {
+                storage.flush();
+            }
+        });
+        Ok(())
+    }
+
+    pub fn flush(&self) {
+        let pending = self.state.borrow_mut().pending.take();
+        let Some((json, sensitive)) = pending else {
+            return;
+        };
+        let path = self.path();
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let tmp = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("module"),
+            std::process::id(),
+            self.state.borrow().generation
+        ));
+        if fs::write(&tmp, json).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        if sensitive {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        let _ = fs::rename(&tmp, path);
+    }
+
+    fn path(&self) -> PathBuf {
+        let mut path = gtk4::glib::user_config_dir();
+        path.push("lily-dashboard");
+        path.push("modules");
+        path.push(format!("{}.json", self.module_id));
+        path
+    }
+}
+
+pub struct ModuleStorageRegistry {
+    stores: RefCell<HashMap<String, ModuleStorage>>,
+}
+
+thread_local! {
+    static ACTIVE_STORAGE: RefCell<Option<Rc<ModuleStorageRegistry>>> = const { RefCell::new(None) };
+}
+
+impl ModuleStorageRegistry {
+    pub fn new() -> Rc<Self> {
+        Rc::new(Self {
+            stores: RefCell::new(HashMap::new()),
+        })
+    }
+
+    fn for_module(&self, module_id: &str) -> ModuleStorage {
+        if let Some(storage) = self.stores.borrow().get(module_id) {
+            return storage.clone();
+        }
+        let storage = ModuleStorage {
+            module_id: module_id.to_string(),
+            state: Rc::new(RefCell::new(StorageState {
+                pending: None,
+                generation: 0,
+            })),
+        };
+        self.stores
+            .borrow_mut()
+            .insert(module_id.to_string(), storage.clone());
+        storage
+    }
+
+    pub fn flush(&self) {
+        for storage in self.stores.borrow().values() {
+            storage.flush();
+        }
+    }
+
+    pub fn install_storage_registry(registry: Rc<ModuleStorageRegistry>) {
+        ACTIVE_STORAGE.with(|active| *active.borrow_mut() = Some(registry));
+    }
+
+    pub fn flush_storage() {
+        ACTIVE_STORAGE.with(|active| {
+            if let Some(registry) = active.borrow().as_ref() {
+                registry.flush();
+            }
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DashboardEvent {
+    ThemeChanged,
+    WallpaperChanged,
+    MonitorChanged,
+    LockerLocked,
+    DrawerToggled(bool),
+    StyleReloaded,
+    Custom { name: String, payload: serde_json::Value },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventFilter {
+    Any,
+    Core(&'static str),
+    Custom(String),
+}
+
+impl EventFilter {
+    fn matches(&self, event: &DashboardEvent) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Custom(name) => matches!(event, DashboardEvent::Custom { name: event_name, .. } if name == event_name),
+            Self::Core(name) => match (name, event) {
+                ("theme_changed", DashboardEvent::ThemeChanged)
+                | ("wallpaper_changed", DashboardEvent::WallpaperChanged)
+                | ("monitor_changed", DashboardEvent::MonitorChanged)
+                | ("locker_locked", DashboardEvent::LockerLocked)
+                | ("drawer_toggled", DashboardEvent::DrawerToggled(_))
+                | ("style_reloaded", DashboardEvent::StyleReloaded) => true,
+                _ => false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubscriptionId(u64);
+
+pub struct Subscription {
+    bus: std::rc::Weak<RefCell<EventBus>>,
+    id: SubscriptionId,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Some(bus) = self.bus.upgrade() {
+            bus.borrow_mut().unsubscribe(self.id);
+        }
+    }
+}
+
+type EventCallback = Rc<dyn Fn(&DashboardEvent)>;
+
+pub struct EventBus {
+    next_id: u64,
+    subscribers: HashMap<SubscriptionId, (EventFilter, EventCallback)>,
+}
+
+impl EventBus {
+    pub fn new() -> Self {
+        Self {
+            next_id: 0,
+            subscribers: HashMap::new(),
+        }
+    }
+
+    pub fn subscribe<F>(&mut self, filter: EventFilter, callback: F) -> SubscriptionId
+    where
+        F: Fn(&DashboardEvent) + 'static,
+    {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = SubscriptionId(self.next_id);
+        self.subscribers.insert(id, (filter, Rc::new(callback)));
+        id
+    }
+
+    pub fn subscribe_guard<F>(
+        bus: &Rc<RefCell<Self>>,
+        filter: EventFilter,
+        callback: F,
+    ) -> Subscription
+    where
+        F: Fn(&DashboardEvent) + 'static,
+    {
+        let id = bus.borrow_mut().subscribe(filter, callback);
+        Subscription {
+            bus: Rc::downgrade(bus),
+            id,
+        }
+    }
+
+    pub fn unsubscribe(&mut self, id: SubscriptionId) {
+        self.subscribers.remove(&id);
+    }
+
+    pub fn publish(&self, event: DashboardEvent) {
+        let callbacks: Vec<_> = self
+            .subscribers
+            .values()
+            .filter(|(filter, _)| filter.matches(&event))
+            .map(|(_, callback)| callback.clone())
+            .collect();
+        for callback in callbacks {
+            callback(&event);
+        }
+    }
 }
 
 pub struct ModuleHandle {
