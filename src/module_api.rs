@@ -159,11 +159,26 @@ impl ModuleStorageRegistry {
     }
 
     fn for_module(&self, module_id: &str) -> ModuleStorage {
-        if let Some(storage) = self.stores.borrow().get(module_id) {
+        let module_id = module_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let module_id = if module_id.is_empty() {
+            "module".to_string()
+        } else {
+            module_id
+        };
+        if let Some(storage) = self.stores.borrow().get(&module_id) {
             return storage.clone();
         }
         let storage = ModuleStorage {
-            module_id: module_id.to_string(),
+            module_id: module_id.clone(),
             state: Rc::new(RefCell::new(StorageState {
                 pending: None,
                 generation: 0,
@@ -171,7 +186,7 @@ impl ModuleStorageRegistry {
         };
         self.stores
             .borrow_mut()
-            .insert(module_id.to_string(), storage.clone());
+            .insert(module_id, storage.clone());
         storage
     }
 
