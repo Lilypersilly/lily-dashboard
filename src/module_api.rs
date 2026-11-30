@@ -222,6 +222,14 @@ impl ModuleStorageRegistry {
     }
 }
 
+pub fn install_storage_registry(registry: Rc<ModuleStorageRegistry>) {
+    ModuleStorageRegistry::install_storage_registry(registry);
+}
+
+pub fn flush_storage() {
+    ModuleStorageRegistry::flush_storage();
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DashboardEvent {
     ThemeChanged,
@@ -250,7 +258,7 @@ impl EventFilter {
             Self::Custom(name) => {
                 matches!(event, DashboardEvent::Custom { name: event_name, .. } if name == event_name)
             }
-            Self::Core(name) => match (name, event) {
+            Self::Core(name) => match (*name, event) {
                 ("theme_changed", DashboardEvent::ThemeChanged)
                 | ("wallpaper_changed", DashboardEvent::WallpaperChanged)
                 | ("monitor_changed", DashboardEvent::MonitorChanged)
