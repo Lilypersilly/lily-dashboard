@@ -2,16 +2,20 @@
                     LILY DASHBOARD — MODULE AUTHORING GUIDE
 ================================================================================
 
-Lily Dashboard is modular by design: every sidebar tab is a single self-contained
-Rust file inside the `modules/` directory.
+Lily Dashboard is modular by design: every sidebar tab is either a single
+self-contained Rust file (`modules/<name>.rs`) or a folder module
+(`modules/<name>/mod.rs` plus any submodules) inside `modules/`.
 
-When you drop a `.rs` file into `modules/` and press "Reload Dashboard":
-  1. Lily Dashboard hashes every file in `modules/*.rs` (SHA-256).
+When you drop a `.rs` file or `<name>/mod.rs` folder into `modules/` and press
+"Reload Dashboard":
+  1. Lily Dashboard hashes every `.rs` file (and recursively hashes every `.rs`
+     file inside folder modules) with SHA-256.
   2. Official stock modules are verified automatically against a built-in safe list.
      Any new or modified third-party module triggers a security confirmation prompt
      before anything is compiled.
-  3. Any `// Dashpendencies:` comments at the top of the file are merged into
-     `Cargo.toml` automatically.
+  3. Any `// Dashpendencies:` comments at the top of the file (or top 40 lines of
+     any `.rs` file inside a folder module) are merged into `Cargo.toml`
+     automatically.
   4. `src/modules_gen.rs` is regenerated, `cargo build --release` compiles the new
      binary, and the dashboard restarts cleanly.
   5. If a module fails to compile, `Cargo.toml` and `src/modules_gen.rs` are
@@ -23,7 +27,8 @@ When you drop a `.rs` file into `modules/` and press "Reload Dashboard":
 1. QUICK START (3 STEPS)
 --------------------------------------------------------------------------------
 
-  1. Create a file in `modules/`, e.g. `modules/hello.rs`.
+  1. Create `modules/hello.rs` (single-file module) or `modules/hello/mod.rs`
+     (multi-file folder module — e.g. `modules/system/mod.rs`).
   2. Add the metadata header comments and `pub fn build(...)` (example below).
   3. Click "Reload Dashboard" in the sidebar footer, confirm the third-party
      warning, and your new tab appears automatically in the sidebar!
@@ -50,6 +55,9 @@ but declaring them explicitly is recommended:
                            (0 idle RAM — great for simple tools/lists).
         - `stateful`     : Built lazily on first visit, kept alive for the
                            session (use for timers, audio, uploads, state).
+                           Stateful sidebar buttons display a `.sidebar-stateful-pip`
+                           indicator (`.loaded` / `.unloaded`) and users can
+                           right-click any tab to Kill or Restart it live.
         - `visible_only` : Built lazily, with `on_show` / `on_hide` called
                            every time you enter or leave the tab.
 
@@ -125,14 +133,18 @@ styles, corner rounding, and font scaling:
   - `plan-close-btn`   : Compact pill button
   - `plan-line-del-btn`: Compact destructive/remove button
   - `plan-detail-pane` : 400px slide-out detail pane container
+  - `sidebar-nav-btn`  : Sidebar tab button (gains `.stateful`, `.loaded` / `.unloaded`, `.selected`)
+  - `sidebar-stateful-pip`: Status pip inside stateful sidebar buttons (`.loaded` when running, `.unloaded` when idle)
   - Plain `gtk4::Entry`: Automatically live-themed!
 
-Custom CSS Style Themes (`~/.config/lily-dashboard/themes/css/*.css`):
+Custom CSS Style Packages (`~/.config/lily-dashboard/styles/<stylename>/`):
   Users can restyle ANY widget in the dashboard (including custom module widgets)
-  by dropping a `.css` file in `~/.config/lily-dashboard/themes/css/` and picking
-  it in System -> Settings -> CSS STYLE. Saving edits hot-reloads live!
-  Add `/* @name My Style */` on line 1 to set its display name, and use any of
-  the 17 live `@define-color` variables so your CSS adapts to all palettes:
+  inside `~/.config/lily-dashboard/styles/<stylename>/<stylename>.css` and pick
+  the style in `System -> Styling`. Saving edits hot-reloads live!
+  For stateful tab pips, style `.sidebar-stateful-pip` (idle/greyed) and
+  `.sidebar-stateful-pip.loaded` (active/colored), or target
+  `.sidebar-nav-btn.stateful.loaded` / `.sidebar-nav-btn.stateful.unloaded`.
+  Use any of the 17 live `@define-color` variables so your CSS adapts to all palettes:
     @bg_main, @bg_pill, @bg_recessed, @bg_contrast, @fg_main, @fg_muted,
     @accent, @accent2, @selection, @accent_15, @accent_24, @accent_38,
     @accent_55, @fg_04, @fg_06, @fg_08, @fg_15

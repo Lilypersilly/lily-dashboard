@@ -593,6 +593,8 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .sidebar-nav-btn label {{ color: #{fg_muted}; font-family: '{ui_font}', sans-serif; font-size: {fs_15}px; font-weight: bold; }}
                 .sidebar-nav-btn.selected label {{ color: #{fg_main}; }}
                 .sidebar-nav-btn label.sidebar-tab-badge {{ color: #{accent2}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; font-weight: bold; }}
+                .sidebar-stateful-pip {{ min-width: 6px; min-height: 6px; border-radius: 99px; margin-left: 2px; background-color: {fg_main_15}; border: 1px solid {fg_main_15}; opacity: 0.55; transition: background-color 0.18s ease, border-color 0.18s ease, opacity 0.18s ease; }}
+                .sidebar-stateful-pip.loaded {{ background-color: #{accent2}; border-color: #{accent1}; opacity: 1.0; }}
                 .sidebar-sep {{ background-color: {accent1_35}; min-height: 1px; margin: 4px 10px; }}
                 .sidebar-folder-btn {{ background-color: transparent; border: none; border-radius: {r_md}px; padding: 5px 8px; margin: 2px 4px 1px 4px; box-shadow: none; transition: background-color 0.16s ease; }}
                 .sidebar-folder-btn:hover {{ background-color: {accent1_15}; }}
@@ -1337,6 +1339,41 @@ fn build_ui(
         Rc::new(RefCell::new(std::collections::HashMap::new()));
     let nav_badge_lbls_rc: Rc<RefCell<std::collections::HashMap<String, Label>>> =
         Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let nav_pips_rc: Rc<RefCell<std::collections::HashMap<String, Box>>> =
+        Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let loaded_handles: Rc<RefCell<std::collections::HashMap<String, module_api::ModuleHandle>>> =
+        Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let popover_guard = Rc::new(Cell::new(0usize));
+    let kill_tab_slot: Rc<RefCell<Option<Rc<dyn Fn(&str, bool)>>>> = Rc::new(RefCell::new(None));
+
+    let sync_tab_pip_states: Rc<dyn Fn()> = {
+        let handles_p = loaded_handles.clone();
+        let nbtns_p = nav_buttons_rc.clone();
+        let npips_p = nav_pips_rc.clone();
+        Rc::new(move || {
+            let handles = handles_p.borrow();
+            for (id, btn) in nbtns_p.borrow().iter() {
+                if handles.contains_key(id) {
+                    btn.add_css_class("loaded");
+                    btn.remove_css_class("unloaded");
+                } else {
+                    btn.remove_css_class("loaded");
+                    btn.add_css_class("unloaded");
+                }
+            }
+            for (id, pip) in npips_p.borrow().iter() {
+                if handles.contains_key(id) {
+                    pip.add_css_class("loaded");
+                    pip.remove_css_class("unloaded");
+                    pip.set_tooltip_text(Some("Stateful tab (running)"));
+                } else {
+                    pip.remove_css_class("loaded");
+                    pip.add_css_class("unloaded");
+                    pip.set_tooltip_text(Some("Stateful tab (idle)"));
+                }
+            }
+        })
+    };
 
     {
         let st_b = nav_badges_state.clone();
@@ -1368,13 +1405,19 @@ fn build_ui(
         let nfolds = nav_folders_rc.clone();
         let nbadges = nav_badges_state.clone();
         let nblbls = nav_badge_lbls_rc.clone();
+        let npips = nav_pips_rc.clone();
+        let handles_nav = loaded_handles.clone();
+        let guard_nav = popover_guard.clone();
+        let kill_slot_nav = kill_tab_slot.clone();
         Rc::new(move || {
+            popdown_all_popovers(snav.upcast_ref());
             while let Some(c) = snav.first_child() {
                 snav.remove(&c);
             }
             nbtns.borrow_mut().clear();
             nfolds.borrow_mut().clear();
             nblbls.borrow_mut().clear();
+            npips.borrow_mut().clear();
 
             let cfg = config::get();
             let active_name = stk.visible_child_name().map(|s| s.to_string());
@@ -1487,6 +1530,9 @@ fn build_ui(
                         snav.append(&sep);
                     }
                 } else if let Some(desc) = compiled.iter().find(|m| m.id == item.as_str()) {
+                    let is_stateful = desc.lifecycle == module_api::ModuleLifecycle::Stateful;
+                    let is_loaded = handles_nav.borrow().contains_key(desc.id);
+
                     let btn_row = Box::builder()
                         .orientation(Orientation::Horizontal)
                         .spacing(4)
@@ -1509,7 +1555,28 @@ fn build_ui(
                     btn_row.append(&badge_lbl);
                     nblbls.borrow_mut().insert(desc.id.to_string(), badge_lbl);
 
+                    if is_stateful {
+                        let mut pip_classes = vec!["sidebar-stateful-pip".to_string()];
+                        pip_classes.push(if is_loaded { "loaded" } else { "unloaded" }.to_string());
+                        let pip = Box::builder()
+                            .valign(gtk4::Align::Center)
+                            .halign(gtk4::Align::End)
+                            .css_classes(pip_classes)
+                            .tooltip_text(if is_loaded {
+                                "Stateful tab (running)"
+                            } else {
+                                "Stateful tab (idle)"
+                            })
+                            .build();
+                        btn_row.append(&pip);
+                        npips.borrow_mut().insert(desc.id.to_string(), pip);
+                    }
+
                     let mut classes = vec!["sidebar-nav-btn".to_string()];
+                    if is_stateful {
+                        classes.push("stateful".to_string());
+                    }
+                    classes.push(if is_loaded { "loaded" } else { "unloaded" }.to_string());
                     if active_name.as_deref() == Some(desc.id) {
                         classes.push("selected".to_string());
                     }
@@ -1517,11 +1584,152 @@ fn build_ui(
                         .child(&btn_row)
                         .css_classes(classes)
                         .build();
-                    let stack_click = stk.clone();
-                    let id_s = desc.id.to_string();
-                    btn.connect_clicked(move |_| {
-                        stack_click.set_visible_child_name(&id_s);
-                    });
+                    {
+                        let stack_click = stk.clone();
+                        let id_s = desc.id.to_string();
+                        let h_click = handles_nav.clone();
+                        let ks_click = kill_slot_nav.clone();
+                        btn.connect_clicked(move |_| {
+                            if stack_click.visible_child_name().as_deref() == Some(id_s.as_str())
+                                && !h_click.borrow().contains_key(&id_s)
+                            {
+                                let cb = ks_click.borrow().clone();
+                                if let Some(kill_fn) = cb {
+                                    kill_fn(&id_s, true);
+                                }
+                            } else {
+                                stack_click.set_visible_child_name(&id_s);
+                            }
+                        });
+                    }
+                    {
+                        let rc = GestureClick::builder().button(3).build();
+                        let id_rc = desc.id.to_string();
+                        let title_rc = desc.title.to_string();
+                        let h_rc = handles_nav.clone();
+                        let ks_rc = kill_slot_nav.clone();
+                        let stk_rc = stk.clone();
+                        let guard_rc = guard_nav.clone();
+                        let btn_weak = btn.downgrade();
+                        rc.connect_pressed(move |_, _, _, _| {
+                            let Some(parent_btn) = btn_weak.upgrade() else {
+                                return;
+                            };
+                            let loaded_now = h_rc.borrow().contains_key(&id_rc);
+                            let pop = gtk4::Popover::builder()
+                                .css_classes(vec!["fav-popover".to_string()])
+                                .position(if config::get().layout.side == "right" {
+                                    gtk4::PositionType::Left
+                                } else {
+                                    gtk4::PositionType::Right
+                                })
+                                .autohide(true)
+                                .build();
+                            pop.set_parent(&parent_btn);
+                            pop.connect_closed(|p| {
+                                let pw = p.downgrade();
+                                glib::idle_add_local_once(move || {
+                                    if let Some(p) = pw.upgrade() {
+                                        p.unparent();
+                                    }
+                                });
+                            });
+                            let gm = guard_rc.clone();
+                            pop.connect_map(move |_| gm.set(gm.get() + 1));
+                            let gu = guard_rc.clone();
+                            pop.connect_unmap(move |_| {
+                                let g = gu.clone();
+                                glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                                    g.set(g.get().saturating_sub(1));
+                                });
+                            });
+
+                            let menu_box = Box::builder()
+                                .orientation(Orientation::Vertical)
+                                .spacing(4)
+                                .build();
+                            let status_txt = if loaded_now {
+                                format!("{} · Running", title_rc)
+                            } else if is_stateful {
+                                format!("{} · Idle", title_rc)
+                            } else {
+                                format!("{} · Stateless", title_rc)
+                            };
+                            menu_box.append(
+                                &Label::builder()
+                                    .label(&status_txt)
+                                    .halign(gtk4::Align::Start)
+                                    .margin_start(4)
+                                    .margin_end(4)
+                                    .css_classes(vec!["plan-subnote".to_string()])
+                                    .build(),
+                            );
+
+                            if loaded_now {
+                                let kill_btn = Button::builder()
+                                    .label("Kill Tab")
+                                    .css_classes(vec!["plan-delete-menu-btn".to_string()])
+                                    .build();
+                                {
+                                    let p = pop.clone();
+                                    let id_k = id_rc.clone();
+                                    let ks = ks_rc.clone();
+                                    kill_btn.connect_clicked(move |_| {
+                                        p.popdown();
+                                        let cb = ks.borrow().clone();
+                                        if let Some(kill_fn) = cb {
+                                            kill_fn(&id_k, false);
+                                        }
+                                    });
+                                }
+                                let restart_btn = Button::builder()
+                                    .label("Restart Tab")
+                                    .css_classes(vec!["fav-item-btn".to_string()])
+                                    .build();
+                                {
+                                    let p = pop.clone();
+                                    let id_r = id_rc.clone();
+                                    let ks = ks_rc.clone();
+                                    restart_btn.connect_clicked(move |_| {
+                                        p.popdown();
+                                        let cb = ks.borrow().clone();
+                                        if let Some(kill_fn) = cb {
+                                            kill_fn(&id_r, true);
+                                        }
+                                    });
+                                }
+                                menu_box.append(&kill_btn);
+                                menu_box.append(&restart_btn);
+                            } else {
+                                let open_btn = Button::builder()
+                                    .label("Open Tab")
+                                    .css_classes(vec!["fav-item-btn".to_string()])
+                                    .build();
+                                {
+                                    let p = pop.clone();
+                                    let id_o = id_rc.clone();
+                                    let st = stk_rc.clone();
+                                    let ks = ks_rc.clone();
+                                    open_btn.connect_clicked(move |_| {
+                                        p.popdown();
+                                        if st.visible_child_name().as_deref() == Some(id_o.as_str()) {
+                                            let cb = ks.borrow().clone();
+                                            if let Some(kill_fn) = cb {
+                                                kill_fn(&id_o, true);
+                                            }
+                                        } else {
+                                            st.set_visible_child_name(&id_o);
+                                        }
+                                    });
+                                }
+                                menu_box.append(&open_btn);
+                            }
+
+                            pop.set_child(Some(&menu_box));
+                            pop.popup();
+                        });
+                        btn.add_controller(rc);
+                    }
                     if let Some((_, _, _, ref fbox, ref mut child_ids)) = cur_folder {
                         fbox.append(&btn);
                         child_ids.push(desc.id.to_string());
@@ -1950,8 +2158,6 @@ fn build_ui(
     session_row.append(&sess_load_btn);
     session_row.append(&sess_save_btn);
     session_row.append(&sess_auto_btn);
-
-    let popover_guard = Rc::new(Cell::new(0usize));
 
     // Modular 1–3 button Power row (Shutdown, Reboot, Log Out, Suspend, Lock, or Dropdown Menu)
     let power_row = Box::builder()
@@ -2392,8 +2598,6 @@ fn build_ui(
         Rc::new(map)
     };
 
-    let loaded_handles: Rc<RefCell<std::collections::HashMap<String, module_api::ModuleHandle>>> =
-        Rc::new(RefCell::new(std::collections::HashMap::new()));
     let module_ctx = module_api::ModuleContext {
         popover_guard: popover_guard.clone(),
         close_drawer: close_drawer_cb.clone(),
@@ -2484,17 +2688,178 @@ fn build_ui(
         })
     };
 
+    let build_tab_into_slot: Rc<dyn Fn(&str)> = {
+        let slots_b = module_slots.clone();
+        let handles_b = loaded_handles.clone();
+        let ctx_b = module_ctx.clone();
+        let mods_b = compiled_modules.clone();
+        let dash_b = dash_box.clone();
+        let win_b = window.clone();
+        let sb_b = sidebar_clamp.clone();
+        let stk_b = stack.clone();
+        let geom_b = schedule_geometry_sync.clone();
+        let open_b = is_open.clone();
+        let sync_pips_b = sync_tab_pip_states.clone();
+        Rc::new(move |active_id: &str| {
+            let Some(desc) = mods_b.iter().find(|m| m.id == active_id) else {
+                return;
+            };
+            let needs_build = !handles_b.borrow().contains_key(active_id);
+            if needs_build {
+                let handle = (desc.build)(&ctx_b);
+                if let Some(slot) = slots_b.get(active_id) {
+                    slot.append(&handle.widget);
+                }
+                if let Some(ref dp) = handle.detail_pane {
+                    let g_dp = geom_b.clone();
+                    let open_dp_snd = open_b.clone();
+                    let prev_dp_vis = Cell::new(dp.is_visible());
+                    dp.connect_visible_notify(move |pane| {
+                        let vis = pane.is_visible();
+                        if vis != prev_dp_vis.get() {
+                            prev_dp_vis.set(vis);
+                            if open_dp_snd.get() {
+                                sounds::play(if vis {
+                                    sounds::SoundEvent::PaneOpen
+                                } else {
+                                    sounds::SoundEvent::PaneClose
+                                });
+                            }
+                        }
+                        g_dp();
+                    });
+                    if config::get().layout.side == "right" {
+                        dash_b.prepend(dp);
+                    } else {
+                        dash_b.append(dp);
+                    }
+                    dp.set_width_request(current_dash_metrics(&config::get()).detail_w);
+                }
+                handles_b.borrow_mut().insert(active_id.to_string(), handle);
+            }
+            let show_cb_opt = handles_b
+                .borrow()
+                .get(active_id)
+                .and_then(|h| h.on_show.clone());
+            if let Some(show_cb) = show_cb_opt {
+                show_cb();
+            }
+            sync_pips_b();
+            let vcfg = config::get().bindings.vim;
+            if vcfg.enabled && vcfg.start_in_normal {
+                let w_n = win_b.clone();
+                let s_n = stk_b.clone();
+                let sb_n = sb_b.clone();
+                glib::idle_add_local_once(move || {
+                    vim_exit_insert_to_normal(&w_n, &s_n, sb_n.upcast_ref());
+                });
+            }
+        })
+    };
+
+    let kill_tab_cb: Rc<dyn Fn(&str, bool)> = {
+        let slots_k = module_slots.clone();
+        let handles_k = loaded_handles.clone();
+        let mods_k = compiled_modules.clone();
+        let dash_k = dash_box.clone();
+        let stk_k = stack.clone();
+        let geom_k = schedule_geometry_sync.clone();
+        let sync_pips_k = sync_tab_pip_states.clone();
+        let build_slot_k = build_tab_into_slot.clone();
+        Rc::new(move |tab_id: &str, reopen: bool| {
+            let removed = handles_k.borrow_mut().remove(tab_id);
+            if let Some(h) = removed {
+                if let Some(ref hide_cb) = h.on_hide {
+                    hide_cb();
+                }
+                if let Some(ref dp) = h.detail_pane {
+                    dp.set_visible(false);
+                    dash_k.remove(dp);
+                }
+                if let Some(slot) = slots_k.get(tab_id) {
+                    popdown_all_popovers(slot.upcast_ref());
+                    while let Some(child) = slot.first_child() {
+                        slot.remove(&child);
+                    }
+                }
+                module_api::set_sidebar_badge(tab_id, None);
+            }
+
+            if reopen {
+                if stk_k.visible_child_name().as_deref() == Some(tab_id) {
+                    build_slot_k(tab_id);
+                } else {
+                    stk_k.set_visible_child_name(tab_id);
+                }
+            } else if stk_k.visible_child_name().as_deref() == Some(tab_id) {
+                let sidebar_ids: Vec<String> = config::get()
+                    .layout
+                    .sidebar_items
+                    .into_iter()
+                    .filter(|it| config::is_sidebar_tab_id(it) && it != tab_id)
+                    .collect();
+                let fallback = sidebar_ids
+                    .iter()
+                    .find(|id| {
+                        mods_k
+                            .iter()
+                            .find(|m| m.id == id.as_str())
+                            .map(|m| m.lifecycle == module_api::ModuleLifecycle::Stateless)
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        let h = handles_k.borrow();
+                        sidebar_ids.iter().find(|id| h.contains_key(id.as_str())).cloned()
+                    })
+                    .or_else(|| sidebar_ids.first().cloned());
+
+                if let Some(target_id) = fallback {
+                    stk_k.set_visible_child_name(&target_id);
+                } else {
+                    if stk_k.child_by_name("empty").is_none() {
+                        let empty_box = Box::builder()
+                            .orientation(Orientation::Vertical)
+                            .spacing(8)
+                            .valign(gtk4::Align::Center)
+                            .margin_start(16)
+                            .margin_end(16)
+                            .build();
+                        empty_box.append(
+                            &Label::builder()
+                                .label("Tab stopped")
+                                .css_classes(vec!["plan-h2".to_string()])
+                                .build(),
+                        );
+                        empty_box.append(
+                            &Label::builder()
+                                .label("Click any tab in the sidebar to start it again.")
+                                .wrap(true)
+                                .css_classes(vec!["plan-subnote".to_string()])
+                                .build(),
+                        );
+                        stk_k.add_named(&empty_box, Some("empty"));
+                    }
+                    stk_k.set_visible_child_name("empty");
+                }
+            }
+
+            sync_pips_k();
+            geom_k();
+        })
+    };
+    *kill_tab_slot.borrow_mut() = Some(kill_tab_cb);
+
     let dash_for_mods = dash_box.clone();
     let nav_buttons_sync = nav_buttons_rc.clone();
     let nav_folders_sync = nav_folders_rc.clone();
     let slots_sync = module_slots.clone();
     let handles_sync = loaded_handles.clone();
-    let ctx_sync = module_ctx.clone();
     let mods_sync = compiled_modules.clone();
-    let win_for_mods = window.clone();
-    let sb_for_mods = sidebar_clamp.clone();
     let geom_for_mods = schedule_geometry_sync.clone();
     let open_for_mods = is_open.clone();
+    let sync_pips_notify = sync_tab_pip_states.clone();
+    let build_slot_notify = build_tab_into_slot.clone();
     let prev_tab_snd: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
     stack.connect_visible_child_name_notify(move |stk| {
@@ -2568,58 +2933,11 @@ fn build_ui(
                 handles.remove(&id);
             }
         }
+        sync_pips_notify();
 
         // Build active module lazily on demand and invoke on_show
         if let Some(active_id) = name {
-            if let Some(desc) = mods_sync.iter().find(|m| m.id == active_id) {
-                let needs_build = !handles_sync.borrow().contains_key(active_id);
-                if needs_build {
-                    let handle = (desc.build)(&ctx_sync);
-                    if let Some(slot) = slots_sync.get(active_id) {
-                        slot.append(&handle.widget);
-                    }
-                    if let Some(ref dp) = handle.detail_pane {
-                        let g_dp = geom_for_mods.clone();
-                        let open_dp_snd = open_for_mods.clone();
-                        let prev_dp_vis = Cell::new(dp.is_visible());
-                        dp.connect_visible_notify(move |pane| {
-                            let vis = pane.is_visible();
-                            if vis != prev_dp_vis.get() {
-                                prev_dp_vis.set(vis);
-                                if open_dp_snd.get() {
-                                    sounds::play(if vis {
-                                        sounds::SoundEvent::PaneOpen
-                                    } else {
-                                        sounds::SoundEvent::PaneClose
-                                    });
-                                }
-                            }
-                            g_dp();
-                        });
-                        if config::get().layout.side == "right" {
-                            dash_for_mods.prepend(dp);
-                        } else {
-                            dash_for_mods.append(dp);
-                        }
-                        dp.set_width_request(current_dash_metrics(&config::get()).detail_w);
-                    }
-                    handles_sync.borrow_mut().insert(active_id.to_string(), handle);
-                }
-                if let Some(h) = handles_sync.borrow().get(active_id) {
-                    if let Some(ref show_cb) = h.on_show {
-                        show_cb();
-                    }
-                }
-                let vcfg = config::get().bindings.vim;
-                if vcfg.enabled && vcfg.start_in_normal {
-                    let w_n = win_for_mods.clone();
-                    let s_n = stk.clone();
-                    let sb_n = sb_for_mods.clone();
-                    glib::idle_add_local_once(move || {
-                        vim_exit_insert_to_normal(&w_n, &s_n, sb_n.upcast_ref());
-                    });
-                }
-            }
+            build_slot_notify(active_id);
         }
         geom_for_mods();
     });
