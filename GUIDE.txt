@@ -101,6 +101,22 @@ What `ModuleContext` gives you:
         Refreshes sidebar tab layout & chrome settings.
   - `ctx.switch_tab: Rc<dyn Fn(&str)>`
         Jumps to another tab by ID (e.g. `(ctx.switch_tab)("music")`).
+  - `ctx.storage(module_id)`
+        Returns typed JSON storage at
+        `~/.config/lily-dashboard/modules/<module_id>.json`. Writes are coalesced
+        for 900ms by default, atomically replaced, and flushed on application
+        shutdown. Use `ctx.storage_with_options(module_id, ModuleStorageOptions {
+        debounce: Duration::from_millis(900), sensitive: true })` for private
+        settings; sensitive files are created with owner-only `0600` permissions.
+        `load::<T>()` returns `Result<Option<T>, _>` and `save(&value)` schedules
+        a write; call `flush()` when an immediate write is required.
+  - `ctx.events: ModuleEventBus`
+        `subscribe(|event| ...)` returns a `SubscriptionId`;
+        `publish(DashboardEvent::ThemeChanged)` broadcasts typed core events,
+        and `publish_custom("pomodoro", "finished", json!({...}))` emits a
+        namespaced JSON event (`pomodoro:finished`). The dashboard scopes
+        subscriptions to the module being built and removes them when a
+        stateless tab is unloaded, a tab is killed, or a module is disabled.
 
 What `ModuleHandle` returns:
   - `ModuleHandle::simple(widget)`
@@ -290,5 +306,4 @@ keep these three GTK4 GSK renderer tips in mind for maximum FPS on onscreen rows
      `.pinned`, `.active`, or `.selected`. Because `.fav-item-btn` appears 20+
      times simultaneously in visible list viewports, keeping its idle state lean
      reduces onscreen GPU render nodes ~5x with nearly identical visuals.
-
 

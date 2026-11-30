@@ -1604,6 +1604,9 @@ pub fn build_locker_ui(popover_guard: Rc<Cell<usize>>) -> Box {
 
         Rc::new(move || {
             *sess_l.borrow_mut() = None;
+            crate::module_api::publish_global_event(
+                crate::module_api::DashboardEvent::LockerLocked,
+            );
             crate::module_api::trigger_ram_wipe();
             let _ = fs::remove_dir_all(RAM_EXTRACT_DIR);
             pin_l.set_text("");

@@ -15,9 +15,17 @@
 
 use gtk4::prelude::*;
 use gtk4::Widget;
-use std::cell::Cell;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -31,6 +39,337 @@ pub enum ModuleLifecycle {
     VisibleOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleStorageOptions {
+    /// Delay before persisting the latest value. Defaults to 900ms.
+    pub debounce: Duration,
+    /// Restrict the persisted JSON file to owner read/write (`0600`).
+    pub sensitive: bool,
+}
+
+impl Default for ModuleStorageOptions {
+    fn default() -> Self {
+        Self {
+            debounce: Duration::from_millis(900),
+            sensitive: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ModuleStorageError(String);
+
+impl std::fmt::Display for ModuleStorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ModuleStorageError {}
+
+struct ModuleStorageState {
+    path: PathBuf,
+    options: ModuleStorageOptions,
+    generation: u64,
+    pending: Option<Vec<u8>>,
+}
+
+/// Typed JSON storage scoped to `~/.config/lily-dashboard/modules/<module_id>.json`.
+#[derive(Clone)]
+pub struct ModuleStorage {
+    state: Rc<RefCell<ModuleStorageState>>,
+}
+
+impl ModuleStorage {
+    pub fn path(&self) -> PathBuf {
+        self.state.borrow().path.clone()
+    }
+
+    /// Loads the latest in-memory value, or the last persisted JSON value.
+    pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>, ModuleStorageError> {
+        let data = {
+            let state = self.state.borrow();
+            if let Some(pending) = &state.pending {
+                pending.clone()
+            } else {
+                match fs::read(&state.path) {
+                    Ok(bytes) => bytes,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(ModuleStorageError(err.to_string())),
+                }
+            }
+        };
+        serde_json::from_slice(&data)
+            .map(Some)
+            .map_err(|err| ModuleStorageError(err.to_string()))
+    }
+
+    /// Schedules a debounced JSON write. Call `flush` to persist immediately.
+    pub fn save<T: Serialize>(&self, value: &T) -> Result<(), ModuleStorageError> {
+        let data =
+            serde_json::to_vec_pretty(value).map_err(|err| ModuleStorageError(err.to_string()))?;
+        let generation = {
+            let mut state = self.state.borrow_mut();
+            state.pending = Some(data);
+            state.generation = state.generation.wrapping_add(1);
+            state.generation
+        };
+        let weak: Weak<RefCell<ModuleStorageState>> = Rc::downgrade(&self.state);
+        let delay = self.state.borrow().options.debounce;
+        gtk4::glib::timeout_add_local_once(delay, move || {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            if state.borrow().generation == generation {
+                if let Err(err) = flush_storage_state(&state) {
+                    eprintln!("Lily Dashboard: failed to save module storage: {}", err);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub fn flush(&self) -> Result<(), ModuleStorageError> {
+        flush_storage_state(&self.state)
+    }
+}
+
+/// Shared factory for module-local storage handles; the application retains this through shutdown.
+#[derive(Clone, Default)]
+pub struct ModuleStorageManager {
+    stores: Rc<RefCell<HashMap<String, ModuleStorage>>>,
+}
+
+impl ModuleStorageManager {
+    pub fn storage(&self, module_id: &str) -> Result<ModuleStorage, ModuleStorageError> {
+        self.storage_with_options(module_id, ModuleStorageOptions::default())
+    }
+
+    pub fn storage_with_options(
+        &self,
+        module_id: &str,
+        options: ModuleStorageOptions,
+    ) -> Result<ModuleStorage, ModuleStorageError> {
+        if !valid_module_id(module_id) {
+            return Err(ModuleStorageError(format!(
+                "invalid module ID for storage: {}",
+                module_id
+            )));
+        }
+        let mut stores = self.stores.borrow_mut();
+        if let Some(store) = stores.get(module_id) {
+            let current = store.state.borrow().options;
+            if current != options {
+                return Err(ModuleStorageError(format!(
+                    "storage options for module '{}' have already been set",
+                    module_id
+                )));
+            }
+            return Ok(store.clone());
+        }
+
+        let path = module_storage_path(module_id);
+        let store = ModuleStorage {
+            state: Rc::new(RefCell::new(ModuleStorageState {
+                path,
+                options,
+                generation: 0,
+                pending: None,
+            })),
+        };
+        stores.insert(module_id.to_string(), store.clone());
+        Ok(store)
+    }
+
+    /// Flushes all queued writes. Called by the application during shutdown.
+    pub fn flush_all(&self) -> Result<(), ModuleStorageError> {
+        let stores: Vec<ModuleStorage> = self.stores.borrow().values().cloned().collect();
+        let mut first_error = None;
+        for store in stores {
+            if let Err(err) = store.flush() {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+fn valid_module_id(module_id: &str) -> bool {
+    !module_id.is_empty()
+        && module_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn module_storage_path(module_id: &str) -> PathBuf {
+    gtk4::glib::user_config_dir()
+        .join("lily-dashboard")
+        .join("modules")
+        .join(format!("{}.json", module_id))
+}
+
+fn flush_storage_state(state: &Rc<RefCell<ModuleStorageState>>) -> Result<(), ModuleStorageError> {
+    let (path, sensitive, data) = {
+        let mut state = state.borrow_mut();
+        let Some(data) = state.pending.take() else {
+            return Ok(());
+        };
+        (state.path.clone(), state.options.sensitive, data)
+    };
+    if let Err(err) = write_json_atomically(&path, &data, sensitive) {
+        state.borrow_mut().pending = Some(data);
+        return Err(ModuleStorageError(err.to_string()));
+    }
+    Ok(())
+}
+
+fn write_json_atomically(path: &Path, data: &[u8], sensitive: bool) -> std::io::Result<()> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp_path = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut created = false;
+    let result = (|| {
+        let mut temp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(if sensitive { 0o600 } else { 0o666 })
+            .open(&temp_path)?;
+        created = true;
+        temp.write_all(data)?;
+        temp.sync_all()?;
+        if sensitive {
+            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::rename(&temp_path, path)?;
+        if let Ok(dir) = OpenOptions::new().read(true).open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() && created {
+        let _ = fs::remove_file(temp_path);
+    }
+    result
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DashboardEvent {
+    ThemeChanged,
+    WallpaperChanged,
+    MonitorChanged,
+    LockerLocked,
+    DrawerToggled {
+        open: bool,
+    },
+    StyleReloaded,
+    Custom {
+        topic: String,
+        payload: serde_json::Value,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubscriptionId(u64);
+
+type EventCallback = Rc<dyn Fn(&DashboardEvent)>;
+
+#[derive(Default)]
+struct EventBusState {
+    next_id: u64,
+    subscribers: HashMap<SubscriptionId, (Option<String>, EventCallback)>,
+}
+
+/// Main-thread event bus. Each module-scoped handle automatically tags its subscriptions,
+/// allowing the dashboard to remove them when that module is unloaded or disabled.
+#[derive(Clone, Default)]
+pub struct ModuleEventBus {
+    state: Rc<RefCell<EventBusState>>,
+    owner: Option<String>,
+}
+
+impl ModuleEventBus {
+    pub fn scoped(&self, module_id: impl Into<String>) -> Self {
+        Self {
+            state: self.state.clone(),
+            owner: Some(module_id.into()),
+        }
+    }
+
+    pub fn subscribe(&self, callback: impl Fn(&DashboardEvent) + 'static) -> SubscriptionId {
+        let mut state = self.state.borrow_mut();
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = SubscriptionId(state.next_id);
+        state
+            .subscribers
+            .insert(id, (self.owner.clone(), Rc::new(callback)));
+        id
+    }
+
+    pub fn unsubscribe(&self, id: SubscriptionId) -> bool {
+        self.state.borrow_mut().subscribers.remove(&id).is_some()
+    }
+
+    pub fn unsubscribe_owner(&self, module_id: &str) {
+        self.state
+            .borrow_mut()
+            .subscribers
+            .retain(|_, (owner, _)| owner.as_deref() != Some(module_id));
+    }
+
+    pub fn clear(&self) {
+        self.state.borrow_mut().subscribers.clear();
+    }
+
+    pub fn publish(&self, event: DashboardEvent) {
+        let callbacks: Vec<EventCallback> = self
+            .state
+            .borrow()
+            .subscribers
+            .values()
+            .map(|(_, callback)| callback.clone())
+            .collect();
+        for callback in callbacks {
+            callback(&event);
+        }
+    }
+
+    pub fn publish_custom(&self, namespace: &str, event: &str, payload: serde_json::Value) {
+        self.publish(DashboardEvent::Custom {
+            topic: format!("{}:{}", namespace, event),
+            payload,
+        });
+    }
+}
+
+thread_local! {
+    static GLOBAL_EVENT_BUS: RefCell<Option<ModuleEventBus>> = const { RefCell::new(None) };
+}
+
+pub fn register_global_event_bus(events: ModuleEventBus) {
+    GLOBAL_EVENT_BUS.with(|slot| *slot.borrow_mut() = Some(events));
+}
+
+pub fn publish_global_event(event: DashboardEvent) {
+    let events = GLOBAL_EVENT_BUS.with(|slot| slot.borrow().clone());
+    if let Some(events) = events {
+        events.publish(event);
+    }
+}
+
+pub fn clear_global_event_bus() {
+    GLOBAL_EVENT_BUS.with(|slot| *slot.borrow_mut() = None);
+}
+
 #[derive(Clone)]
 pub struct ModuleContext {
     pub popover_guard: Rc<Cell<usize>>,
@@ -38,6 +377,115 @@ pub struct ModuleContext {
     pub reload_theme: Rc<dyn Fn()>,
     pub apply_tabs: Rc<dyn Fn()>,
     pub switch_tab: Rc<dyn Fn(&str)>,
+    pub storage: ModuleStorageManager,
+    pub events: ModuleEventBus,
+}
+
+impl ModuleContext {
+    pub fn storage(&self, module_id: &str) -> Result<ModuleStorage, ModuleStorageError> {
+        self.storage.storage(module_id)
+    }
+
+    pub fn storage_with_options(
+        &self,
+        module_id: &str,
+        options: ModuleStorageOptions,
+    ) -> Result<ModuleStorage, ModuleStorageError> {
+        self.storage.storage_with_options(module_id, options)
+    }
+
+    pub fn for_module(&self, module_id: &str) -> Self {
+        let mut context = self.clone();
+        context.events = self.events.scoped(module_id);
+        context
+    }
+}
+
+#[cfg(test)]
+mod module_api_tests {
+    use super::*;
+
+    fn temp_json_path() -> PathBuf {
+        static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "lily-dashboard-module-api-{}-{}.json",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn module_ids_cannot_escape_storage_directory() {
+        assert!(valid_module_id("third-party_module-1"));
+        assert!(!valid_module_id(""));
+        assert!(!valid_module_id("../outside"));
+        assert!(!valid_module_id("nested/module"));
+    }
+
+    #[test]
+    fn scoped_subscriptions_are_removed_with_their_module() {
+        let events = ModuleEventBus::default();
+        let module_events = events.scoped("example");
+        let called = Rc::new(Cell::new(0));
+        let called_cb = called.clone();
+        module_events.subscribe(move |_| called_cb.set(called_cb.get() + 1));
+
+        events.publish(DashboardEvent::ThemeChanged);
+        assert_eq!(called.get(), 1);
+        events.unsubscribe_owner("example");
+        events.publish(DashboardEvent::StyleReloaded);
+        assert_eq!(called.get(), 1);
+    }
+
+    #[test]
+    fn custom_events_keep_namespaced_topic_and_json_payload() {
+        let events = ModuleEventBus::default();
+        let observed = Rc::new(RefCell::new(None));
+        let observed_cb = observed.clone();
+        events.subscribe(move |event| {
+            if let DashboardEvent::Custom { topic, payload } = event {
+                *observed_cb.borrow_mut() = Some((topic.clone(), payload.clone()));
+            }
+        });
+
+        events.publish_custom(
+            "pomodoro",
+            "finished",
+            serde_json::json!({"cycles": 4}),
+        );
+        assert_eq!(
+            observed.borrow().as_ref(),
+            Some(&(
+                "pomodoro:finished".to_string(),
+                serde_json::json!({"cycles": 4})
+            ))
+        );
+    }
+
+    #[test]
+    fn sensitive_json_write_is_atomic_and_owner_only() {
+        let path = temp_json_path();
+        write_json_atomically(&path, br#"{"value":1}"#, true).unwrap();
+        write_json_atomically(&path, br#"{"value":2}"#, true).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), br#"{"value":2}"#);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(path.file_name().unwrap().to_string_lossy().as_ref()))
+                .count(),
+            1
+        );
+        let _ = fs::remove_file(path);
+    }
 }
 
 pub struct ModuleHandle {
@@ -314,10 +762,7 @@ pub fn load_or_create_vault_passwords() -> Result<String, String> {
 
 pub fn save_vault_passwords(content: &str) -> Result<(), String> {
     let lock = VAULT_BRIDGE.get_or_init(|| Mutex::new(None));
-    let func = lock
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|b| b.save));
+    let func = lock.lock().ok().and_then(|g| g.as_ref().map(|b| b.save));
     match func {
         Some(f) => f(content),
         None => Err("Locker module is not installed in modules/.".to_string()),
@@ -445,7 +890,9 @@ pub fn launch_color_picker_with_cb(
                 if !slurp_out.status.success() {
                     return None;
                 }
-                let geom = String::from_utf8_lossy(&slurp_out.stdout).trim().to_string();
+                let geom = String::from_utf8_lossy(&slurp_out.stdout)
+                    .trim()
+                    .to_string();
                 if geom.is_empty() {
                     return None;
                 }

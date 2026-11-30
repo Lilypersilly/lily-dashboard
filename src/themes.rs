@@ -457,6 +457,7 @@ pub fn apply_dash_only(theme: &ThemeDefinition) {
         c.theme_preset = "custom".to_string();
         c.custom_palette = Some(pal);
     });
+    crate::module_api::publish_global_event(crate::module_api::DashboardEvent::ThemeChanged);
 }
 
 fn replace_line_prefix(text: &str, prefix: &str, new_line: &str) -> String {
@@ -1599,11 +1600,13 @@ nav[class*="guilds_"] {{
         }
     }
 
-    if targets.papirus_folders {
+    let result = if targets.papirus_folders {
         format!("Applied '{}' globally (folders: {})!", d.name, folder_color)
     } else {
         format!("Applied '{}' globally!", d.name)
-    }
+    };
+    crate::module_api::publish_global_event(crate::module_api::DashboardEvent::ThemeChanged);
+    result
 }
 
 /// Pure-Rust wallpaper palette extractor (zero `pywal`/`matugen` dependency).

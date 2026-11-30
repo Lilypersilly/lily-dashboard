@@ -288,10 +288,14 @@ pub(super) fn apply_wallpaper_native(path: &str) -> Result<String, String> {
             &cfg_now.wallpaper_theme_sync,
             &cfg_now.wallpaper_theme_mode,
         ) {
+            crate::module_api::publish_global_event(
+                crate::module_api::DashboardEvent::WallpaperChanged,
+            );
             return Ok(format!("Applied {} • {}", label, theme_msg));
         }
     }
 
+    crate::module_api::publish_global_event(crate::module_api::DashboardEvent::WallpaperChanged);
     Ok(format!("Applied {}", label))
 }
 
@@ -642,4 +646,3 @@ pub(super) fn render_wallpapers_page(
         });
     }
 }
-

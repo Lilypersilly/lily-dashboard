@@ -65,6 +65,9 @@ fn main() {
         .application_id(APP_ID)
         .flags(gtk4::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
+    let module_storage = module_api::ModuleStorageManager::default();
+    let module_events = module_api::ModuleEventBus::default();
+    module_api::register_global_event_bus(module_events.clone());
     let reload_theme_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let reload_theme_startup = reload_theme_slot.clone();
     app.connect_startup(move |_| {
@@ -75,12 +78,19 @@ fn main() {
         let reload_cb = init_theme();
         *reload_theme_startup.borrow_mut() = Some(reload_cb);
     });
-    app.connect_shutdown(|_| {
+    let storage_shutdown = module_storage.clone();
+    let events_shutdown = module_events.clone();
+    app.connect_shutdown(move |_| {
         for m in modules_gen::all_modules() {
             if let Some(shut) = m.shutdown {
                 shut();
             }
         }
+        if let Err(err) = storage_shutdown.flush_all() {
+            eprintln!("Lily Dashboard: failed to flush module storage: {}", err);
+        }
+        events_shutdown.clear();
+        module_api::clear_global_event_bus();
     });
 
     // Store the dashboard handle so re-running `lily-dashboard` (or `lily-dashboard --tab clipboard`)
@@ -89,6 +99,8 @@ fn main() {
     let ensure_initialized: Rc<dyn Fn(&Application) -> DashHandle> = {
         let handle_slot = existing_handle.clone();
         let reload_theme_act = reload_theme_slot.clone();
+        let module_storage_init = module_storage.clone();
+        let module_events_init = module_events.clone();
         Rc::new(move |app: &Application| {
             if let Some(h) = handle_slot.borrow().as_ref() {
                 return h.clone();
@@ -115,7 +127,14 @@ fn main() {
                 .borrow()
                 .clone()
                 .unwrap_or_else(|| Rc::new(|| {}));
-            let h = build_ui(app, media_handle, stickies_handle, reload_theme);
+            let h = build_ui(
+                app,
+                media_handle,
+                stickies_handle,
+                reload_theme,
+                module_storage_init.clone(),
+                module_events_init.clone(),
+            );
             *handle_slot.borrow_mut() = Some(h.clone());
             h
         })
@@ -136,6 +155,7 @@ fn main() {
     {
         let ensure_c = ensure_initialized.clone();
         let slot_c = existing_handle.clone();
+        let events_c = module_events.clone();
         app.connect_command_line(move |app, cmdline| {
             let args: Vec<String> = cmdline
                 .arguments()
@@ -212,9 +232,12 @@ fn main() {
                             let _ = themes::apply_global(&def);
                             let _ = tx.send(());
                         });
+                        let events_apply = events_c.clone();
                         glib::timeout_add_local(Duration::from_millis(80), move || {
                             if rx.try_recv().is_ok() {
                                 rel();
+                                events_apply
+                                    .publish(module_api::DashboardEvent::ThemeChanged);
                                 glib::ControlFlow::Break
                             } else {
                                 glib::ControlFlow::Continue
@@ -902,6 +925,7 @@ fn init_theme() -> Rc<dyn Fn()> {
             );
             scrollbar_provider.load_from_data(&scrollbar_css);
             sounds::reload_active_pack();
+            module_api::publish_global_event(module_api::DashboardEvent::StyleReloaded);
         })
     };
 
@@ -1034,6 +1058,7 @@ fn set_active_monitor_logical_size(w: i32, h: i32) -> bool {
         let (pw, ph) = c.get();
         if (w - pw).abs() > 2 || (h - ph).abs() > 2 {
             c.set((w, h));
+            module_api::publish_global_event(module_api::DashboardEvent::MonitorChanged);
             true
         } else {
             false
@@ -1240,6 +1265,8 @@ fn build_ui(
     media_handle: media_popout::MediaPopoutHandle,
     stickies_handle: stickies::StickiesHandle,
     reload_theme: Rc<dyn Fn()>,
+    module_storage: module_api::ModuleStorageManager,
+    module_events: module_api::ModuleEventBus,
 ) -> DashHandle {
     let window = ApplicationWindow::builder()
         .application(app)
@@ -1749,12 +1776,17 @@ fn build_ui(
         let rebuild_nav = rebuild_sidebar_nav.clone();
         let pwr_slot = power_rebuild_slot.clone();
         let lay_slot = layout_rebuild_slot.clone();
+        let events_visibility = module_events.clone();
         Rc::new(move || {
             let items = config::get().layout.sidebar_items;
             rebuild_nav();
             for m in modules_gen::all_modules() {
+                let enabled = items.iter().any(|it| it == m.id);
                 if let Some(vis_fn) = m.on_visibility {
-                    vis_fn(items.iter().any(|it| it == m.id));
+                    vis_fn(enabled);
+                }
+                if !enabled {
+                    events_visibility.unsubscribe_owner(m.id);
                 }
             }
             if let Some(rebuild_pwr) = pwr_slot.borrow().as_ref() {
@@ -2603,6 +2635,8 @@ fn build_ui(
         close_drawer: close_drawer_cb.clone(),
         reload_theme: reload_theme.clone(),
         apply_tabs: apply_tab_visibility.clone(),
+        storage: module_storage,
+        events: module_events.clone(),
         switch_tab: {
             let stk_sw = stack.clone();
             Rc::new(move |id: &str| {
@@ -2706,7 +2740,8 @@ fn build_ui(
             };
             let needs_build = !handles_b.borrow().contains_key(active_id);
             if needs_build {
-                let handle = (desc.build)(&ctx_b);
+                let module_context = ctx_b.for_module(active_id);
+                let handle = (desc.build)(&module_context);
                 if let Some(slot) = slots_b.get(active_id) {
                     slot.append(&handle.widget);
                 }
@@ -2766,9 +2801,11 @@ fn build_ui(
         let geom_k = schedule_geometry_sync.clone();
         let sync_pips_k = sync_tab_pip_states.clone();
         let build_slot_k = build_tab_into_slot.clone();
+        let events_k = module_events.clone();
         Rc::new(move |tab_id: &str, reopen: bool| {
             let removed = handles_k.borrow_mut().remove(tab_id);
             if let Some(h) = removed {
+                events_k.unsubscribe_owner(tab_id);
                 if let Some(ref hide_cb) = h.on_hide {
                     hide_cb();
                 }
@@ -2860,6 +2897,7 @@ fn build_ui(
     let open_for_mods = is_open.clone();
     let sync_pips_notify = sync_tab_pip_states.clone();
     let build_slot_notify = build_tab_into_slot.clone();
+    let events_notify = module_events.clone();
     let prev_tab_snd: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
     stack.connect_visible_child_name_notify(move |stk| {
@@ -2916,6 +2954,7 @@ fn build_ui(
                         hide_cb();
                     }
                     if desc.lifecycle == module_api::ModuleLifecycle::Stateless {
+                        events_notify.unsubscribe_owner(desc.id);
                         if let Some(slot) = slots_sync.get(desc.id) {
                             popdown_all_popovers(slot.upcast_ref());
                             while let Some(child) = slot.first_child() {
@@ -3179,6 +3218,7 @@ fn build_ui(
     let dash_box_btn = dash_box.clone();
     let sidebar_col_btn = sidebar_column.clone();
     let ws_widget_btn = workspaces_widget.clone();
+    let events_for_toggle = module_events.clone();
     let slide_gen = Rc::new(Cell::new(0u64));
 
     trigger_btn.connect_clicked(move |btn| {
@@ -3190,6 +3230,7 @@ fn build_ui(
             move_to_monitor(&window_clone, None);
             open_click.set(true);
             closing_click.set(false);
+            events_for_toggle.publish(module_api::DashboardEvent::DrawerToggled { open: true });
             sounds::play(sounds::SoundEvent::DashOpen);
             media_for_toggle.set_dashboard_open(true);
             stickies_for_toggle.set_dashboard_open(true);
@@ -3255,6 +3296,7 @@ fn build_ui(
         } else {
             open_click.set(false);
             closing_click.set(true);
+            events_for_toggle.publish(module_api::DashboardEvent::DrawerToggled { open: false });
             hovered_click.set(false);
             sounds::play(sounds::SoundEvent::DashClose);
             media_for_toggle.set_dashboard_open(false);
