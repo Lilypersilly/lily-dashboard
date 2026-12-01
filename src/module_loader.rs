@@ -45,7 +45,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ("plans.rs", "48caab6f214a96d8745a09e723f029089e4085fcf0dee4cb189d210385c7e3be"),
     ("scicalc.rs", "19fbcb7574e64ec0909b68e9b6d672415dd02ce83f4589f5ab7abb14c18657b1"),
     ("services.rs", "a9a65ca8e7a2084bf3e9f8cd534495ba23d872e7bab4e43128b6d0e0486173c9"),
-    ("system/mod.rs", "9a847f6cf3e4fbbbdb53fa7bb86ecf646716d2b02d0d451b9b6db146613d5166"),
+    ("system/mod.rs", "b317da44b14165c55fc0acca537fc1deeb489dbdf3b16acb0383af964d2c1615"),
     ("tasks.rs", "f5b54095008b3c3038995680c70273108d05a23c5347632412a6e7770903f380"),
     ("timers.rs", "ef1e566458af60f8c016a9a8801469d0888c2f2a617544d55c4bcb274ee8a6cc"),
     ("usb_drives.rs", "679b70a0497d139c7eaa79906c350efd4484569849899cafc76461bef1921d3c"),
@@ -58,9 +58,13 @@ pub struct ScannedModule {
     pub id: String,
     pub title: String,
     pub lifecycle: String,
+    pub kind: String,
+    pub has_system_tab: bool,
+    pub system_tab_title: String,
     pub has_init: bool,
     pub has_shutdown: bool,
     pub has_visibility: bool,
+    pub has_drawer_state: bool,
     pub dashpendencies: Vec<(String, String)>,
     pub sha256: String,
     #[allow(dead_code)]
@@ -269,13 +273,18 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
     let parse_module_meta = |entry_content: &str,
                              stem: &str,
                              extra_sources: &[String]|
-     -> (String, String, String, bool, bool, bool, Vec<(String, String)>) {
+     -> (String, String, String, String, bool, String, bool, bool, bool, bool, bool, Vec<(String, String)>) {
         let mut id = sanitize_ident(stem);
         let mut title = title_case(stem);
         let mut lifecycle = "stateful".to_string();
+        let mut kind = "tab".to_string();
+        let mut has_system_tab = false;
+        let mut system_tab_title = String::new();
         let mut has_init = false;
         let mut has_shutdown = false;
         let mut has_visibility = false;
+        let mut has_drawer_state = false;
+        let mut is_headless = false;
         let mut dashpendencies = Vec::new();
 
         // Only scan top 40 lines for metadata header comments
@@ -300,12 +309,27 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
                 if matches!(s.as_str(), "stateless" | "stateful" | "visible_only") {
                     lifecycle = s;
                 }
+            } else if let Some(v) = c.strip_prefix("@dash-kind:") {
+                let s = v.trim().to_lowercase();
+                if s == "overlay" { kind = "overlay".to_string(); }
+            } else if let Some(v) = c.strip_prefix("@dash-headless:") {
+                if matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "yes") {
+                    is_headless = true;
+                    kind = "overlay".to_string();
+                }
+            } else if let Some(v) = c.strip_prefix("@dash-system-tab:") {
+                has_system_tab = true;
+                system_tab_title = v.trim().to_string();
+            } else if c == "@dash-hooks: system_tab" {
+                has_system_tab = true;
             } else if let Some(v) = c.strip_prefix("@dash-hooks:") {
                 for h in v.split(',').map(|x| x.trim().to_lowercase()) {
                     match h.as_str() {
                         "init" => has_init = true,
                         "shutdown" => has_shutdown = true,
                         "visibility" => has_visibility = true,
+                        "drawer_state" => has_drawer_state = true,
+                        "system_tab" => has_system_tab = true,
                         _ => {}
                     }
                 }
@@ -339,9 +363,14 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
             id,
             title,
             lifecycle,
+            kind,
+            has_system_tab,
+            system_tab_title,
             has_init,
             has_shutdown,
             has_visibility,
+            has_drawer_state,
+            is_headless,
             dashpendencies,
         )
     };
@@ -393,7 +422,7 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
             }
 
             let content = String::from_utf8_lossy(&entry_bytes);
-            let (id, title, lifecycle, has_init, has_shutdown, has_visibility, dashpendencies) =
+            let (id, title, lifecycle, kind, has_system_tab, system_tab_title, has_init, has_shutdown, has_visibility, has_drawer_state, _is_headless, dashpendencies) =
                 parse_module_meta(&content, &dir_name, &extra_sources);
             let file_name = format!("{}/mod.rs", dir_name);
 
@@ -412,9 +441,13 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
                 id,
                 title,
                 lifecycle,
+                kind,
+                has_system_tab,
+                system_tab_title,
                 has_init,
                 has_shutdown,
                 has_visibility,
+                has_drawer_state,
                 dashpendencies,
                 sha256,
                 is_official,
@@ -436,7 +469,7 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
             };
             let sha256 = sha256_hex(&bytes);
             let content = String::from_utf8_lossy(&bytes);
-            let (id, title, lifecycle, has_init, has_shutdown, has_visibility, dashpendencies) =
+            let (id, title, lifecycle, kind, has_system_tab, system_tab_title, has_init, has_shutdown, has_visibility, has_drawer_state, _is_headless, dashpendencies) =
                 parse_module_meta(&content, &stem, &[]);
 
             let is_official = OFFICIAL_MODULE_HASHES
@@ -454,9 +487,13 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
                 id,
                 title,
                 lifecycle,
+                kind,
+                has_system_tab,
+                system_tab_title,
                 has_init,
                 has_shutdown,
                 has_visibility,
+                has_drawer_state,
                 dashpendencies,
                 sha256,
                 is_official,
@@ -487,7 +524,7 @@ pub fn sync_modules_to_repo(
     let mut gen = String::from(
         "// AUTO-GENERATED by lily-dashboard module loader from `modules/*.rs` & `modules/<name>/mod.rs`.\n\
          // Do not edit by hand — drop `.rs` files or `<name>/mod.rs` folders in `modules/` and press Reload Dashboard.\n\n\
-         use crate::module_api::{ModuleDescriptor, ModuleLifecycle};\n\n",
+         use crate::module_api::{ModuleDescriptor, ModuleLifecycle, ModuleKind};\n\n",
     );
 
     for m in modules {
@@ -495,6 +532,15 @@ pub fn sync_modules_to_repo(
             "#[path = \"../modules/{}\"]\npub mod {};\n",
             m.file_name, m.mod_ident
         ));
+        if m.has_system_tab && m.file_name.ends_with("/mod.rs") {
+            let sibling = repo_path.join("modules").join(&m.mod_ident).join("system_tab.rs");
+            if sibling.is_file() {
+                gen.push_str(&format!(
+                    "#[path = \"../modules/{}/system_tab.rs\"]\npub mod {}_system_tab;\n",
+                    m.mod_ident, m.mod_ident
+                ));
+            }
+        }
     }
 
     gen.push_str("\npub fn all_modules() -> Vec<ModuleDescriptor> {\n    vec![\n");
@@ -519,17 +565,41 @@ pub fn sync_modules_to_repo(
         } else {
             "None".to_string()
         };
+        let kind_expr = if m.kind == "overlay" {
+            "ModuleKind::Overlay".to_string()
+        } else {
+            "ModuleKind::Tab".to_string()
+        };
+        let system_expr = if m.has_system_tab {
+            format!("Some({}::build_system_tab)", m.mod_ident)
+        } else {
+            "None".to_string()
+        };
+        let system_title_expr = if m.system_tab_title.is_empty() {
+            "None".to_string()
+        } else {
+            format!("Some({:?})", m.system_tab_title)
+        };
+        let drawer_expr = if m.has_drawer_state {
+            format!("Some({}::on_drawer_state)", m.mod_ident)
+        } else {
+            "None".to_string()
+        };
         gen.push_str(&format!(
             "        ModuleDescriptor {{\n\
              \x20           id: {:?},\n\
              \x20           title: {:?},\n\
              \x20           lifecycle: {},\n\
+             \x20           kind: {},\n\
+             \x20           build_system_tab: {},\n\
+             \x20           system_tab_title: {},\n\
              \x20           build: {}::build,\n\
              \x20           init: {},\n\
              \x20           shutdown: {},\n\
              \x20           on_visibility: {},\n\
+             \x20           on_drawer_state: {},\n\
              \x20       }},\n",
-            m.id, m.title, lc, m.mod_ident, init_expr, shut_expr, vis_expr
+            m.id, m.title, lc, kind_expr, system_expr, system_title_expr, m.mod_ident, init_expr, shut_expr, vis_expr, drawer_expr
         ));
     }
     gen.push_str("    ]\n}\n");

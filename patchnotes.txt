@@ -1,0 +1,174 @@
+================================================================================
+LILY DASHBOARD — PATCH NOTES
+Version 1 (2026-12-01)
+================================================================================
+
+================================================================================
+FEATURE 1: SHARED MODULESTORAGE & INTER-MODULE EVENT BUS
+================================================================================
+
+Enhanced `ModuleContext` with new APIs for secure state sharing and cross-module
+communication:
+
+- **EventBus** (`src/module_api.rs`):
+  - Pub/sub system for typed `CoreEvent` enum:
+    * `ThemeChanged`    — Fired when user switches themes
+    * `WallpaperChanged` — Fired when wallpaper is updated
+    * `MonitorChanged`  — Fired when monitor layout changes (e.g. hotplug)
+    * `LockerLocked`    — Fired when user locks the vault
+    * `DrawerToggled`   — Fired when dashboard open/close state changes
+    * `StyleReloaded`   — Fired when custom Style Package CSS reloads
+  - Custom topic subscriptions: `events.subscribe("custom_topic", callback)`
+  - RAII cleanup: unsubscribe automatically when `SubscriptionGuard` drops
+  - Cloneable & thread-safe (backed by `Rc<RefCell<HashMap>>`)
+
+- **ModuleStorage** (`src/module_api.rs`):
+  - Persistent JSON state for modules (e.g. user preferences, session data)
+  - Debounced writes (900ms default, coalescing rapid saves for SSD wear)
+  - Atomic tmp+rename writes to prevent corruption on power loss
+  - Optional Unix 0600 permission mode for sensitive files
+  - Automatic flush-on-shutdown guarantee
+  - API: `storage.get(key)`, `storage.set(key, value)`, `storage.remove(key)`, `storage.flush()`
+  - Each module gets its own `Rc<ModuleStorage>` via `ctx.storages.get(module_id)`
+
+- **New ModuleContext Fields** (`src/module_api.rs`):
+  - `events: Rc<EventBus>` — Shared event bus for all modules
+  - `storages: Rc<DashMap<String, Rc<ModuleStorage>>>` — Storage cache
+  - `play_sound: Rc<dyn Fn(&str)>` — Callback to play sound effects
+  - `monitor_info: MonitorInfo` — Current monitor dimensions & scale
+
+**Usage Example:**
+```rust
+let storage = ctx.storages.get("my_module").unwrap();
+storage.set("last_query", "search term");
+ctx.events.subscribe_typed::<CoreEvent>(Box::new(|event| {
+    if let CoreEvent::DrawerToggled(open) = event {
+        println!("Drawer is now {}", if open { "open" } else { "closed" });
+    }
+}));
+```
+
+
+================================================================================
+FEATURE 2: MODULAR SYSTEM TAB & MODULE SETTINGS API
+================================================================================
+
+Modules can now register dynamic settings in the System menu without
+modifying core code:
+
+- **New @dash-system-tab Metadata** (`src/module_loader.rs`, `GUIDE.txt`):
+  - Add `// @dash-system-tab: "My Settings"` to your module header
+  - Tells dashboard this module provides a settings panel
+  - Title shown as a collapsible section in System → MODULE SETTINGS
+
+- **build_system_tab() Callback** (`src/module_api.rs`, `ModuleDescriptor`):
+  - New optional field: `build_system_tab: Option<fn(&ModuleContext) -> gtk4::Widget>`
+  - Called once to build the module's settings UI
+  - Returns any GTK4 widget (usually a vertical container with controls)
+  - Settings are lazy-loaded on first click to minimize startup overhead
+
+- **Dynamic Registration** (`modules/system/mod.rs`):
+  - System module automatically discovers modules with `has_system_tab`
+  - Builds collapsible section under "MODULE SETTINGS" with one button per module
+  - Clicking button switches detail pane to that module's settings widget
+
+- **Extended ModuleDescriptor** (`src/module_api.rs`):
+  - `build_system_tab: Option<fn(&ModuleContext) -> gtk4::Widget>`
+  - `system_tab_title: Option<&'static str>`
+  - Both default to `None` for backward compatibility
+
+**Usage Example:**
+```rust
+// @dash-system-tab: "My Module"
+// @dash-hooks: system_tab
+
+pub fn build(ctx: &ModuleContext) -> ModuleHandle {
+    // Main tab UI
+}
+
+pub fn build_system_tab(ctx: &ModuleContext) -> gtk4::Widget {
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    // Add settings controls here
+    vbox.upcast()
+}
+```
+
+
+================================================================================
+FEATURE 3: FIRST-CLASS HEADLESS/OVERLAY MODULES & POPOUT API
+================================================================================
+
+Modules can now run without a sidebar tab, as background services or popovers:
+
+- **New @dash-kind Metadata** (`src/module_loader.rs`, `GUIDE.txt`):
+  - `// @dash-kind: overlay` — Module does not appear in sidebar
+  - `// @dash-kind: tab` (default) — Module appears as a normal sidebar tab
+  - Alternative shorthand: `// @dash-headless` → automatically sets kind=overlay
+
+- **Overlay Module Behavior**:
+  - Overlay modules skip sidebar registration (no button, no tab switching)
+  - Still receive full `ModuleContext` and lifecycle callbacks
+  - Ideal for background services, desktop widgets, popout windows
+  - Examples: floating sticky notes popout, media player popout, system popups
+
+- **DrawerToggled Event** (`src/main.rs`, `src/module_api.rs`):
+  - `CoreEvent::DrawerToggled(bool)` broadcast on drawer open/close
+  - Overlay modules subscribe to know when to show/hide their UI
+  - Enables synchronized popouts (e.g. hide media popout when drawer closes)
+
+- **New ModuleKind Enum** (`src/module_api.rs`):
+  - `ModuleKind::Tab` — Normal sidebar tab (default)
+  - `ModuleKind::Overlay` — Hidden from sidebar, managed by another module or service
+
+**Usage Example:**
+```rust
+// @dash-id: media_popout
+// @dash-kind: overlay
+// @dash-hooks: drawer_state
+
+pub fn build(ctx: &ModuleContext) -> ModuleHandle {
+    let popout = build_popout_window();
+    
+    ctx.events.subscribe_typed::<CoreEvent>(Box::new({
+        let win = popout.clone();
+        move |event| {
+            if let CoreEvent::DrawerToggled(open) = event {
+                if open {
+                    win.show();
+                } else {
+                    win.hide();
+                }
+            }
+        }
+    }));
+    
+    ModuleHandle::simple(gtk4::Box::new(gtk4::Orientation::Vertical, 0))
+}
+
+pub fn drawer_state(open: bool) {
+    // Update popout visibility
+}
+```
+
+
+================================================================================
+TECHNICAL NOTES
+================================================================================
+
+- Codegen Update: `src/modules_gen.rs` regenerates with 11-field `ModuleDescriptor`
+  format (up from 7 fields). Backward-compatible via `Default` impl.
+- Module Parsing: Scanner now reads top 40 lines for new metadata headers:
+  `@dash-kind`, `@dash-headless`, `@dash-system-tab`, `@dash-hooks: drawer_state`
+- Performance: Module storage writes are coalesced & debounced; event callbacks
+  use standard `Rc<dyn Fn()>` pattern for zero-copy sharing.
+- Monitoring: Check `/tmp/lily-reload.log` for compile errors if Reload fails.
+
+
+================================================================================
+BONUS: "KILL TAB" DESTRUCTIVE SOUND EFFECT
+================================================================================
+
+Right-click menu "Kill Tab" button now plays the `destructive_click` sound
+effect when clicked (`src/main.rs`). Users can customize this via Style Packages
+in `System -> Styling -> Sound Packs`.
+Provides clear audio feedback when force-stopping a module.

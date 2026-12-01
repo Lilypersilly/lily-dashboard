@@ -15,7 +15,11 @@
 
 use gtk4::prelude::*;
 use gtk4::Widget;
-use std::cell::Cell;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
@@ -31,6 +35,191 @@ pub enum ModuleLifecycle {
     VisibleOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleKind {
+    Tab,
+    Overlay,
+}
+
+impl Default for ModuleKind {
+    fn default() -> Self { Self::Tab }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CoreEvent {
+    ThemeChanged,
+    WallpaperChanged,
+    MonitorChanged,
+    LockerLocked,
+    DrawerToggled(bool),
+    StyleReloaded,
+}
+
+pub type SubscriptionId = u64;
+
+#[derive(Clone)]
+struct EventBusInner {
+    next_id: Rc<Cell<SubscriptionId>>,
+    core_subscribers: Rc<RefCell<HashMap<SubscriptionId, Rc<dyn Fn(&CoreEvent)>>>>,
+    custom_subscribers: Rc<RefCell<HashMap<SubscriptionId, (String, Rc<dyn Fn(&str, &str)>)>>>,
+}
+
+#[derive(Clone)]
+pub struct EventBus {
+    inner: EventBusInner,
+}
+
+impl EventBus {
+    pub fn new() -> Self {
+        Self { inner: EventBusInner {
+            next_id: Rc::new(Cell::new(1)),
+            core_subscribers: Rc::new(RefCell::new(HashMap::new())),
+            custom_subscribers: Rc::new(RefCell::new(HashMap::new())),
+        } }
+    }
+
+    pub fn subscribe<F>(&self, callback: F) -> SubscriptionGuard
+    where F: Fn(&CoreEvent) + 'static {
+        let id = self.inner.next_id.get();
+        self.inner.next_id.set(id.wrapping_add(1));
+        self.inner.core_subscribers.borrow_mut().insert(id, Rc::new(callback));
+        SubscriptionGuard { bus: self.clone(), id }
+    }
+
+    pub fn subscribe_custom<F>(&self, topic: impl Into<String>, callback: F) -> SubscriptionGuard
+    where F: Fn(&str, &str) + 'static {
+        let id = self.inner.next_id.get();
+        self.inner.next_id.set(id.wrapping_add(1));
+        self.inner.custom_subscribers.borrow_mut().insert(id, (topic.into(), Rc::new(callback)));
+        SubscriptionGuard { bus: self.clone(), id }
+    }
+
+    pub fn publish(&self, event: CoreEvent) {
+        for callback in self.inner.core_subscribers.borrow().values() {
+            callback(&event);
+        }
+    }
+
+    pub fn publish_custom(&self, topic: &str, payload: &str) {
+        let matches: Vec<_> = self.inner.custom_subscribers.borrow().iter()
+            .filter_map(|(id, (sub_topic, cb))| (sub_topic == topic).then(|| (*id, cb.clone())))
+            .collect();
+        for (_, callback) in matches { callback(topic, payload); }
+    }
+
+    pub fn unsubscribe(&self, id: SubscriptionId) {
+        self.inner.core_subscribers.borrow_mut().remove(&id);
+        self.inner.custom_subscribers.borrow_mut().remove(&id);
+    }
+}
+
+pub struct SubscriptionGuard {
+    bus: EventBus,
+    id: SubscriptionId,
+}
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) { self.bus.unsubscribe(self.id); }
+}
+
+#[derive(Clone, Debug)]
+pub struct MonitorInfo {
+    pub logical_width: i32,
+    pub logical_height: i32,
+    pub scale_factor: f64,
+}
+
+impl Default for MonitorInfo {
+    fn default() -> Self { Self { logical_width: 0, logical_height: 0, scale_factor: 1.0 } }
+}
+
+#[derive(Clone)]
+pub struct ModuleStorage {
+    inner: Rc<RefCell<ModuleStorageInner>>,
+}
+
+struct ModuleStorageInner {
+    path: PathBuf,
+    sensitive: bool,
+    debounce_ms: u64,
+    dirty: bool,
+    pending: Option<Vec<u8>>,
+}
+
+impl ModuleStorage {
+    pub fn new(module_id: &str, sensitive: bool) -> Self {
+        let mut root = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from(".config"));
+        root.push("lily-dashboard/modules");
+        let _ = std::fs::create_dir_all(&root);
+        let path = root.join(format!("{}.json", module_id));
+        Self { inner: Rc::new(RefCell::new(ModuleStorageInner {
+            path, sensitive, debounce_ms: 900, dirty: false, pending: None,
+        })) }
+    }
+
+    pub fn debounce(self, milliseconds: u64) -> Self {
+        self.inner.borrow_mut().debounce_ms = milliseconds;
+        self
+    }
+
+    pub fn load<T: DeserializeOwned>(&self) -> Option<T> {
+        let path = self.inner.borrow().path.clone();
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn save<T: Serialize>(&self, value: &T) {
+        let Ok(json) = serde_json::to_vec_pretty(value) else { return; };
+        let inner = self.inner.clone();
+        {
+            let mut guard = inner.borrow_mut();
+            guard.dirty = true;
+            guard.pending = Some(json);
+        }
+        let delay = inner.borrow().debounce_ms;
+        gtk4::glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+            let (path, sensitive, json) = {
+                let mut guard = inner.borrow_mut();
+                if !guard.dirty { return; }
+                guard.dirty = false;
+                let json = guard.pending.take().unwrap_or_default();
+                (guard.path.clone(), guard.sensitive, json)
+            };
+            let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+            if std::fs::write(&tmp, &json).is_err() { return; }
+            #[cfg(unix)]
+            if sensitive {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        });
+    }
+
+    pub fn flush(&self) {
+        let (path, sensitive, json) = {
+            let mut guard = self.inner.borrow_mut();
+            guard.dirty = false;
+            let json = guard.pending.take();
+            (guard.path.clone(), guard.sensitive, json)
+        };
+        if let Some(json) = json {
+            let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+            if std::fs::write(&tmp, &json).is_ok() {
+                #[cfg(unix)]
+                if sensitive {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ModuleContext {
     pub popover_guard: Rc<Cell<usize>>,
@@ -38,6 +227,40 @@ pub struct ModuleContext {
     pub reload_theme: Rc<dyn Fn()>,
     pub apply_tabs: Rc<dyn Fn()>,
     pub switch_tab: Rc<dyn Fn(&str)>,
+    pub events: EventBus,
+    pub storages: Rc<RefCell<HashMap<String, ModuleStorage>>>,
+    pub play_sound: Rc<dyn Fn(&str)>,
+    pub monitor: Rc<RefCell<MonitorInfo>>,
+}
+
+impl ModuleContext {
+    pub fn storage(&self, module_id: &str) -> ModuleStorage {
+        if let Some(existing) = self.storages.borrow().get(module_id) {
+            return existing.clone();
+        }
+        let storage = ModuleStorage::new(module_id, false);
+        self.storages.borrow_mut().insert(module_id.to_string(), storage.clone());
+        storage
+    }
+
+    pub fn sensitive_storage(&self, module_id: &str) -> ModuleStorage {
+        if let Some(existing) = self.storages.borrow().get(module_id) {
+            return existing.clone();
+        }
+        let storage = ModuleStorage::new(module_id, true);
+        self.storages.borrow_mut().insert(module_id.to_string(), storage.clone());
+        storage
+    }
+
+    pub fn monitor_info(&self) -> MonitorInfo {
+        self.monitor.borrow().clone()
+    }
+
+    pub fn flush_storage(&self, module_id: &str) {
+        if let Some(storage) = self.storages.borrow().get(module_id) {
+            storage.flush();
+        }
+    }
 }
 
 pub struct ModuleHandle {
@@ -61,15 +284,37 @@ impl ModuleHandle {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ModuleDescriptor {
     pub id: &'static str,
     pub title: &'static str,
     pub lifecycle: ModuleLifecycle,
+    pub kind: ModuleKind,
     pub build: fn(&ModuleContext) -> ModuleHandle,
+    pub build_system_tab: Option<fn(&ModuleContext) -> Widget>,
+    pub system_tab_title: Option<&'static str>,
     pub init: Option<fn()>,
     pub shutdown: Option<fn()>,
     pub on_visibility: Option<fn(bool)>,
+    pub on_drawer_state: Option<fn(bool)>,
+}
+
+impl Default for ModuleDescriptor {
+    fn default() -> Self {
+        Self {
+            id: "unnamed",
+            title: "Unnamed",
+            lifecycle: ModuleLifecycle::Stateless,
+            kind: ModuleKind::Tab,
+            build: |_| ModuleHandle::simple(gtk4::Label::new(Some("Error"))),
+            build_system_tab: None,
+            system_tab_title: None,
+            init: None,
+            shutdown: None,
+            on_visibility: None,
+            on_drawer_state: None,
+        }
+    }
 }
 
 // ==========================================

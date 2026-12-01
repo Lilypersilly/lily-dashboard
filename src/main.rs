@@ -1529,7 +1529,9 @@ fn build_ui(
                     } else {
                         snav.append(&sep);
                     }
-                } else if let Some(desc) = compiled.iter().find(|m| m.id == item.as_str()) {
+                } else if let Some(desc) = compiled.iter()
+                    .find(|m| m.id == item.as_str() && m.kind != module_api::ModuleKind::Overlay)
+                {
                     let is_stateful = desc.lifecycle == module_api::ModuleLifecycle::Stateful;
                     let is_loaded = handles_nav.borrow().contains_key(desc.id);
 
@@ -1676,6 +1678,7 @@ fn build_ui(
                                     let ks = ks_rc.clone();
                                     kill_btn.connect_clicked(move |_| {
                                         p.popdown();
+                                        module_api::play_sound("destructive_click");
                                         let cb = ks.borrow().clone();
                                         if let Some(kill_fn) = cb {
                                             kill_fn(&id_k, false);
@@ -2564,6 +2567,7 @@ fn build_ui(
     let module_slots: Rc<std::collections::HashMap<String, Box>> = {
         let mut map = std::collections::HashMap::new();
         for desc in &compiled_modules {
+            if desc.kind == module_api::ModuleKind::Overlay { continue; }
             let slot = Box::builder()
                 .orientation(Orientation::Vertical)
                 .hexpand(true)
@@ -2598,6 +2602,7 @@ fn build_ui(
         Rc::new(map)
     };
 
+    let module_events = module_api::EventBus::new();
     let module_ctx = module_api::ModuleContext {
         popover_guard: popover_guard.clone(),
         close_drawer: close_drawer_cb.clone(),
@@ -2609,6 +2614,10 @@ fn build_ui(
                 stk_sw.set_visible_child_name(id);
             })
         },
+        events: module_events.clone(),
+        storages: Rc::new(RefCell::new(std::collections::HashMap::new())),
+        play_sound: Rc::new(|name: &str| module_api::play_sound(name)),
+        monitor: Rc::new(RefCell::new(module_api::MonitorInfo::default())),
     };
 
     // Event-driven 4-frame geometry burst synchronizer (replaces permanent VSync tick loops so
@@ -3170,6 +3179,7 @@ fn build_ui(
     let handles_toggle = loaded_handles.clone();
     let media_for_toggle = media_handle.clone();
     let stickies_for_toggle = stickies_handle.clone();
+    let module_events_for_toggle = module_events.clone();
     let stack_for_open = stack.clone();
     let sidebar_for_open = sidebar_clamp.clone();
     let window_clone = window.clone();
@@ -3193,6 +3203,10 @@ fn build_ui(
             sounds::play(sounds::SoundEvent::DashOpen);
             media_for_toggle.set_dashboard_open(true);
             stickies_for_toggle.set_dashboard_open(true);
+            module_events_for_toggle.publish(module_api::CoreEvent::DrawerToggled(true));
+            for desc in modules_gen::all_modules() {
+                if let Some(cb) = desc.on_drawer_state { cb(true); }
+            }
 
             // Keep `.dash-hibernated` ON during the slide transition! Because all child CSS
             // animations & transitions inside `dash_box` stay frozen while `.drawer-container`
@@ -3259,6 +3273,10 @@ fn build_ui(
             sounds::play(sounds::SoundEvent::DashClose);
             media_for_toggle.set_dashboard_open(false);
             stickies_for_toggle.set_dashboard_open(false);
+            module_events_for_toggle.publish(module_api::CoreEvent::DrawerToggled(false));
+            for desc in modules_gen::all_modules() {
+                if let Some(cb) = desc.on_drawer_state { cb(false); }
+            }
 
             // Freeze child animations & transitions BEFORE Frame 1 of the close slide so GTK4
             // slides the retained `GskRenderNode` in O(1) without ticking blurred box-shadows!

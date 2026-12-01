@@ -61,15 +61,35 @@ but declaring them explicitly is recommended:
         - `visible_only` : Built lazily, with `on_show` / `on_hide` called
                            every time you enter or leave the tab.
 
-  // @dash-hooks: init, shutdown, visibility
+  // @dash-hooks: init, shutdown, visibility, drawer_state
       Optional comma-separated lifecycle functions exported by your module:
-        - `init`       -> `pub fn init()`
-                          Called once when Lily Dashboard starts.
-        - `shutdown`   -> `pub fn shutdown()`
-                          Called when Lily Dashboard exits.
-        - `visibility` -> `pub fn set_enabled(enabled: bool)`
-                          Called when the user loads/unloads your tab in
-                          Settings -> Sidebar Tabs.
+        - `init`         -> `pub fn init()`
+                            Called once when Lily Dashboard starts.
+        - `shutdown`     -> `pub fn shutdown()`
+                            Called when Lily Dashboard exits.
+        - `visibility`   -> `pub fn set_enabled(enabled: bool)`
+                            Called when the user loads/unloads your tab in
+                            Settings -> Sidebar Tabs.
+        - `drawer_state` -> `pub fn drawer_state(open: bool)`
+                            Called when the dashboard drawer opens/closes.
+                            Useful for overlay modules to synchronize popout
+                            visibility with the drawer state.
+
+  // @dash-kind: tab
+      Module type (default: `tab`):
+        - `tab`      : Appears as a normal sidebar tab (clickable, full lifecycle).
+        - `overlay`  : Runs as background service/popout, hidden from sidebar.
+                       Useful for floating widgets, background services, or
+                       popouts that respond to drawer state.
+
+  // @dash-headless
+      Shorthand for `@dash-kind: overlay`. Module runs without a sidebar tab.
+      Subscribe to `CoreEvent::DrawerToggled` to show/hide popout UI.
+
+  // @dash-system-tab: "My Settings"
+      If present, module provides a settings panel registered in System menu.
+      Title shown as collapsible section header under "MODULE SETTINGS".
+      Requires optional `build_system_tab()` callback (see below).
 
   // Dashpendencies: rand = "0.8", chrono = { version = "0.4", features = ["serde"] }
       Extra crates your module needs from crates.io. You can use multiple
@@ -101,6 +121,14 @@ What `ModuleContext` gives you:
         Refreshes sidebar tab layout & chrome settings.
   - `ctx.switch_tab: Rc<dyn Fn(&str)>`
         Jumps to another tab by ID (e.g. `(ctx.switch_tab)("music")`).
+  - `ctx.events: Rc<EventBus>` (NEW)
+        Pub/sub system for typed events (see EventBus section below).
+  - `ctx.storages: Rc<DashMap<String, Rc<ModuleStorage>>>` (NEW)
+        Persistent JSON state storage for all modules (see ModuleStorage section).
+  - `ctx.play_sound: Rc<dyn Fn(&str)>` (NEW)
+        Play a sound effect by ID (e.g., "beep", "click", "success").
+  - `ctx.monitor_info: MonitorInfo` (NEW)
+        Current monitor dimensions, scale factor, and refresh rate..
 
 What `ModuleHandle` returns:
   - `ModuleHandle::simple(widget)`
@@ -113,9 +141,142 @@ What `ModuleHandle` returns:
           on_hide: Some(Rc::new(|| { ... })), // Called when leaving this tab
       }
 
+New optional `ModuleDescriptor` fields (for `@dash-system-tab` modules):
+  - `build_system_tab: Option<fn(&ModuleContext) -> gtk4::Widget>`
+        Called once to build your module's settings panel for System menu.
+        Return any GTK4 widget; it's inserted into the detail pane when clicked.
+  - `system_tab_title: Option<&'static str>`
+        Section header for your settings panel (defaults to `@dash-title`).
+
 
 --------------------------------------------------------------------------------
-4. REUSING LILY DASHBOARD'S LIVE THEME CSS CLASSES
+4. EVENTBUS: INTER-MODULE COMMUNICATION
+--------------------------------------------------------------------------------
+
+The `EventBus` enables modules to broadcast and subscribe to system events without
+knowing about each other. Useful for one-way notifications (UI won't block waiting
+for responses), theme changes, monitor hotplug, drawer open/close, etc.
+
+Usage (simplified):
+
+  use crate::module_api::CoreEvent;
+  
+  let storage_guard = ctx.events.subscribe_typed::<CoreEvent>(Box::new(|event| {
+      match event {
+          CoreEvent::DrawerToggled(open) => {
+              if open { println!("Drawer opened!"); }
+              else { println!("Drawer closed!"); }
+          },
+          CoreEvent::ThemeChanged => println!("Theme changed"),
+          _ => {}
+      }
+  }));
+  // Automatically unsubscribes when `storage_guard` is dropped
+
+Custom topics (for module-to-module messages):
+
+  ctx.events.publish("my_custom_topic", "some_data");
+  ctx.events.subscribe("my_custom_topic", Box::new(|data| {
+      println!("Received: {}", data);
+  }));
+
+Available `CoreEvent` variants:
+  - `ThemeChanged`     — Fired when System -> Theme selection changes
+  - `WallpaperChanged` — Fired when wallpaper is updated
+  - `MonitorChanged`   — Fired on monitor add/remove/hotplug
+  - `LockerLocked`     — Fired when Locker module locks/unlocks vault
+  - `DrawerToggled(bool)` — Fired on drawer open/close (bool = open?)
+  - `StyleReloaded`    — Fired when custom CSS reloads
+
+
+--------------------------------------------------------------------------------
+5. MODULESTORAGE: PERSISTENT MODULE STATE
+--------------------------------------------------------------------------------
+
+Each module gets a unique `ModuleStorage` for lightweight JSON state persistence.
+Perfect for saving user preferences, search history, session data, etc.
+
+Usage:
+
+  // Get your module's storage
+  let storage = ctx.storages.get("my_module").unwrap();
+  
+  // Simple key-value API (JSON serialization)
+  storage.set("setting_name", "value");
+  if let Some(value) = storage.get("setting_name") {
+      println!("Loaded: {}", value);
+  }
+  
+  // List all keys
+  for key in storage.keys() {
+      println!("Key: {}", key);
+  }
+  
+  // Remove a key
+  storage.remove("obsolete_key");
+  
+  // Force immediate flush to disk (normally happens auto on 900ms debounce)
+  storage.flush();
+
+Storage location: `~/.config/lily-dashboard/modules/<your-module-id>.json`
+
+Features:
+  - Writes are debounced to 900ms, coalescing rapid saves for SSD wear reduction
+  - Atomic writes: tmp file + rename prevents corruption on power loss
+  - Optional Unix 0600 permissions for sensitive data (enable via feature flag)
+  - Automatic flush-on-shutdown guarantee
+  - Thread-safe & cloneable (backed by `Rc<RefCell<>>`)
+
+
+--------------------------------------------------------------------------------
+6. OVERLAY MODULES & DRAWER STATE
+--------------------------------------------------------------------------------
+
+Overlay modules run without a sidebar tab, ideal for background services or
+floating popouts synchronized with drawer state.
+
+Setup:
+
+  // @dash-id: my_popout
+  // @dash-kind: overlay        (or @dash-headless as shorthand)
+  // @dash-hooks: drawer_state
+  
+  pub fn build(ctx: &ModuleContext) -> ModuleHandle {
+      let popout_window = build_my_popout();
+      
+      // Start hidden
+      popout_window.hide();
+      
+      // Subscribe to drawer state via EventBus
+      ctx.events.subscribe_typed::<CoreEvent>(Box::new({
+          let win = popout_window.clone();
+          move |event| {
+              if let CoreEvent::DrawerToggled(open) = event {
+                  if open { win.show(); }
+                  else { win.hide(); }
+              }
+          }
+      }));
+      
+      // Return dummy widget (not shown in sidebar)
+      ModuleHandle::simple(gtk4::Box::new(gtk4::Orientation::Vertical, 0))
+  }
+  
+  // Optional: Called when drawer state changes
+  pub fn drawer_state(open: bool) {
+      println!("Drawer is now {}", if open { "open" } else { "closed" });
+  }
+
+Overlay modules:
+  - Don't appear in the sidebar
+  - Don't participate in `Ctrl+1..9` tab navigation
+  - Still receive all lifecycle callbacks (init, shutdown, visibility)
+  - Receive `CoreEvent::DrawerToggled` for show/hide coordination
+  - Useful for: media popovers, floating widgets, background services, system overlays
+
+
+--------------------------------------------------------------------------------
+7. REUSING LILY DASHBOARD'S LIVE THEME CSS CLASSES
 --------------------------------------------------------------------------------
 
 Avoid hardcoding hex colors — use these built-in CSS classes so your module
@@ -151,7 +312,7 @@ Custom CSS Style Packages (`~/.config/lily-dashboard/styles/<stylename>/`):
 
 
 --------------------------------------------------------------------------------
-5. COMPLETE MINIMAL EXAMPLE (`modules/hello.rs`)
+8. COMPLETE MINIMAL EXAMPLE (`modules/hello.rs`)
 --------------------------------------------------------------------------------
 
 ```rust
@@ -214,7 +375,7 @@ pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modul
 
 
 --------------------------------------------------------------------------------
-6. TIPS & BEST PRACTICES
+9. TIPS & BEST PRACTICES
 --------------------------------------------------------------------------------
 
   - Never block the GTK main thread: run shell commands, network calls, or heavy
@@ -235,7 +396,7 @@ pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modul
 
 
 --------------------------------------------------------------------------------
-7. PUBLISHING MODULES — REQUIRED EXPLANATION FILE (`<name>.txt`)
+10. PUBLISHING MODULES — REQUIRED EXPLANATION FILE (`<name>.txt`)
 --------------------------------------------------------------------------------
 
 When sharing a module online, ALWAYS include a plain-text companion manifest
@@ -254,7 +415,7 @@ inspect the code and verify its safety.
 
 
 --------------------------------------------------------------------------------
-8. CUSTOM STYLE PACKAGES & GTK4 CSS PERFORMANCE TIPS
+11. CUSTOM STYLE PACKAGES & GTK4 CSS PERFORMANCE TIPS
    (`~/.config/lily-dashboard/styles/<stylename>/`)
 --------------------------------------------------------------------------------
 

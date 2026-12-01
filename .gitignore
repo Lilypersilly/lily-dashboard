@@ -33,5 +33,4 @@ modules/*
 !modules/usb_drives.rs
 
 # Local scratch, agent rules, & release notes
-patchnotes.txt
 AGENTS.md

@@ -12,7 +12,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box, Button, Entry, FlowBox, Label, Orientation, Picture,
-    PolicyType, Scale, ScrolledWindow, SelectionMode, Stack, StackTransitionType,
+    PolicyType, Scale, ScrolledWindow, SelectionMode, Stack, StackTransitionType, Widget,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -253,6 +253,7 @@ pub fn build_system_ui(
     close_drawer: Rc<dyn Fn()>,
     reload_theme: Rc<dyn Fn()>,
     apply_tabs: Rc<dyn Fn()>,
+    ctx: &crate::module_api::ModuleContext,
 ) -> SystemUi {
     let (tx, rx) = mpsc::channel::<SystemMsg>();
 
@@ -356,6 +357,26 @@ pub fn build_system_ui(
     cat_list.append(&over_cat_btn);
     cat_list.append(&sett_cat_btn);
 
+    let module_settings_header = Label::builder()
+        .label("MODULE SETTINGS")
+        .halign(Align::Start)
+        .css_classes(vec!["fav-group-header".to_string()])
+        .margin_top(10)
+        .build();
+    cat_list.append(&module_settings_header);
+    let mut has_module_settings = false;
+    let mut module_settings_buttons: Vec<(Button, &str, fn(&crate::module_api::ModuleContext) -> Widget)> = Vec::new();
+    for desc in crate::modules_gen::all_modules() {
+        if let Some(builder) = desc.build_system_tab {
+            has_module_settings = true;
+            let title = desc.system_tab_title.unwrap_or(desc.title);
+            let button = make_cat_btn("󰒓", title, "Module preferences");
+            cat_list.append(&button);
+            module_settings_buttons.push((button, desc.id, builder));
+        }
+    }
+    module_settings_header.set_visible(has_module_settings);
+
     let cat_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
@@ -436,6 +457,36 @@ pub fn build_system_ui(
     detail_view.append(&detail_header);
 
     let detail_stack = Stack::new();
+    for (button, module_id, builder) in module_settings_buttons {
+        let detail_stack = detail_stack.clone();
+        let detail_title = detail_title.clone();
+        let detail_view = detail_view.clone();
+        let ctx = ctx.clone();
+        let title = crate::modules_gen::all_modules()
+            .into_iter()
+            .find(|d| d.id == module_id)
+            .and_then(|d| d.system_tab_title.or(Some(d.title)))
+            .unwrap_or(module_id)
+            .to_string();
+        button.connect_clicked(move |_| {
+            let name = format!("module-setting:{}", module_id);
+            if detail_stack.child_by_name(&name).is_none() {
+                let widget = builder(&ctx);
+                let scroll = ScrolledWindow::builder()
+                    .hscrollbar_policy(PolicyType::Never)
+                    .vscrollbar_policy(PolicyType::Automatic)
+                    .overlay_scrolling(true)
+                    .hexpand(true)
+                    .vexpand(true)
+                    .child(&widget)
+                    .build();
+                detail_stack.add_named(&scroll, Some(&name));
+            }
+            detail_title.set_label(&title.to_uppercase());
+            detail_stack.set_visible_child_name(&name);
+            detail_view.set_visible(true);
+        });
+    }
     detail_stack.set_transition_type(StackTransitionType::SlideLeftRight);
     detail_stack.set_transition_duration(180);
     detail_stack.set_hexpand(true);
@@ -1370,6 +1421,7 @@ pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modul
         ctx.close_drawer.clone(),
         ctx.reload_theme.clone(),
         ctx.apply_tabs.clone(),
+        ctx,
     ));
     let ui_show = ui.clone();
     crate::module_api::ModuleHandle {
