@@ -1,8 +1,8 @@
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box, Button, DrawingArea, Entry, FlowBox, Label, Orientation, PolicyType, Scale,
-    ScrolledWindow, SelectionMode,
+    Align, Box, Button, CheckButton, DrawingArea, Entry, FlowBox, Label, Orientation, PolicyType,
+    Scale, ScrolledWindow, SelectionMode,
 };
 use std::cell::{Cell, RefCell};
 use std::process::Command;
@@ -133,7 +133,12 @@ pub(super) fn append_collapsible_section(
     container.append(&hdr_btn);
     container.append(body);
 
-    let mut kw = format!("{} {} {}", key, title.to_lowercase(), summary.to_lowercase());
+    let mut kw = format!(
+        "{} {} {}",
+        key,
+        title.to_lowercase(),
+        summary.to_lowercase()
+    );
     collect_widget_keywords(body.upcast_ref(), &mut kw);
     SETTINGS_SECTIONS_REG.with(|reg| {
         reg.borrow_mut()
@@ -231,6 +236,20 @@ pub(super) fn render_settings_page(
             flow.insert(&btn, -1);
         }
         parent.append(&flow);
+    };
+
+    let append_toggle = |parent: &Box, label: &str, initial: bool, on_change: Rc<dyn Fn(bool)>| {
+        let row = Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .build();
+        let check = CheckButton::with_label(label);
+        check.set_active(initial);
+        check.set_hexpand(true);
+        check.set_halign(Align::Start);
+        check.connect_toggled(move |check| on_change(check.is_active()));
+        row.append(&check);
+        parent.append(&row);
     };
 
     // Helper: create a titled slider card row
@@ -339,8 +358,17 @@ pub(super) fn render_settings_page(
     let sound_sum = if !cfg.sounds_enabled {
         "Sounds OFF".to_string()
     } else if let Some(sk) = crate::sounds::active_sound_style_key(&cfg) {
-        let link_tag = if cfg.sound_unlinked { "Unlinked" } else { "Linked" };
-        format!("{} ({}) · {}%", sk, link_tag, (cfg.sound_volume * 100.0).round() as i32)
+        let link_tag = if cfg.sound_unlinked {
+            "Unlinked"
+        } else {
+            "Linked"
+        };
+        format!(
+            "{} ({}) · {}%",
+            sk,
+            link_tag,
+            (cfg.sound_volume * 100.0).round() as i32
+        )
     } else {
         "Silent".to_string()
     };
@@ -784,7 +812,11 @@ pub(super) fn render_settings_page(
             &lay_card,
             "Edge Trigger Activation",
             &[("click", "Click Only"), ("hover", "Hover to Open")],
-            if cfg.layout.trigger_hover_open { "hover" } else { "click" },
+            if cfg.layout.trigger_hover_open {
+                "hover"
+            } else {
+                "click"
+            },
             Rc::new(move |val| {
                 let hov = val == "hover";
                 crate::config::update(|c| c.layout.trigger_hover_open = hov);
@@ -796,7 +828,8 @@ pub(super) fn render_settings_page(
     // Monitor pinning
     {
         let monitors = crate::config::list_connected_monitors();
-        let mut mon_opts: Vec<(String, String)> = vec![("".to_string(), "Follow Active".to_string())];
+        let mut mon_opts: Vec<(String, String)> =
+            vec![("".to_string(), "Follow Active".to_string())];
         for m in monitors {
             mon_opts.push((m.clone(), m));
         }
@@ -1036,12 +1069,11 @@ pub(super) fn render_settings_page(
                 };
                 let mut candidate = base.clone();
                 let mut n = 2usize;
-                while c
-                    .layout
-                    .sidebar_items
-                    .iter()
-                    .any(|it| it.strip_prefix("folder:").map(|f| f.trim() == candidate).unwrap_or(false))
-                {
+                while c.layout.sidebar_items.iter().any(|it| {
+                    it.strip_prefix("folder:")
+                        .map(|f| f.trim() == candidate)
+                        .unwrap_or(false)
+                }) {
                     candidate = format!("{} {}", base, n);
                     n += 1;
                 }
@@ -1142,7 +1174,10 @@ pub(super) fn render_settings_page(
                 .css_classes(vec!["plan-fmt-btn".to_string()])
                 .tooltip_text("Click to load into sidebar")
                 .build();
-            let row_inner = Box::builder().orientation(Orientation::Horizontal).spacing(4).build();
+            let row_inner = Box::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(4)
+                .build();
             row_inner.append(
                 &Label::builder()
                     .label(title)
@@ -1417,7 +1452,9 @@ pub(super) fn render_settings_page(
             .actions(gtk4::gdk::DragAction::MOVE)
             .build();
         drag_src.connect_prepare(move |_, _, _| {
-            Some(gtk4::gdk::ContentProvider::for_value(&idx.to_string().to_value()))
+            Some(gtk4::gdk::ContentProvider::for_value(
+                &idx.to_string().to_value(),
+            ))
         });
         let row_d1 = row.clone();
         drag_src.connect_drag_begin(move |_, _| {
@@ -1607,7 +1644,10 @@ pub(super) fn render_settings_page(
         100.0,
         1.0,
         init_r_pct,
-        format!("{}%  (H {}px · D {}px)", init_r_pct as i32, init_hypr_px, init_dash_px),
+        format!(
+            "{}%  (H {}px · D {}px)",
+            init_r_pct as i32, init_hypr_px, init_dash_px
+        ),
     );
     {
         let lbl = round_val_lbl.clone();
@@ -1621,7 +1661,10 @@ pub(super) fn render_settings_page(
             });
             let hypr_px = crate::config::hypr_rounding_px(&updated.hyprland);
             let dash_px = (16.0 * t).round() as i32;
-            lbl.set_label(&format!("{}%  (H {}px · D {}px)", pct as i32, hypr_px, dash_px));
+            lbl.set_label(&format!(
+                "{}%  (H {}px · D {}px)",
+                pct as i32, hypr_px, dash_px
+            ));
             crate::config::hypr_set_keyword("decoration:rounding", &hypr_px.to_string());
             rel_t();
             flush();
@@ -1775,7 +1818,8 @@ pub(super) fn render_settings_page(
             ],
             &cfg.hyprland.active_border_mode,
             Rc::new(move |mode| {
-                let updated = crate::config::update(|c| c.hyprland.active_border_mode = mode.clone());
+                let updated =
+                    crate::config::update(|c| c.hyprland.active_border_mode = mode.clone());
                 if mode == "config" {
                     crate::config::hypr_reload_preserving_overrides();
                 } else {
@@ -1795,7 +1839,8 @@ pub(super) fn render_settings_page(
                 .margin_top(2)
                 .build();
 
-            let resolved_hex = crate::config::resolve_border_color_hex(current_spec, &palette_for_borders);
+            let resolved_hex =
+                crate::config::resolve_border_color_hex(current_spec, &palette_for_borders);
             let r_f = u8::from_str_radix(&resolved_hex[0..2], 16).unwrap_or(233) as f64 / 255.0;
             let g_f = u8::from_str_radix(&resolved_hex[2..4], 16).unwrap_or(117) as f64 / 255.0;
             let b_f = u8::from_str_radix(&resolved_hex[4..6], 16).unwrap_or(202) as f64 / 255.0;
@@ -1817,11 +1862,21 @@ pub(super) fn render_settings_page(
                 .build();
             swatch.set_draw_func(move |_, cr, w, h| {
                 cr.set_source_rgba(r_f, g_f, b_f, 1.0);
-                cr.rectangle(1.0, 1.0, (w as f64 - 2.0).max(2.0), (h as f64 - 2.0).max(2.0));
+                cr.rectangle(
+                    1.0,
+                    1.0,
+                    (w as f64 - 2.0).max(2.0),
+                    (h as f64 - 2.0).max(2.0),
+                );
                 let _ = cr.fill();
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
                 cr.set_line_width(1.0);
-                cr.rectangle(0.5, 0.5, (w as f64 - 1.0).max(2.0), (h as f64 - 1.0).max(2.0));
+                cr.rectangle(
+                    0.5,
+                    0.5,
+                    (w as f64 - 1.0).max(2.0),
+                    (h as f64 - 1.0).max(2.0),
+                );
                 let _ = cr.stroke();
             });
             let hex_lbl = Label::builder()
@@ -2063,6 +2118,329 @@ pub(super) fn render_settings_page(
         });
     }
     hypr_card.append(&bpass_row);
+
+    let live_blur_xray = cfg
+        .hyprland
+        .blur_xray
+        .or_else(|| crate::config::hypr_get_option_bool("decoration:blur:xray"))
+        .unwrap_or(false);
+    {
+        let flush = schedule_flush.clone();
+        append_toggle(
+            &hypr_card,
+            "Blur X-ray",
+            live_blur_xray,
+            Rc::new(move |value| {
+                crate::config::update_in_memory(|c| c.hyprland.blur_xray = Some(value));
+                crate::config::hypr_set_keyword(
+                    "decoration:blur:xray",
+                    if value { "true" } else { "false" },
+                );
+                flush();
+            }),
+        );
+    }
+
+    let live_blur_proportional = cfg
+        .hyprland
+        .blur_proportional
+        .or_else(|| crate::config::hypr_get_option_bool("decoration:blur:proportional"))
+        .unwrap_or(false);
+    {
+        let flush = schedule_flush.clone();
+        append_toggle(
+            &hypr_card,
+            "Proportional Blur (shader blend)",
+            live_blur_proportional,
+            Rc::new(move |value| {
+                crate::config::update_in_memory(|c| {
+                    c.hyprland.blur_proportional = Some(value);
+                    c.hyprland.blur_shader_blend = Some(value);
+                });
+                crate::config::hypr_set_keyword(
+                    "render:use_shader_blur_blend",
+                    if value { "true" } else { "false" },
+                );
+                crate::config::hypr_set_keyword(
+                    "decoration:blur:proportional",
+                    if value { "true" } else { "false" },
+                );
+                flush();
+            }),
+        );
+    }
+
+    for (title, option, current, min, max, step) in [
+        (
+            "Blur Noise",
+            "decoration:blur:noise",
+            cfg.hyprland
+                .blur_noise
+                .or_else(|| crate::config::hypr_get_option_f64("decoration:blur:noise"))
+                .unwrap_or(0.0117),
+            0.0,
+            1.0,
+            0.005,
+        ),
+        (
+            "Blur Contrast",
+            "decoration:blur:contrast",
+            cfg.hyprland
+                .blur_contrast
+                .or_else(|| crate::config::hypr_get_option_f64("decoration:blur:contrast"))
+                .unwrap_or(0.8916),
+            0.0,
+            2.0,
+            0.05,
+        ),
+        (
+            "Blur Brightness",
+            "decoration:blur:brightness",
+            cfg.hyprland
+                .blur_brightness
+                .or_else(|| crate::config::hypr_get_option_f64("decoration:blur:brightness"))
+                .unwrap_or(1.0),
+            0.0,
+            2.0,
+            0.05,
+        ),
+    ] {
+        let (row, scale, value_label) = make_slider_row(
+            title,
+            min,
+            max,
+            step,
+            current.clamp(min, max),
+            format!("{:.3}", current),
+        );
+        {
+            let label = value_label.clone();
+            let flush = schedule_flush.clone();
+            scale.connect_value_changed(move |scale| {
+                let value = scale.value().clamp(min, max);
+                label.set_label(&format!("{:.3}", value));
+                crate::config::update_in_memory(|c| match option {
+                    "decoration:blur:noise" => c.hyprland.blur_noise = Some(value),
+                    "decoration:blur:contrast" => c.hyprland.blur_contrast = Some(value),
+                    _ => c.hyprland.blur_brightness = Some(value),
+                });
+                crate::config::hypr_set_keyword(option, &format!("{:.4}", value));
+                flush();
+            });
+        }
+        hypr_card.append(&row);
+    }
+
+    hypr_card.append(
+        &Label::builder()
+            .label("Pointer & Touchpad Devices")
+            .halign(Align::Start)
+            .css_classes(vec!["plan-body".to_string()])
+            .margin_top(6)
+            .build(),
+    );
+    match crate::config::list_hypr_input_devices() {
+        Ok(devices) if devices.is_empty() => hypr_card.append(
+            &Label::builder()
+                .label("Hyprland reported no pointer devices.")
+                .halign(Align::Start)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build(),
+        ),
+        Ok(devices) => {
+            for device in devices {
+                let device_name = device.name.clone();
+                let device_config = cfg
+                    .hyprland
+                    .input_devices
+                    .get(&device_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let device_card = Box::builder()
+                    .orientation(Orientation::Vertical)
+                    .spacing(6)
+                    .margin_top(4)
+                    .css_classes(vec!["plan-check-row".to_string()])
+                    .build();
+                device_card.append(
+                    &Label::builder()
+                        .label(&device.name)
+                        .halign(Align::Start)
+                        .wrap(true)
+                        .css_classes(vec!["plan-body".to_string()])
+                        .build(),
+                );
+
+                let sensitivity = device_config.sensitivity.unwrap_or_else(|| {
+                    crate::config::hypr_get_option_f64(&format!(
+                        "device[{}]:sensitivity",
+                        device_name
+                    ))
+                    .unwrap_or(0.0)
+                });
+                let (sensitivity_row, sensitivity_scale, sensitivity_label) = make_slider_row(
+                    "Sensitivity",
+                    -1.0,
+                    1.0,
+                    0.05,
+                    sensitivity.clamp(-1.0, 1.0),
+                    format!("{:.2}", sensitivity),
+                );
+                {
+                    let name = device_name.clone();
+                    let label = sensitivity_label.clone();
+                    let flush = schedule_flush.clone();
+                    sensitivity_scale.connect_value_changed(move |scale| {
+                        let value = (scale.value() * 20.0).round() / 20.0;
+                        label.set_label(&format!("{:.2}", value));
+                        crate::config::update_in_memory(|c| {
+                            c.hyprland
+                                .input_devices
+                                .entry(name.clone())
+                                .or_default()
+                                .sensitivity = Some(value);
+                        });
+                        flush();
+                    });
+                }
+                {
+                    let name = device_name.clone();
+                    let scale = sensitivity_scale.clone();
+                    attach_apply_on_release(
+                        &sensitivity_scale,
+                        Rc::new(move || {
+                            let value = (scale.value() * 20.0).round() / 20.0;
+                            crate::config::hypr_set_device_option(
+                                &name,
+                                "sensitivity",
+                                "sensitivity",
+                                &format!("{:.2}", value),
+                            );
+                        }),
+                    );
+                }
+                device_card.append(&sensitivity_row);
+
+                let accel_profile = device_config
+                    .accel_profile
+                    .clone()
+                    .or_else(|| {
+                        crate::config::hypr_get_option_string(&format!(
+                            "device[{}]:accel_profile",
+                            device_name
+                        ))
+                    })
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                {
+                    let name = device_name.clone();
+                    let flush = schedule_flush.clone();
+                    make_choice_group(
+                        &device_card,
+                        "Acceleration Profile",
+                        &[
+                            ("default", "Default"),
+                            ("adaptive", "Adaptive"),
+                            ("flat", "Flat"),
+                        ],
+                        &accel_profile,
+                        Rc::new(move |profile| {
+                            let profile_value = if profile == "default" {
+                                String::new()
+                            } else {
+                                profile.clone()
+                            };
+                            crate::config::update_in_memory(|c| {
+                                c.hyprland
+                                    .input_devices
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .accel_profile = Some(profile_value.clone());
+                            });
+                            crate::config::hypr_set_device_option(
+                                &name,
+                                "accel_profile",
+                                "accel_profile",
+                                &profile_value,
+                            );
+                            flush();
+                        }),
+                    );
+                }
+
+                let append_device_toggle =
+                    |label: &str, option: &'static str, lua_option: &'static str, initial: bool| {
+                        let name = device_name.clone();
+                        let flush = schedule_flush.clone();
+                        append_toggle(
+                            &device_card,
+                            label,
+                            initial,
+                            Rc::new(move |value| {
+                                crate::config::update_in_memory(|c| {
+                                    let settings =
+                                        c.hyprland.input_devices.entry(name.clone()).or_default();
+                                    match option {
+                                        "natural_scroll" => settings.natural_scroll = Some(value),
+                                        "tap-to-click" => settings.tap_to_click = Some(value),
+                                        _ => settings.disable_while_typing = Some(value),
+                                    }
+                                });
+                                crate::config::hypr_set_device_option(
+                                    &name,
+                                    option,
+                                    lua_option,
+                                    if value { "true" } else { "false" },
+                                );
+                                flush();
+                            }),
+                        );
+                    };
+                let read_device_bool = |setting: &str| {
+                    crate::config::hypr_get_option_bool(&format!(
+                        "device[{}]:{}",
+                        device_name, setting
+                    ))
+                    .unwrap_or(false)
+                };
+                append_device_toggle(
+                    "Natural scrolling",
+                    "natural_scroll",
+                    "natural_scroll",
+                    device_config
+                        .natural_scroll
+                        .unwrap_or_else(|| read_device_bool("natural_scroll")),
+                );
+                if device.is_touchpad {
+                    append_device_toggle(
+                        "Tap to click",
+                        "tap-to-click",
+                        "tap_to_click",
+                        device_config
+                            .tap_to_click
+                            .unwrap_or_else(|| read_device_bool("tap-to-click")),
+                    );
+                    append_device_toggle(
+                        "Disable while typing",
+                        "disable_while_typing",
+                        "disable_while_typing",
+                        device_config
+                            .disable_while_typing
+                            .unwrap_or_else(|| read_device_bool("disable_while_typing")),
+                    );
+                }
+                hypr_card.append(&device_card);
+            }
+        }
+        Err(error) => hypr_card.append(
+            &Label::builder()
+                .label(&format!("Could not list Hyprland input devices: {}", error))
+                .halign(Align::Start)
+                .wrap(true)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build(),
+        ),
+    }
 
     // 2e. Window Opacity (Active / Inactive)
     let (aop_row, aop_scale, aop_lbl) = make_slider_row(
@@ -2584,7 +2962,8 @@ pub(super) fn render_settings_page(
                         .map(|e| e.eq_ignore_ascii_case("lua"))
                         .unwrap_or(false);
                     if target_lua && (c.paths.keybinds_file.trim().is_empty() || cur_ext_is_conf) {
-                        c.paths.keybinds_file = crate::config::detect_default_keybinds_file_for(true);
+                        c.paths.keybinds_file =
+                            crate::config::detect_default_keybinds_file_for(true);
                     } else if !target_lua
                         && (c.paths.keybinds_file.trim().is_empty() || cur_ext_is_lua)
                     {
@@ -2742,7 +3121,13 @@ pub(super) fn render_settings_page(
         });
     }
     paths_card.append(&save_paths_btn);
-    append_collapsible_section(container, "paths", "PATHS & DEFAULTS", "6 paths", &paths_card);
+    append_collapsible_section(
+        container,
+        "paths",
+        "PATHS & DEFAULTS",
+        "6 paths",
+        &paths_card,
+    );
 
     if !saved_q.trim().is_empty() {
         apply_settings_filter_query(&saved_q);
@@ -2758,4 +3143,3 @@ pub(super) fn render_settings_page(
         }
     }
 }
-

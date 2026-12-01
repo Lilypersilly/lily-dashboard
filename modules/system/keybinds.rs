@@ -21,7 +21,6 @@ pub(super) struct KeybindEntry {
     editable: bool,
 }
 
-
 // ==========================================
 // UI BUILDER
 // ==========================================
@@ -145,19 +144,34 @@ pub(super) fn describe_bind_action(action: &str) -> (String, String) {
     }
 
     if a.starts_with("hl.dsp.window.close") {
-        return ("WINDOW MANAGEMENT".to_string(), "Close active window".to_string());
+        return (
+            "WINDOW MANAGEMENT".to_string(),
+            "Close active window".to_string(),
+        );
     }
     if a.starts_with("hl.dsp.window.float") {
-        return ("WINDOW MANAGEMENT".to_string(), "Toggle floating window".to_string());
+        return (
+            "WINDOW MANAGEMENT".to_string(),
+            "Toggle floating window".to_string(),
+        );
     }
     if a.starts_with("hl.dsp.window.fullscreen") {
-        return ("WINDOW MANAGEMENT".to_string(), "Toggle fullscreen".to_string());
+        return (
+            "WINDOW MANAGEMENT".to_string(),
+            "Toggle fullscreen".to_string(),
+        );
     }
     if a.starts_with("hl.dsp.window.drag") {
-        return ("WINDOW MANAGEMENT".to_string(), "Move window (mouse drag)".to_string());
+        return (
+            "WINDOW MANAGEMENT".to_string(),
+            "Move window (mouse drag)".to_string(),
+        );
     }
     if a.starts_with("hl.dsp.window.resize") {
-        return ("WINDOW MANAGEMENT".to_string(), "Resize window (mouse drag)".to_string());
+        return (
+            "WINDOW MANAGEMENT".to_string(),
+            "Resize window (mouse drag)".to_string(),
+        );
     }
     if a.starts_with("hl.dsp.layout(") {
         let mode = parse_quoted_str(a).unwrap_or_else(|| "layout".to_string());
@@ -175,19 +189,31 @@ pub(super) fn describe_bind_action(action: &str) -> (String, String) {
             }
         }
         if a.contains("e+1") {
-            return ("WORKSPACES & SCRATCHPADS".to_string(), "Next workspace".to_string());
+            return (
+                "WORKSPACES & SCRATCHPADS".to_string(),
+                "Next workspace".to_string(),
+            );
         }
         if a.contains("e-1") {
-            return ("WORKSPACES & SCRATCHPADS".to_string(), "Previous workspace".to_string());
+            return (
+                "WORKSPACES & SCRATCHPADS".to_string(),
+                "Previous workspace".to_string(),
+            );
         }
         if a.contains("workspace") {
-            return ("WORKSPACES & SCRATCHPADS".to_string(), "Switch workspace".to_string());
+            return (
+                "WORKSPACES & SCRATCHPADS".to_string(),
+                "Switch workspace".to_string(),
+            );
         }
     }
     if a.starts_with("hl.dsp.window.move(") {
         if let Some(dir_pos) = a.find("direction") {
             if let Some(dir) = parse_quoted_str(&a[dir_pos..]) {
-                return ("WINDOW MANAGEMENT".to_string(), format!("Move window {}", dir));
+                return (
+                    "WINDOW MANAGEMENT".to_string(),
+                    format!("Move window {}", dir),
+                );
             }
         }
         if let Some(ws_pos) = a.find("workspace") {
@@ -219,7 +245,10 @@ pub(super) fn describe_bind_action(action: &str) -> (String, String) {
     ("OTHER".to_string(), a.to_string())
 }
 
-pub(super) fn eval_lua_key_expr(expr: &str, vars: &std::collections::HashMap<String, String>) -> String {
+pub(super) fn eval_lua_key_expr(
+    expr: &str,
+    vars: &std::collections::HashMap<String, String>,
+) -> String {
     let mut out = String::new();
     for part in expr.split("..") {
         let p = part.trim();
@@ -374,14 +403,37 @@ pub(super) fn fetch_keybinds_snapshot() -> Vec<KeybindEntry> {
                         };
                         let (group, desc) = match dispatcher {
                             "exec" => ("APPS & LAUNCHERS".to_string(), format!("Run: {}", params)),
-                            "killactive" => ("WINDOW MANAGEMENT".to_string(), "Close active window".to_string()),
-                            "togglefloating" => ("WINDOW MANAGEMENT".to_string(), "Toggle floating window".to_string()),
-                            "fullscreen" => ("WINDOW MANAGEMENT".to_string(), "Toggle fullscreen".to_string()),
-                            "movefocus" => ("WINDOW MANAGEMENT".to_string(), format!("Focus {}", params)),
-                            "movewindow" => ("WINDOW MANAGEMENT".to_string(), format!("Move window {}", params)),
-                            "workspace" => ("WORKSPACES & SCRATCHPADS".to_string(), format!("Workspace {}", params)),
-                            "movetoworkspace" => ("WORKSPACES & SCRATCHPADS".to_string(), format!("Move to workspace {}", params)),
-                            "togglespecialworkspace" => ("WORKSPACES & SCRATCHPADS".to_string(), format!("Toggle '{}' scratchpad", params)),
+                            "killactive" => (
+                                "WINDOW MANAGEMENT".to_string(),
+                                "Close active window".to_string(),
+                            ),
+                            "togglefloating" => (
+                                "WINDOW MANAGEMENT".to_string(),
+                                "Toggle floating window".to_string(),
+                            ),
+                            "fullscreen" => (
+                                "WINDOW MANAGEMENT".to_string(),
+                                "Toggle fullscreen".to_string(),
+                            ),
+                            "movefocus" => {
+                                ("WINDOW MANAGEMENT".to_string(), format!("Focus {}", params))
+                            }
+                            "movewindow" => (
+                                "WINDOW MANAGEMENT".to_string(),
+                                format!("Move window {}", params),
+                            ),
+                            "workspace" => (
+                                "WORKSPACES & SCRATCHPADS".to_string(),
+                                format!("Workspace {}", params),
+                            ),
+                            "movetoworkspace" => (
+                                "WORKSPACES & SCRATCHPADS".to_string(),
+                                format!("Move to workspace {}", params),
+                            ),
+                            "togglespecialworkspace" => (
+                                "WORKSPACES & SCRATCHPADS".to_string(),
+                                format!("Toggle '{}' scratchpad", params),
+                            ),
                             _ => ("OTHER".to_string(), raw.clone()),
                         };
                         entries.push(KeybindEntry {
@@ -483,13 +535,19 @@ pub(super) fn format_hypr_keybind_line(
                 if clean_param.is_empty() {
                     return Err("Enter a custom dispatcher (e.g. movetoworkspace, 2).".to_string());
                 }
-                return Ok(format!("bind = {}, {}, {}", mod_str, clean_key, clean_param));
+                return Ok(format!(
+                    "bind = {}, {}, {}",
+                    mod_str, clean_key, clean_param
+                ));
             }
         };
         if arg.is_empty() {
             Ok(format!("bind = {}, {}, {},", mod_str, clean_key, disp))
         } else {
-            Ok(format!("bind = {}, {}, {}, {}", mod_str, clean_key, disp, arg))
+            Ok(format!(
+                "bind = {}, {}, {}, {}",
+                mod_str, clean_key, disp, arg
+            ))
         }
     }
 }
@@ -562,7 +620,6 @@ pub(super) fn delete_keybind_line(line_idx: usize) -> Result<(), String> {
     Ok(())
 }
 
-
 pub(super) fn render_keybinds_page(
     container: &Box,
     binds: &[KeybindEntry],
@@ -609,10 +666,8 @@ pub(super) fn render_keybinds_page(
     ];
 
     for group_name in group_order {
-        let items: Vec<&&KeybindEntry> = filtered
-            .iter()
-            .filter(|b| b.group == group_name)
-            .collect();
+        let items: Vec<&&KeybindEntry> =
+            filtered.iter().filter(|b| b.group == group_name).collect();
         if items.is_empty() {
             continue;
         }
@@ -697,7 +752,6 @@ pub(super) fn render_keybinds_page(
     }
 }
 
-
 pub(super) fn render_dashboard_binds_tab(
     container: &Box,
     apply_tabs: &Rc<dyn Fn()>,
@@ -736,7 +790,11 @@ pub(super) fn render_dashboard_binds_tab(
             .build(),
     );
     let esc_btn = Button::builder()
-        .label(if cfg.bindings.esc_to_close { "ON" } else { "OFF" })
+        .label(if cfg.bindings.esc_to_close {
+            "ON"
+        } else {
+            "OFF"
+        })
         .css_classes(if cfg.bindings.esc_to_close {
             vec!["plan-fmt-btn".to_string(), "active".to_string()]
         } else {
@@ -768,7 +826,11 @@ pub(super) fn render_dashboard_binds_tab(
         .spacing(6)
         .homogeneous(true)
         .build();
-    let jump_modes: &[(&str, &str)] = &[("off", "Off"), ("ctrl", "Ctrl + 1..9"), ("alt", "Alt + 1..9")];
+    let jump_modes: &[(&str, &str)] = &[
+        ("off", "Off"),
+        ("ctrl", "Ctrl + 1..9"),
+        ("alt", "Alt + 1..9"),
+    ];
     let cur_jump = if !cfg.bindings.tab_jump_enabled {
         "off"
     } else if cfg.bindings.tab_jump_mod.eq_ignore_ascii_case("alt") {
@@ -983,7 +1045,11 @@ pub(super) fn render_vim_binds_tab(container: &Box, apply_tabs: &Rc<dyn Fn()>) {
             .build(),
     );
     let vim_en_btn = Button::builder()
-        .label(if vim_cfg.enabled { "ENABLED" } else { "DISABLED" })
+        .label(if vim_cfg.enabled {
+            "ENABLED"
+        } else {
+            "DISABLED"
+        })
         .css_classes(if vim_cfg.enabled {
             vec!["primary-btn".to_string()]
         } else {
@@ -1140,8 +1206,12 @@ pub(super) fn render_vim_binds_tab(container: &Box, apply_tabs: &Rc<dyn Fn()>) {
     let (vr5, ve_top, ve_bot) = make_vim_pair("Top", &vim_cfg.top, "Bottom", &vim_cfg.bottom);
     let (vr6, ve_srch, ve_ins) =
         make_vim_pair("Search", &vim_cfg.search, "Insert", &vim_cfg.insert);
-    let (vr7, ve_menu, ve_close) =
-        make_vim_pair("Menu (RClick)", &vim_cfg.context_menu, "Close", &vim_cfg.close);
+    let (vr7, ve_menu, ve_close) = make_vim_pair(
+        "Menu (RClick)",
+        &vim_cfg.context_menu,
+        "Close",
+        &vim_cfg.close,
+    );
 
     vim_card.append(&vr1);
     vim_card.append(&vr2);
@@ -1176,7 +1246,12 @@ pub(super) fn render_vim_binds_tab(container: &Box, apply_tabs: &Rc<dyn Fn()>) {
         .build();
 
     {
-        let (ed, eu, el, er) = (ve_down.clone(), ve_up.clone(), ve_left.clone(), ve_right.clone());
+        let (ed, eu, el, er) = (
+            ve_down.clone(),
+            ve_up.clone(),
+            ve_left.clone(),
+            ve_right.clone(),
+        );
         let (epl, epr, ent, ept) = (
             ve_pleft.clone(),
             ve_pright.clone(),
@@ -1195,7 +1270,11 @@ pub(super) fn render_vim_binds_tab(container: &Box, apply_tabs: &Rc<dyn Fn()>) {
             let def = crate::config::VimBindsConfig::default();
             let non_empty = |e: &Entry, fb: &str| -> String {
                 let s = e.text().trim().to_string();
-                if s.is_empty() { fb.to_string() } else { s }
+                if s.is_empty() {
+                    fb.to_string()
+                } else {
+                    s
+                }
             };
             crate::config::update(|c| {
                 let v = &mut c.bindings.vim;
@@ -1241,4 +1320,3 @@ pub(super) fn render_vim_binds_tab(container: &Box, apply_tabs: &Rc<dyn Fn()>) {
     vim_card.append(&vim_btn_row);
     container.append(&vim_card);
 }
-

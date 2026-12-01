@@ -602,7 +602,11 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
                 .label(&pick_text)
                 .css_classes(pick_cls)
                 .hexpand(true)
-                .tooltip_text(cur_raw.as_deref().unwrap_or("Click to assign an audio clip"))
+                .tooltip_text(
+                    cur_raw
+                        .as_deref()
+                        .unwrap_or("Click to assign an audio clip"),
+                )
                 .build();
 
             let preview_btn = Button::builder()

@@ -6,22 +6,23 @@
 //! quick capture/color-picker actions.
 
 mod config;
+mod media_popout;
 mod module_api;
 mod module_loader;
 mod modules_gen;
+mod osd;
 mod session;
 mod sounds;
-mod weather;
-mod themes;
-mod media_popout;
 mod stickies;
+mod themes;
 mod tray;
+mod weather;
 
 use gtk4::cairo::{RectangleInt, Region};
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box, Button, CssProvider, EventControllerKey,
-    EventControllerMotion, GestureClick, Label, Orientation, Overflow, Stack, gdk, glib,
+    gdk, glib, Application, ApplicationWindow, Box, Button, CssProvider, EventControllerKey,
+    EventControllerMotion, GestureClick, Label, Orientation, Overflow, Stack,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
@@ -136,6 +137,8 @@ fn main() {
     {
         let ensure_c = ensure_initialized.clone();
         let slot_c = existing_handle.clone();
+        let osd_slot: Rc<RefCell<Option<osd::OsdHandle>>> = Rc::new(RefCell::new(None));
+        let osd_slot_c = osd_slot.clone();
         app.connect_command_line(move |app, cmdline| {
             let args: Vec<String> = cmdline
                 .arguments()
@@ -157,9 +160,22 @@ fn main() {
                                                  music, drive, passwords, locker, system\n\
                        --theme <key>        Apply a theme globally by key or name\n\
                        --dash-only          With --theme, apply to Lily Dashboard only\n\
+                       --osd <kind> [value] Show volume, brightness, mic, or capslock status\n\
                        -h, --help           Show this help"
                 );
                 return 0.into();
+            }
+
+            match osd::OsdRequest::from_args(&args) {
+                Ok(Some(request)) => {
+                    osd::show(app, &osd_slot_c, request);
+                    return 0.into();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("lily-dashboard: {}", error);
+                    return 2.into();
+                }
             }
 
             let was_running = slot_c.borrow().is_some();
@@ -311,11 +327,7 @@ fn scope_css_for_preview(scope_prefix: &str, raw_css: &str) -> String {
         rest = &after_open[c_idx + 1..];
 
         // Skip @define-color lines that may precede the selector
-        let sel_header = header
-            .rsplit(';')
-            .next()
-            .unwrap_or(header)
-            .trim();
+        let sel_header = header.rsplit(';').next().unwrap_or(header).trim();
         if sel_header.is_empty() {
             continue;
         }
@@ -440,7 +452,7 @@ fn init_theme() -> Rc<dyn Fn()> {
                     map.get($k).map(|s| s.as_str()).unwrap_or($fallback)
                 };
             }
-            
+
             // Map the generic theme variables to the dashboard's semantic roles
             let bg_main = get_c!("bg_main", "1c161e");
             let bg_pill = get_c!("bg_pill", get_c!("bg_dark", "2a202d"));
@@ -461,14 +473,14 @@ fn init_theme() -> Rc<dyn Fn()> {
             if let Some(settings) = gtk4::Settings::default() {
                 settings.set_gtk_application_prefer_dark_theme(!is_light_bg);
             }
-            
+
             let fg_main = get_c!("fg_main", "fee4ff");
             let fg_muted = get_c!("fg_muted", get_c!("fg_dim", "a884a6"));
-            
+
             let accent1 = get_c!("accent", get_c!("accent1", "e975ca"));
             let accent2 = get_c!("magenta", get_c!("accent2", "ffc2ff"));
             let selection = get_c!("selection", get_c!("accent1", "bf40a1"));
-            
+
             let hex_to_rgba = |hex: &str, alpha: f32| -> String {
                 let clean = hex.trim_start_matches('#');
                 if clean.len() >= 6 {
@@ -838,15 +850,27 @@ fn init_theme() -> Rc<dyn Fn()> {
             // so custom styles preview themselves right in Settings -> CSS STYLE!
             let mut custom_previews = String::new();
             for (k, _) in config::list_css_themes() {
-                if matches!(k.as_str(), "tonal" | "outlined" | "pill" | "solid" | "neon" | "ghost") {
+                if matches!(
+                    k.as_str(),
+                    "tonal" | "outlined" | "pill" | "solid" | "neon" | "ghost"
+                ) {
                     continue;
                 }
                 let raw = config::load_css_theme_source(&k);
                 let scope_cls: String = k
                     .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
                     .collect();
-                custom_previews.push_str(&scope_css_for_preview(&format!(".css-scope-{}", scope_cls), &raw));
+                custom_previews.push_str(&scope_css_for_preview(
+                    &format!(".css-scope-{}", scope_cls),
+                    &raw,
+                ));
             }
 
             let full_css = format!("{}\n{}\n{}", palette_vars_css, css, preview_css);
@@ -911,10 +935,15 @@ fn init_theme() -> Rc<dyn Fn()> {
     // Watch external theme file if configured
     let watch_path = config::expand_path(&config::get().paths.theme_conf_file);
     let file = gtk4::gio::File::for_path(&watch_path);
-    if let Ok(monitor) = file.monitor_file(gtk4::gio::FileMonitorFlags::NONE, gtk4::gio::Cancellable::NONE) {
+    if let Ok(monitor) = file.monitor_file(
+        gtk4::gio::FileMonitorFlags::NONE,
+        gtk4::gio::Cancellable::NONE,
+    ) {
         let cb = update_css.clone();
         monitor.connect_changed(move |_, _, _, event| {
-            if event == gtk4::gio::FileMonitorEvent::ChangesDoneHint || event == gtk4::gio::FileMonitorEvent::Created {
+            if event == gtk4::gio::FileMonitorEvent::ChangesDoneHint
+                || event == gtk4::gio::FileMonitorEvent::Created
+            {
                 cb();
             }
         });
@@ -927,8 +956,8 @@ fn init_theme() -> Rc<dyn Fn()> {
         let styles_root = config::styles_dir();
         let (tx_st, rx_st) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
-            let mut watcher = match notify::recommended_watcher(
-                move |res: notify::Result<notify::Event>| {
+            let mut watcher =
+                match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                     if let Ok(ev) = res {
                         if matches!(
                             ev.kind,
@@ -937,12 +966,14 @@ fn init_theme() -> Rc<dyn Fn()> {
                             let _ = tx_st.send(());
                         }
                     }
-                },
-            ) {
-                Ok(w) => w,
-                Err(_) => return,
-            };
-            if watcher.watch(&styles_root, RecursiveMode::Recursive).is_ok() {
+                }) {
+                    Ok(w) => w,
+                    Err(_) => return,
+                };
+            if watcher
+                .watch(&styles_root, RecursiveMode::Recursive)
+                .is_ok()
+            {
                 loop {
                     std::thread::sleep(Duration::from_secs(3600));
                 }
@@ -1054,7 +1085,9 @@ fn trigger_responsive_rescale() {
 
 fn sync_active_monitor_geometry_now() {
     let applied = APPLIED_GDK_MON.with(|slot| slot.borrow().clone());
-    let Some(display) = gdk::Display::default() else { return };
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
     let gdk_monitors = display.monitors();
     for i in 0..gdk_monitors.n_items() {
         if let Some(mon) = gdk_monitors.item(i).and_downcast::<gdk::Monitor>() {
@@ -1103,7 +1136,11 @@ fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i3
             let base_w = metrics.panel_w;
             let w = if dash_width > 0 { dash_width } else { base_w };
             let total_w = w + TRIGGER_WIDTH;
-            let x = if is_right { (win_w - total_w).max(0) } else { 0 };
+            let x = if is_right {
+                (win_w - total_w).max(0)
+            } else {
+                0
+            };
             Region::create_rectangle(&RectangleInt::new(x, 0, total_w, height))
         };
         surface.set_input_region(&region);
@@ -1164,9 +1201,13 @@ fn move_to_monitor(window: &ApplicationWindow, target: Option<&str>) {
         }
     };
 
-    let Some(target_name) = active_name else { return };
+    let Some(target_name) = active_name else {
+        return;
+    };
 
-    let Some(display) = gdk::Display::default() else { return };
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
     let gdk_monitors = display.monitors();
 
     // Skip `window.set_monitor` when already bound to this connector — re-setting the same
@@ -1192,11 +1233,13 @@ fn move_to_monitor(window: &ApplicationWindow, target: Option<&str>) {
             if let Some(conn) = mon.connector() {
                 if conn == target_name {
                     let conn_str = conn.to_string();
-                    let need_hook = MONITOR_GEOM_HOOKED.with(|set| set.borrow_mut().insert(conn_str.clone()));
+                    let need_hook =
+                        MONITOR_GEOM_HOOKED.with(|set| set.borrow_mut().insert(conn_str.clone()));
                     if need_hook {
                         let hook_conn = conn_str.clone();
                         mon.connect_geometry_notify(move |m| {
-                            let is_active = APPLIED_GDK_MON.with(|slot| *slot.borrow() == hook_conn);
+                            let is_active =
+                                APPLIED_GDK_MON.with(|slot| *slot.borrow() == hook_conn);
                             if is_active {
                                 let g = m.geometry();
                                 if set_active_monitor_logical_size(g.width(), g.height()) {
@@ -1300,7 +1343,7 @@ fn build_ui(
         .hscrollbar_policy(gtk4::PolicyType::External) // <-- NEVER stretches parent!
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .overlay_scrolling(true)
-        .propagate_natural_width(false)                // <-- Locks width strictly!
+        .propagate_natural_width(false) // <-- Locks width strictly!
         .propagate_natural_height(false)
         .min_content_width(126)
         .max_content_width(126)
@@ -1381,7 +1424,8 @@ fn build_ui(
         module_api::register_sidebar_badge_cb(Rc::new(move |tab_id: &str, badge: Option<&str>| {
             match badge.map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 Some(txt) => {
-                    st_b.borrow_mut().insert(tab_id.to_string(), txt.to_string());
+                    st_b.borrow_mut()
+                        .insert(tab_id.to_string(), txt.to_string());
                     if let Some(lbl) = lbls_b.borrow().get(tab_id) {
                         lbl.set_label(txt);
                         lbl.set_visible(true);
@@ -1449,11 +1493,7 @@ fn build_ui(
                     } else {
                         raw_fname.trim().to_string()
                     };
-                    let is_collapsed = cfg
-                        .layout
-                        .collapsed_folders
-                        .iter()
-                        .any(|f| f == &fname);
+                    let is_collapsed = cfg.layout.collapsed_folders.iter().any(|f| f == &fname);
                     let arrow = if is_collapsed { "▸" } else { "▾" };
                     let flbl = Label::builder()
                         .label(&format!("{} {}", arrow, fname))
@@ -1529,7 +1569,8 @@ fn build_ui(
                     } else {
                         snav.append(&sep);
                     }
-                } else if let Some(desc) = compiled.iter()
+                } else if let Some(desc) = compiled
+                    .iter()
                     .find(|m| m.id == item.as_str() && m.kind != module_api::ModuleKind::Overlay)
                 {
                     let is_stateful = desc.lifecycle == module_api::ModuleLifecycle::Stateful;
@@ -1641,9 +1682,12 @@ fn build_ui(
                             let gu = guard_rc.clone();
                             pop.connect_unmap(move |_| {
                                 let g = gu.clone();
-                                glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                                    g.set(g.get().saturating_sub(1));
-                                });
+                                glib::timeout_add_local_once(
+                                    Duration::from_millis(150),
+                                    move || {
+                                        g.set(g.get().saturating_sub(1));
+                                    },
+                                );
                             });
 
                             let menu_box = Box::builder()
@@ -1715,7 +1759,8 @@ fn build_ui(
                                     let ks = ks_rc.clone();
                                     open_btn.connect_clicked(move |_| {
                                         p.popdown();
-                                        if st.visible_child_name().as_deref() == Some(id_o.as_str()) {
+                                        if st.visible_child_name().as_deref() == Some(id_o.as_str())
+                                        {
                                             let cb = ks.borrow().clone();
                                             if let Some(kill_fn) = cb {
                                                 kill_fn(&id_o, true);
@@ -1746,12 +1791,10 @@ fn build_ui(
         })
     };
 
-    let layout_rebuild_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let power_rebuild_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let apply_tab_visibility: Rc<dyn Fn()> = {
         let rebuild_nav = rebuild_sidebar_nav.clone();
         let pwr_slot = power_rebuild_slot.clone();
-        let lay_slot = layout_rebuild_slot.clone();
         Rc::new(move || {
             let items = config::get().layout.sidebar_items;
             rebuild_nav();
@@ -1762,9 +1805,6 @@ fn build_ui(
             }
             if let Some(rebuild_pwr) = pwr_slot.borrow().as_ref() {
                 rebuild_pwr();
-            }
-            if let Some(rebuild_lay) = lay_slot.borrow().as_ref() {
-                rebuild_lay();
             }
         })
     };
@@ -2213,7 +2253,9 @@ fn build_ui(
                     .tooltip_text(tip)
                     .build();
 
-                slot_widgets.borrow_mut().push((btn.clone(), lbl.clone(), icon));
+                slot_widgets
+                    .borrow_mut()
+                    .push((btn.clone(), lbl.clone(), icon));
 
                 if act == "menu" {
                     let guard_m = p_guard.clone();
@@ -2281,12 +2323,15 @@ fn build_ui(
                                     b.set_label(&format!("Sure? {}", title));
                                     let ai = armed_item.clone();
                                     let br = b.clone();
-                                    glib::timeout_add_local_once(Duration::from_secs(3), move || {
-                                        if ai.get() {
-                                            ai.set(false);
-                                            br.set_label(title);
-                                        }
-                                    });
+                                    glib::timeout_add_local_once(
+                                        Duration::from_secs(3),
+                                        move || {
+                                            if ai.get() {
+                                                ai.set(false);
+                                                br.set_label(title);
+                                            }
+                                        },
+                                    );
                                     return;
                                 }
                                 if let Some(p) = pop_w.upgrade() {
@@ -2368,8 +2413,8 @@ fn build_ui(
 
     // Create the weather tab AND the compact sidebar weather button
     let (weather_page, weather_sidebar_btn) = weather::build_weather_ui(&stack);
-    
-    // Add to stack using `add_named`. 
+
+    // Add to stack using `add_named`.
     // Using `add_named` (no title provided) tells GTK to intentionally HIDE it from the default text sidebar list!
     stack.add_named(&weather_page, Some("weather"));
 
@@ -2393,7 +2438,10 @@ fn build_ui(
             .unwrap_or_default();
         let cfg = config::get();
         if cfg.tools.clock_click_mode == "custom" && !cfg.tools.clock_click_cmd.trim().is_empty() {
-            format!("{}\nLeft-click: Custom clock action | Right-click: Open Calendar", date_str)
+            format!(
+                "{}\nLeft-click: Custom clock action | Right-click: Open Calendar",
+                date_str
+            )
         } else {
             format!("{}\nClick: Open Calendar", date_str)
         }
@@ -2465,7 +2513,6 @@ fn build_ui(
     let workspaces_widget = tray::build_workspaces_widget();
     let tray_widget = tray::build_system_tray();
     let status_strip = tray::build_status_strip();
-
     // Add everything to the sidebar column in order (module list scrolls; bottom chrome stays pinned!)
     sidebar_column.append(&sidebar_nav_scroll);
     sidebar_column.append(&tray_widget);
@@ -2567,7 +2614,9 @@ fn build_ui(
     let module_slots: Rc<std::collections::HashMap<String, Box>> = {
         let mut map = std::collections::HashMap::new();
         for desc in &compiled_modules {
-            if desc.kind == module_api::ModuleKind::Overlay { continue; }
+            if desc.kind == module_api::ModuleKind::Overlay {
+                continue;
+            }
             let slot = Box::builder()
                 .orientation(Orientation::Vertical)
                 .hexpand(true)
@@ -2615,10 +2664,61 @@ fn build_ui(
             })
         },
         events: module_events.clone(),
+        search: module_api::SearchRegistry::default(),
         storages: Rc::new(RefCell::new(std::collections::HashMap::new())),
         play_sound: Rc::new(|name: &str| module_api::play_sound(name)),
         monitor: Rc::new(RefCell::new(module_api::MonitorInfo::default())),
     };
+    let tab_search_items: Vec<(String, String)> = compiled_modules
+        .iter()
+        .filter(|module| module.kind != module_api::ModuleKind::Overlay)
+        .map(|module| (module.id.to_string(), module.title.to_string()))
+        .collect();
+    module_ctx.register_search_provider(module_api::SearchProvider::new(
+        "dashboard-tabs",
+        "Dashboard",
+        ["tab"],
+        move |query| {
+            let query = query.trim().to_lowercase();
+            if query.is_empty() {
+                return Vec::new();
+            }
+            let visible_tabs = config::get().layout.sidebar_items;
+            let mut results: Vec<_> = tab_search_items
+                .iter()
+                .filter(|(id, _)| visible_tabs.iter().any(|visible_id| visible_id == id))
+                .filter_map(|(id, title)| {
+                    let id_lower = id.to_lowercase();
+                    let title_lower = title.to_lowercase();
+                    let score = if title_lower == query || id_lower == query {
+                        1100
+                    } else if title_lower.starts_with(&query) || id_lower.starts_with(&query) {
+                        850
+                    } else if title_lower.contains(&query) || id_lower.contains(&query) {
+                        600
+                    } else {
+                        return None;
+                    };
+                    Some(
+                        module_api::SearchResult::new(title.clone(), id.clone())
+                            .subtitle(format!("Open {} tab", title))
+                            .score(score),
+                    )
+                })
+                .collect();
+            results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+            results
+        },
+        {
+            let switch_tab = module_ctx.switch_tab.clone();
+            move |action_id| switch_tab(action_id)
+        },
+    ));
+    for descriptor in &compiled_modules {
+        if let Some(register_search) = descriptor.search {
+            register_search(&module_ctx);
+        }
+    }
 
     // Event-driven 4-frame geometry burst synchronizer (replaces permanent VSync tick loops so
     // GdkFrameClock rests at 0 Hz whenever the dashboard is idle or closed).
@@ -2819,7 +2919,10 @@ fn build_ui(
                     .cloned()
                     .or_else(|| {
                         let h = handles_k.borrow();
-                        sidebar_ids.iter().find(|id| h.contains_key(id.as_str())).cloned()
+                        sidebar_ids
+                            .iter()
+                            .find(|id| h.contains_key(id.as_str()))
+                            .cloned()
                     })
                     .or_else(|| sidebar_ids.first().cloned());
 
@@ -2988,7 +3091,10 @@ fn build_ui(
 
     // Default to the user's configured default tab (or first installed module, or "empty")
     let startup_tab = config::get().layout.default_tab;
-    let chosen_tab = if compiled_modules.iter().any(|m| m.id == startup_tab.as_str()) {
+    let chosen_tab = if compiled_modules
+        .iter()
+        .any(|m| m.id == startup_tab.as_str())
+    {
         startup_tab
     } else if let Some(first) = compiled_modules.first() {
         first.id.to_string()
@@ -3022,7 +3128,6 @@ fn build_ui(
         let rl_w = reload_btn.clone();
         let vb_w = vim_mode_badge.clone();
         let geom_l = schedule_geometry_sync.clone();
-
         Rc::new(move || {
             let cfg = config::get();
             let lay = &cfg.layout;
@@ -3107,7 +3212,6 @@ fn build_ui(
             geom_l();
         })
     };
-    *layout_rebuild_slot.borrow_mut() = Some(apply_layout_and_chrome.clone());
     LAYOUT_REBUILD_GLOBAL.with(|slot| *slot.borrow_mut() = Some(apply_layout_and_chrome.clone()));
     THEME_RELOAD_GLOBAL.with(|slot| *slot.borrow_mut() = Some(reload_theme.clone()));
 
@@ -3160,7 +3264,11 @@ fn build_ui(
             btn_win_click.emit_clicked();
         } else {
             let current_w = dash_box_click.width() as f64;
-            let dash_edge = if current_w > 0.0 { current_w } else { BASE_DASH_WIDTH as f64 };
+            let dash_edge = if current_w > 0.0 {
+                current_w
+            } else {
+                BASE_DASH_WIDTH as f64
+            };
             let is_right = config::get().layout.side == "right";
             let clicked_trigger = if is_right {
                 let win_w = win_for_click.width() as f64;
@@ -3205,7 +3313,9 @@ fn build_ui(
             stickies_for_toggle.set_dashboard_open(true);
             module_events_for_toggle.publish(module_api::CoreEvent::DrawerToggled(true));
             for desc in modules_gen::all_modules() {
-                if let Some(cb) = desc.on_drawer_state { cb(true); }
+                if let Some(cb) = desc.on_drawer_state {
+                    cb(true);
+                }
             }
 
             // Keep `.dash-hibernated` ON during the slide transition! Because all child CSS
@@ -3275,7 +3385,9 @@ fn build_ui(
             stickies_for_toggle.set_dashboard_open(false);
             module_events_for_toggle.publish(module_api::CoreEvent::DrawerToggled(false));
             for desc in modules_gen::all_modules() {
-                if let Some(cb) = desc.on_drawer_state { cb(false); }
+                if let Some(cb) = desc.on_drawer_state {
+                    cb(false);
+                }
             }
 
             // Freeze child animations & transitions BEFORE Frame 1 of the close slide so GTK4
@@ -3525,7 +3637,8 @@ fn build_ui(
 
     std::thread::spawn(move || {
         let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
-        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".to_string());
+        let runtime_dir =
+            std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".to_string());
         let sock_path = format!("{}/hypr/{}/.socket2.sock", runtime_dir, signature);
 
         loop {
@@ -3612,7 +3725,7 @@ fn build_ui(
 
     // Ensure it's on the right screen as soon as you boot the dashboard
     move_to_monitor(&window, None);
-    
+
     window.present();
 
     DashHandle {
@@ -3841,10 +3954,7 @@ fn vim_exit_insert_to_normal(win: &ApplicationWindow, stack: &Stack, sidebar: &g
     }
 }
 
-fn vim_visual_rows(
-    pane: &gtk4::Widget,
-    items: &[gtk4::Widget],
-) -> Vec<Vec<(gtk4::Widget, f64)>> {
+fn vim_visual_rows(pane: &gtk4::Widget, items: &[gtk4::Widget]) -> Vec<Vec<(gtk4::Widget, f64)>> {
     let mut coords: Vec<(gtk4::Widget, f64, f64)> = items
         .iter()
         .map(|w| {
@@ -4070,11 +4180,20 @@ fn vim_show_help_popover(anchor: &gtk4::Widget, v: &config::VimBindsConfig) {
     let pairs: [(String, &str); 11] = [
         (format!("{} / {}", v.down, v.up), "Move Down / Up"),
         (format!("{} / {}", v.left, v.right), "Step Left / Right"),
-        (format!("{} / {}", v.pane_left, v.pane_right), "Jump Pane ◀ / ▶"),
-        (format!("{} / {}", v.next_tab, v.prev_tab), "Next / Prev Tab"),
+        (
+            format!("{} / {}", v.pane_left, v.pane_right),
+            "Jump Pane ◀ / ▶",
+        ),
+        (
+            format!("{} / {}", v.next_tab, v.prev_tab),
+            "Next / Prev Tab",
+        ),
         (format!("{} / {}", v.top, v.bottom), "Jump Top / Bottom"),
         ("Ctrl+d / Ctrl+u".to_string(), "Half-Page Scroll"),
-        (format!("{} / {}", v.search, v.insert), "Search / Insert (INS)"),
+        (
+            format!("{} / {}", v.search, v.insert),
+            "Search / Insert (INS)",
+        ),
         ("Ctrl+j / Ctrl+k".to_string(), "Step Search → Results"),
         ("Esc / Ctrl+[".to_string(), "Exit INS → NRM"),
         (v.context_menu.clone(), "Right-Click Menu"),
@@ -4194,10 +4313,16 @@ fn vim_handle_key_press(
                 pop.popdown();
                 return true;
             }
-            if ch_s == v.down || key == gdk::Key::Down || (ctrl && (key == gdk::Key::j || key == gdk::Key::n)) {
+            if ch_s == v.down
+                || key == gdk::Key::Down
+                || (ctrl && (key == gdk::Key::j || key == gdk::Key::n))
+            {
                 return vim_move_in_pane(pop_w, true, focused.as_ref(), VimMove::Down(1));
             }
-            if ch_s == v.up || key == gdk::Key::Up || (ctrl && (key == gdk::Key::k || key == gdk::Key::p)) {
+            if ch_s == v.up
+                || key == gdk::Key::Up
+                || (ctrl && (key == gdk::Key::k || key == gdk::Key::p))
+            {
                 return vim_move_in_pane(pop_w, true, focused.as_ref(), VimMove::Up(1));
             }
             if ch_s == v.bottom {
@@ -4240,8 +4365,8 @@ fn vim_handle_key_press(
     });
     let tab_pane: Option<gtk4::Widget> = stack.visible_child();
 
-    let is_right_layout = config::get().layout.side == "right";
     let mut panes: Vec<gtk4::Widget> = Vec::with_capacity(3);
+    let is_right_layout = config::get().layout.side == "right";
     if is_right_layout {
         if let Some(ref dp) = detail_pane {
             panes.push(dp.clone());
@@ -4327,10 +4452,13 @@ fn vim_handle_key_press(
     };
 
     let now = std::time::Instant::now();
-    let prev_char = pending_chord
-        .borrow_mut()
-        .take()
-        .and_then(|(pc, ts)| if now.duration_since(ts).as_millis() <= 500 { Some(pc) } else { None });
+    let prev_char = pending_chord.borrow_mut().take().and_then(|(pc, ts)| {
+        if now.duration_since(ts).as_millis() <= 500 {
+            Some(pc)
+        } else {
+            None
+        }
+    });
 
     let v = &bcfg.vim;
     let candidates: [(&str, &str); 14] = [

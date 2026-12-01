@@ -276,7 +276,11 @@ pub fn preload_configured_apps() {
     }
 }
 
-pub fn build_launcher_ui<F>(popover_guard: Rc<Cell<usize>>, on_launch: F) -> LauncherUi
+pub fn build_launcher_ui<F>(
+    popover_guard: Rc<Cell<usize>>,
+    search_registry: crate::module_api::SearchRegistry,
+    on_launch: F,
+) -> LauncherUi
 where
     F: Fn() + 'static,
 {
@@ -294,7 +298,7 @@ where
         .build();
 
     let search_entry = SearchEntry::builder()
-        .placeholder_text("Run app, command, or = math...")
+        .placeholder_text("Search apps, tabs, c <clipboard>, commands, or = math...")
         .css_classes(vec!["fav-search".to_string()])
         .build();
 
@@ -310,6 +314,23 @@ where
         .spacing(6)
         .build();
 
+    let search_results_header = Label::builder()
+        .label("DASHBOARD")
+        .halign(Align::Start)
+        .css_classes(vec!["fav-group-header".to_string()])
+        .visible(false)
+        .build();
+    let search_results_box = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .visible(false)
+        .build();
+    let search_results_section = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .build();
+    search_results_section.append(&search_results_header);
+    search_results_section.append(&search_results_box);
     let math_top_box = Box::builder()
         .orientation(Orientation::Vertical)
         .spacing(6)
@@ -337,6 +358,12 @@ where
         .orientation(Orientation::Vertical)
         .spacing(6)
         .build();
+    let apps_section = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .build();
+    apps_section.append(&apps_header);
+    apps_section.append(&apps_box);
     let fallback_box = Box::builder()
         .orientation(Orientation::Vertical)
         .spacing(6)
@@ -346,8 +373,8 @@ where
     list_container.append(&math_top_box);
     list_container.append(&preload_header);
     list_container.append(&preload_box);
-    list_container.append(&apps_header);
-    list_container.append(&apps_box);
+    list_container.append(&search_results_section);
+    list_container.append(&apps_section);
     list_container.append(&fallback_box);
 
     scrolled.set_child(Some(&list_container));
@@ -362,6 +389,8 @@ where
     let pinned = Rc::new(RefCell::new(cfg.pinned_apps));
     let preloaded = Rc::new(RefCell::new(cfg.preloaded_apps));
     let query_state = Rc::new(RefCell::new(String::new()));
+    let search_matches = Rc::new(RefCell::new(Vec::<crate::module_api::SearchMatch>::new()));
+    let prefix_triggered = Rc::new(Cell::new(false));
     let refresh_slot: Rc<RefCell<Option<Rc<dyn Fn(bool)>>>> = Rc::new(RefCell::new(None));
 
     // Pre-build one reusable GTK row per installed app so search keystrokes toggle visibility
@@ -411,10 +440,21 @@ where
         let guard_r = popover_guard.clone();
         let launch_r = on_launch.clone();
         let ref_slot_r = refresh_slot.clone();
+        let results_header_r = search_results_header.clone();
+        let results_box_r = search_results_box.clone();
+        let results_section_r = search_results_section.clone();
+        let apps_section_r = apps_section.clone();
+        let list_r = list_container.clone();
+        let registry_r = search_registry.clone();
+        let matches_r = search_matches.clone();
+        let prefix_r = prefix_triggered.clone();
 
         Rc::new(move |is_initial: bool| {
             while let Some(c) = math_top_r.first_child() {
                 math_top_r.remove(&c);
+            }
+            while let Some(c) = results_box_r.first_child() {
+                results_box_r.remove(&c);
             }
             while let Some(c) = fall_box_r.first_child() {
                 fall_box_r.remove(&c);
@@ -422,6 +462,75 @@ where
 
             let raw_q = q_r.borrow().clone();
             let query_trimmed = raw_q.trim();
+            let search_batch = registry_r.query(query_trimmed);
+            *matches_r.borrow_mut() = search_batch.results.clone();
+            prefix_r.set(search_batch.prefix_triggered);
+            for result in &search_batch.results {
+                let button = Button::builder()
+                    .css_classes(vec!["fav-item-btn".to_string()])
+                    .hexpand(true)
+                    .build();
+                let row = Box::builder()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8)
+                    .build();
+                let label_box = Box::builder()
+                    .orientation(Orientation::Vertical)
+                    .spacing(2)
+                    .hexpand(true)
+                    .build();
+                let title = Label::builder()
+                    .label(&result.result.title)
+                    .halign(Align::Start)
+                    .ellipsize(gtk4::pango::EllipsizeMode::End)
+                    .build();
+                if let Some(icon_name) = &result.result.icon {
+                    let icon = Image::from_icon_name(icon_name);
+                    icon.set_pixel_size(18);
+                    row.append(&icon);
+                }
+                label_box.append(&title);
+                if let Some(subtitle) = &result.result.subtitle {
+                    label_box.append(
+                        &Label::builder()
+                            .label(subtitle)
+                            .halign(Align::Start)
+                            .ellipsize(gtk4::pango::EllipsizeMode::End)
+                            .css_classes(vec!["plan-subnote".to_string()])
+                            .build(),
+                    );
+                }
+                row.append(&label_box);
+                row.append(
+                    &Label::builder()
+                        .label(&result.provider_title)
+                        .css_classes(vec!["fav-score-badge".to_string()])
+                        .build(),
+                );
+                button.set_child(Some(&row));
+                let result = result.clone();
+                let registry = registry_r.clone();
+                let launch = launch_r.clone();
+                button.connect_clicked(move |_| {
+                    registry.execute(&result);
+                    launch();
+                });
+                results_box_r.append(&button);
+            }
+            if search_batch.prefix_triggered && search_batch.results.is_empty() {
+                results_box_r.append(
+                    &Label::builder()
+                        .label("No matching results")
+                        .halign(Align::Start)
+                        .css_classes(vec!["plan-subnote".to_string()])
+                        .build(),
+                );
+            }
+            results_header_r
+                .set_visible(!search_batch.results.is_empty() || search_batch.prefix_triggered);
+            results_box_r
+                .set_visible(!search_batch.results.is_empty() || search_batch.prefix_triggered);
+
             let explicit_math = query_trimmed.starts_with('=');
             let query_owned = query_trimmed.to_lowercase();
             let query = query_owned.as_str();
@@ -436,6 +545,18 @@ where
                 }
             } else {
                 math_top_r.set_visible(false);
+            }
+
+            if search_batch.prefix_triggered {
+                list_r.reorder_child_after(&results_section_r, Some(&pre_box_r));
+                list_r.reorder_child_after(&apps_section_r, Some(&results_section_r));
+                pre_hdr_r.set_visible(false);
+                pre_box_r.set_visible(false);
+                apps_hdr_r.set_visible(false);
+                apps_box_r.set_visible(false);
+                fall_box_r.set_visible(false);
+                sc_r.vadjustment().set_value(0.0);
+                return;
             }
 
             // 1. Preloaded section (only when search is empty and preloaded set is non-empty)
@@ -503,11 +624,7 @@ where
                         .iter()
                         .enumerate()
                         .filter_map(|(idx, r)| {
-                            let s = app_match_score(
-                                &r.app,
-                                query,
-                                pin_set.contains(&r.app.name),
-                            )?;
+                            let s = app_match_score(&r.app, query, pin_set.contains(&r.app.name))?;
                             Some((s, idx))
                         })
                         .collect();
@@ -515,6 +632,30 @@ where
                     scored.into_iter().map(|(_, idx)| idx).collect()
                 }
             };
+            let app_top_score = new_order
+                .first()
+                .map(|&idx| {
+                    let pinned_apps = pin_r.borrow();
+                    app_match_score(
+                        &rows_r[idx].app,
+                        query,
+                        pinned_apps.contains(&rows_r[idx].app.name),
+                    )
+                    .unwrap_or(i32::MIN)
+                })
+                .unwrap_or(i32::MIN);
+            let provider_top_score = matches_r
+                .borrow()
+                .first()
+                .map(|result| result.result.score)
+                .unwrap_or(i32::MIN);
+            if provider_top_score > app_top_score {
+                list_r.reorder_child_after(&results_section_r, Some(&pre_box_r));
+                list_r.reorder_child_after(&apps_section_r, Some(&results_section_r));
+            } else {
+                list_r.reorder_child_after(&apps_section_r, Some(&pre_box_r));
+                list_r.reorder_child_after(&results_section_r, Some(&apps_section_r));
+            }
 
             let mut matched = vec![false; rows_r.len()];
             for &idx in &new_order {
@@ -642,9 +783,21 @@ where
     let apps_activate = apps.clone();
     let pinned_activate = pinned.clone();
     let launch_activate = on_launch.clone();
+    let search_matches_activate = search_matches.clone();
+    let prefix_activate = prefix_triggered.clone();
+    let search_registry_activate = search_registry.clone();
     search_entry.connect_activate(move |entry| {
         let raw_query = entry.text().trim().to_string();
         if raw_query.is_empty() {
+            return;
+        }
+        let module_result = search_matches_activate.borrow().first().cloned();
+        if prefix_activate.get() {
+            if let Some(result) = module_result {
+                search_registry_activate.execute(&result);
+                entry.set_text("");
+                launch_activate();
+            }
             return;
         }
         // Explicit `= expr` always evaluates & copies math first
@@ -674,10 +827,24 @@ where
                 .then_with(|| a.1.name_lower.cmp(&b.1.name_lower))
         });
 
+        let app_score = scored.first().map(|(score, _)| *score).unwrap_or(i32::MIN);
+        if let Some(result) = module_result
+            .as_ref()
+            .filter(|result| result.result.score > app_score)
+            .cloned()
+        {
+            search_registry_activate.execute(&result);
+            entry.set_text("");
+            launch_activate();
+            return;
+        }
+
         if let Some((_, app)) = scored.first() {
             let _ = app.app_info.launch(&[], None::<&gio::AppLaunchContext>);
         } else if let Some((_, ans)) = eval_quick_math(&raw_query) {
             copy_math_result(&ans);
+        } else if let Some(result) = module_result {
+            search_registry_activate.execute(&result);
         } else {
             let _ = Command::new("sh").arg("-c").arg(&raw_query).spawn();
         }
@@ -686,10 +853,7 @@ where
         launch_activate();
     });
 
-    LauncherUi {
-        root,
-        search_entry,
-    }
+    LauncherUi { root, search_entry }
 }
 
 /// Scores an app against a non-empty lowercase query so exact/prefix/word-start name & binary
@@ -866,7 +1030,8 @@ fn eval_quick_math(raw: &str) -> Option<(String, String)> {
             toks.push(MathTok::Num(v));
             continue;
         }
-        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) {
+        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
             let start = i;
             let mut dot = false;
             while i < chars.len() {
@@ -933,14 +1098,31 @@ fn eval_quick_math(raw: &str) -> Option<(String, String)> {
     let is_fn = |s: &str| {
         matches!(
             s,
-            "sqrt" | "cbrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "ln" | "log" | "log2" | "abs" | "round" | "floor" | "ceil"
+            "sqrt"
+                | "cbrt"
+                | "sin"
+                | "cos"
+                | "tan"
+                | "asin"
+                | "acos"
+                | "atan"
+                | "ln"
+                | "log"
+                | "log2"
+                | "abs"
+                | "round"
+                | "floor"
+                | "ceil"
         )
     };
     for tok in toks {
         if let Some(prev) = full.last() {
             let ins = match (prev, &tok) {
                 (MathTok::Num(_), MathTok::Ident(_) | MathTok::LParen) => true,
-                (MathTok::RParen | MathTok::Bang, MathTok::Num(_) | MathTok::Ident(_) | MathTok::LParen) => true,
+                (
+                    MathTok::RParen | MathTok::Bang,
+                    MathTok::Num(_) | MathTok::Ident(_) | MathTok::LParen,
+                ) => true,
                 (MathTok::Ident(id), MathTok::LParen) => !is_fn(id),
                 _ => false,
             };
@@ -1102,9 +1284,7 @@ fn build_cached_app_row(
     let is_pinned = pinned_rc.borrow().contains(&app.name);
     let is_preloaded = preloaded_rc.borrow().contains(&app.name);
 
-    let row_box = Box::builder()
-        .orientation(Orientation::Horizontal)
-        .build();
+    let row_box = Box::builder().orientation(Orientation::Horizontal).build();
 
     let mut btn_classes = vec!["fav-item-btn".to_string()];
     if is_pinned || is_preload_section {
@@ -1214,7 +1394,11 @@ fn build_cached_app_row(
         let cur_preloaded = preloaded_ctx.borrow().contains(&app_ctx.name);
 
         let pin_btn = Button::builder()
-            .label(if cur_pinned { "Unpin App" } else { "Pin App to Top" })
+            .label(if cur_pinned {
+                "Unpin App"
+            } else {
+                "Pin App to Top"
+            })
             .css_classes(vec!["fav-hide-btn".to_string()])
             .build();
 
@@ -1343,7 +1527,9 @@ pub fn init() {
 
 pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::ModuleHandle {
     let close_cb = ctx.close_drawer.clone();
-    let ui = build_launcher_ui(ctx.popover_guard.clone(), move || close_cb());
+    let ui = build_launcher_ui(ctx.popover_guard.clone(), ctx.search.clone(), move || {
+        close_cb()
+    });
     let entry = ui.search_entry.clone();
     let root_settle = ui.root.clone();
     crate::module_api::ModuleHandle {

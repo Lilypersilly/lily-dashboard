@@ -117,7 +117,9 @@ pub fn save_session_now() -> usize {
 
 /// Title-independent layout signature so browser tabs / song titles / editor filenames
 /// changing never trigger unnecessary SSD writes.
-fn layout_signature(session: &SessionData) -> Vec<(i32, bool, bool, [i32; 2], [i32; 2], String, String)> {
+fn layout_signature(
+    session: &SessionData,
+) -> Vec<(i32, bool, bool, [i32; 2], [i32; 2], String, String)> {
     let mut sig: Vec<_> = session
         .windows
         .iter()
@@ -205,10 +207,7 @@ fn capture_hyprland_clients() -> Option<SessionData> {
     let mut windows = Vec::new();
 
     for c in clients {
-        if !c.mapped
-            || c.workspace.id <= 0
-            || c.class.is_empty()
-            || c.class == "com.lily.dashboard"
+        if !c.mapped || c.workspace.id <= 0 || c.class.is_empty() || c.class == "com.lily.dashboard"
         {
             continue;
         }

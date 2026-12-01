@@ -35,7 +35,11 @@ pub const ALL_EVENTS: &[(SoundEvent, &str, &str)] = &[
     (SoundEvent::TabSwitch, "tab_switch", "Tab Switch"),
     (SoundEvent::PaneOpen, "pane_open", "Pane Open"),
     (SoundEvent::PaneClose, "pane_close", "Pane Close"),
-    (SoundEvent::DestructiveClick, "destructive_click", "Destructive Click"),
+    (
+        SoundEvent::DestructiveClick,
+        "destructive_click",
+        "Destructive Click",
+    ),
     (SoundEvent::VimMode, "vim_mode", "Vim Mode"),
 ];
 
@@ -149,10 +153,7 @@ fn split_value_and_gain(raw: &str) -> (&str, f64) {
 fn resolve_binding_paths(style_dir: &Path, raw_list: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for part in raw_list.split(',') {
-        let clean = part
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'');
+        let clean = part.trim().trim_matches('"').trim_matches('\'');
         if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
             continue;
         }
@@ -224,7 +225,10 @@ pub fn save_sound_binding(
 
     for line in existing.lines() {
         let trimmed = line.trim();
-        let uncommented = trimmed.strip_prefix('#').map(|s| s.trim()).unwrap_or(trimmed);
+        let uncommented = trimmed
+            .strip_prefix('#')
+            .map(|s| s.trim())
+            .unwrap_or(trimmed);
         let is_matching_key = uncommented
             .split_once('=')
             .and_then(|(k, _)| SoundEvent::from_key(k))
@@ -321,7 +325,15 @@ fn spawn_audio_file(path: PathBuf, volume: f64) {
 
         let ff_vol = ((vol * 100.0).round() as i64).clamp(0, 100).to_string();
         let _ = Command::new("ffplay")
-            .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-volume", &ff_vol, &path_str])
+            .args([
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "quiet",
+                "-volume",
+                &ff_vol,
+                &path_str,
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

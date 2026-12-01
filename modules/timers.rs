@@ -9,7 +9,7 @@
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box, Button, Label, Orientation, PolicyType, ScrolledWindow, SearchEntry, Stack, Entry,
+    Align, Box, Button, Entry, Label, Orientation, PolicyType, ScrolledWindow, SearchEntry, Stack,
 };
 use std::cell::{Cell, RefCell};
 use std::process::Command;
@@ -127,9 +127,20 @@ pub fn build_timers_ui() -> Box {
         .vexpand(true)
         .build();
 
-    let top_nav = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
-    let btn_timers = Button::builder().label("Standard Timers").css_classes(vec!["plan-fmt-btn".to_string(), "active".to_string()]).hexpand(true).build();
-    let btn_processes = Button::builder().label("Process Watchers").css_classes(vec!["plan-fmt-btn".to_string()]).hexpand(true).build();
+    let top_nav = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let btn_timers = Button::builder()
+        .label("Standard Timers")
+        .css_classes(vec!["plan-fmt-btn".to_string(), "active".to_string()])
+        .hexpand(true)
+        .build();
+    let btn_processes = Button::builder()
+        .label("Process Watchers")
+        .css_classes(vec!["plan-fmt-btn".to_string()])
+        .hexpand(true)
+        .build();
     top_nav.append(&btn_timers);
     top_nav.append(&btn_processes);
     app_box.append(&top_nav);
@@ -141,35 +152,60 @@ pub fn build_timers_ui() -> Box {
     app_box.append(&inner_stack);
 
     // --- TIMERS PAGE ---
-    let timers_page = Box::builder().orientation(Orientation::Vertical).spacing(8).build();
-    
-    let timer_input_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
+    let timers_page = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .build();
+
+    let timer_input_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
     let timer_entry = Entry::builder()
         .placeholder_text("e.g. '15m', '2h', or '45s'...")
         .css_classes(vec!["fav-search".to_string()])
         .hexpand(true)
         .build();
-    let timer_start_btn = Button::builder().label("Start Timer").css_classes(vec!["primary-btn".to_string()]).build();
+    let timer_start_btn = Button::builder()
+        .label("Start Timer")
+        .css_classes(vec!["primary-btn".to_string()])
+        .build();
     timer_input_row.append(&timer_entry);
     timer_input_row.append(&timer_start_btn);
     timers_page.append(&timer_input_row);
 
-    let active_timers_hdr = Label::builder().label("ACTIVE TIMERS").halign(Align::Start).css_classes(vec!["fav-group-header".to_string()]).margin_top(8).build();
+    let active_timers_hdr = Label::builder()
+        .label("ACTIVE TIMERS")
+        .halign(Align::Start)
+        .css_classes(vec!["fav-group-header".to_string()])
+        .margin_top(8)
+        .build();
     timers_page.append(&active_timers_hdr);
 
-    let timers_list = Box::builder().orientation(Orientation::Vertical).spacing(6).build();
+    let timers_list = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .build();
     timers_page.append(&timers_list);
 
     // --- PROCESS WATCHER PAGE ---
-    let process_page = Box::builder().orientation(Orientation::Vertical).spacing(8).build();
-    
+    let process_page = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .build();
+
     let process_search = SearchEntry::builder()
         .placeholder_text("Search running apps (e.g. firefox, cargo)...")
         .css_classes(vec!["fav-search".to_string()])
         .build();
     process_page.append(&process_search);
 
-    let active_watchers_hdr = Label::builder().label("ACTIVE WATCHERS").halign(Align::Start).css_classes(vec!["fav-group-header".to_string()]).margin_top(4).build();
+    let active_watchers_hdr = Label::builder()
+        .label("ACTIVE WATCHERS")
+        .halign(Align::Start)
+        .css_classes(vec!["fav-group-header".to_string()])
+        .margin_top(4)
+        .build();
     process_page.append(&active_watchers_hdr);
 
     let process_scroll = ScrolledWindow::builder()
@@ -178,7 +214,10 @@ pub fn build_timers_ui() -> Box {
         .vexpand(true)
         .hexpand(true)
         .build();
-    let process_list = Box::builder().orientation(Orientation::Vertical).spacing(6).build();
+    let process_list = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .build();
     process_scroll.set_child(Some(&process_list));
     process_page.append(&process_scroll);
 
@@ -237,7 +276,7 @@ pub fn build_timers_ui() -> Box {
     let p_list = process_list.clone();
     process_search.connect_search_changed(move |entry| {
         let query = entry.text().trim().to_lowercase();
-        
+
         while let Some(child) = p_list.first_child() {
             p_list.remove(&child);
         }
@@ -245,23 +284,44 @@ pub fn build_timers_ui() -> Box {
         // Render Active Watchers First
         let state_ref = s_proc.borrow();
         for job in state_ref.process_jobs.iter() {
-            let row = Box::builder().orientation(Orientation::Horizontal).spacing(6).css_classes(vec!["plan-check-row".to_string(), "selected".to_string()]).build();
+            let row = Box::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(6)
+                .css_classes(vec!["plan-check-row".to_string(), "selected".to_string()])
+                .build();
             let icon = Label::builder().label("󰈈").build();
             let desc = format!("Watching {} (PID {})", job.name, job.pid);
-            let lbl = Label::builder().label(&desc).hexpand(true).halign(Align::Start).build();
-            let cond = if job.condition == WatchCondition::OnClose { "Until Closed" } else { "Until Idle" };
-            let cond_lbl = Label::builder().label(cond).css_classes(vec!["plan-subnote".to_string()]).build();
-            
-            let cancel_btn = Button::builder().label("×").css_classes(vec!["plan-line-del-btn".to_string()]).build();
-            
+            let lbl = Label::builder()
+                .label(&desc)
+                .hexpand(true)
+                .halign(Align::Start)
+                .build();
+            let cond = if job.condition == WatchCondition::OnClose {
+                "Until Closed"
+            } else {
+                "Until Idle"
+            };
+            let cond_lbl = Label::builder()
+                .label(cond)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build();
+
+            let cancel_btn = Button::builder()
+                .label("×")
+                .css_classes(vec!["plan-line-del-btn".to_string()])
+                .build();
+
             // Fix: Cleanly remove by PID and delete the row without firing fake signals
             let s_del = s_proc.clone();
             let pid_to_remove = job.pid.clone();
             let row_del = row.clone();
             let p_list_del = p_list.clone();
-            
+
             cancel_btn.connect_clicked(move |_| {
-                s_del.borrow_mut().process_jobs.retain(|j| j.pid != pid_to_remove);
+                s_del
+                    .borrow_mut()
+                    .process_jobs
+                    .retain(|j| j.pid != pid_to_remove);
                 p_list_del.remove(&row_del);
             });
 
@@ -274,51 +334,93 @@ pub fn build_timers_ui() -> Box {
 
         // Search Linux Processes
         if !query.is_empty() {
-            let sep = Label::builder().label("FOUND RUNNING APPS").halign(Align::Start).css_classes(vec!["fav-group-header".to_string()]).margin_top(8).build();
+            let sep = Label::builder()
+                .label("FOUND RUNNING APPS")
+                .halign(Align::Start)
+                .css_classes(vec!["fav-group-header".to_string()])
+                .margin_top(8)
+                .build();
             p_list.append(&sep);
 
             // Use `ps` to get PID, CPU%, and Command
-            if let Ok(output) = Command::new("ps").args(["-e", "-o", "pid,pcpu,comm"]).output() {
+            if let Ok(output) = Command::new("ps")
+                .args(["-e", "-o", "pid,pcpu,comm"])
+                .output()
+            {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                
-                for line in stdout.lines().skip(1) { // Skip header
+
+                for line in stdout.lines().skip(1) {
+                    // Skip header
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() >= 3 {
                         let pid = parts[0];
                         let cpu = parts[1];
                         let cmd = parts[2..].join(" ");
-                        
+
                         if cmd.to_lowercase().contains(&query) && !cmd.contains("lily-dashboard") {
-                            let row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
-                            
-                            let btn = Button::builder().css_classes(vec!["fav-item-btn".to_string()]).hexpand(true).build();
-                            let inner = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
-                            let lbl = Label::builder().label(&cmd).hexpand(true).halign(Align::Start).ellipsize(gtk4::pango::EllipsizeMode::End).build();
-                            let cpu_lbl = Label::builder().label(&format!("{}% CPU", cpu)).css_classes(vec!["plan-subnote".to_string()]).build();
+                            let row = Box::builder()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(6)
+                                .build();
+
+                            let btn = Button::builder()
+                                .css_classes(vec!["fav-item-btn".to_string()])
+                                .hexpand(true)
+                                .build();
+                            let inner = Box::builder()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(6)
+                                .build();
+                            let lbl = Label::builder()
+                                .label(&cmd)
+                                .hexpand(true)
+                                .halign(Align::Start)
+                                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                                .build();
+                            let cpu_lbl = Label::builder()
+                                .label(&format!("{}% CPU", cpu))
+                                .css_classes(vec!["plan-subnote".to_string()])
+                                .build();
                             inner.append(&lbl);
                             inner.append(&cpu_lbl);
                             btn.set_child(Some(&inner));
 
                             // Watch on Close
-                            let w_close = Button::builder().label("A-Close").css_classes(vec!["plan-fmt-btn".to_string()]).build();
+                            let w_close = Button::builder()
+                                .label("A-Close")
+                                .css_classes(vec!["plan-fmt-btn".to_string()])
+                                .build();
                             let s_add_c = s_proc.clone();
                             let p_clone1 = pid.to_string();
                             let n_clone1 = cmd.clone();
                             let entry_clone1 = entry.clone();
                             w_close.connect_clicked(move |_| {
-                                s_add_c.borrow_mut().process_jobs.push(ProcessJob { pid: p_clone1.clone(), name: n_clone1.clone(), condition: WatchCondition::OnClose, idle_ticks: 0 });
+                                s_add_c.borrow_mut().process_jobs.push(ProcessJob {
+                                    pid: p_clone1.clone(),
+                                    name: n_clone1.clone(),
+                                    condition: WatchCondition::OnClose,
+                                    idle_ticks: 0,
+                                });
                                 entry_clone1.set_text(""); // Clear search to show active list
                             });
 
                             // Watch on Idle
                             let entry_clone2 = entry.clone();
-                            let w_idle = Button::builder().label("A-Idle").css_classes(vec!["plan-fmt-btn".to_string()]).build();
+                            let w_idle = Button::builder()
+                                .label("A-Idle")
+                                .css_classes(vec!["plan-fmt-btn".to_string()])
+                                .build();
                             let s_add_i = s_proc.clone();
                             let p_clone2 = pid.to_string();
                             let n_clone2 = cmd.clone();
                             w_idle.connect_clicked(move |_| {
-                                s_add_i.borrow_mut().process_jobs.push(ProcessJob { pid: p_clone2.clone(), name: n_clone2.clone(), condition: WatchCondition::OnIdle, idle_ticks: 0 });
-                                entry_clone2.set_text(""); 
+                                s_add_i.borrow_mut().process_jobs.push(ProcessJob {
+                                    pid: p_clone2.clone(),
+                                    name: n_clone2.clone(),
+                                    condition: WatchCondition::OnIdle,
+                                    idle_ticks: 0,
+                                });
+                                entry_clone2.set_text("");
                             });
 
                             row.append(&btn);
@@ -349,7 +451,10 @@ pub fn build_timers_ui() -> Box {
         while i < s.timer_jobs.len() {
             if now >= s.timer_jobs[i].end_time {
                 let job = s.timer_jobs.remove(i);
-                play_alert_sound("Timer Finished", &format!("Your {} timer is up!", job.title));
+                play_alert_sound(
+                    "Timer Finished",
+                    &format!("Your {} timer is up!", job.title),
+                );
             } else {
                 i += 1;
             }
@@ -367,10 +472,16 @@ pub fn build_timers_ui() -> Box {
             if !std::path::Path::new(&proc_path).exists() {
                 if *condition == WatchCondition::OnClose {
                     triggered = true;
-                    play_alert_sound("Process Closed", &format!("{} has finished running.", s.process_jobs[j].name));
+                    play_alert_sound(
+                        "Process Closed",
+                        &format!("{} has finished running.", s.process_jobs[j].name),
+                    );
                 } else {
                     triggered = true;
-                    play_alert_sound("Process Finished", &format!("{} closed.", s.process_jobs[j].name));
+                    play_alert_sound(
+                        "Process Finished",
+                        &format!("{} closed.", s.process_jobs[j].name),
+                    );
                 }
             } else if *condition == WatchCondition::OnIdle {
                 if let Ok(output) = Command::new("ps").args(["-p", pid, "-o", "pcpu="]).output() {

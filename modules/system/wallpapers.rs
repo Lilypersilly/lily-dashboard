@@ -19,7 +19,6 @@ pub(super) struct WallpaperEntry {
     is_active: bool,
 }
 
-
 pub(super) const WALL_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 
 pub(super) fn wallpaper_dir() -> std::path::PathBuf {
@@ -93,14 +92,14 @@ pub(super) fn fetch_wallpapers_snapshot() -> Vec<WallpaperEntry> {
             is_active,
         });
     }
-    list.sort_by(|a, b| {
-        match (a.name.parse::<u64>(), b.name.parse::<u64>()) {
+    list.sort_by(
+        |a, b| match (a.name.parse::<u64>(), b.name.parse::<u64>()) {
             (Ok(na), Ok(nb)) => na.cmp(&nb),
             (Ok(_), Err(_)) => std::cmp::Ordering::Less,
             (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
             (Err(_), Err(_)) => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        }
-    });
+        },
+    );
     list
 }
 
@@ -340,10 +339,12 @@ pub(super) fn extract_and_apply_tied_wallpaper_theme(
         Ok(crate::themes::apply_global(&def))
     } else {
         crate::themes::apply_dash_only(&def);
-        Ok(format!("Dash synced to {} wallpaper", if is_light { "Light" } else { "Dark" }))
+        Ok(format!(
+            "Dash synced to {} wallpaper",
+            if is_light { "Light" } else { "Dark" }
+        ))
     }
 }
-
 
 pub(super) fn render_wallpapers_page(
     container: &Box,
@@ -461,7 +462,9 @@ pub(super) fn render_wallpapers_page(
         if let Some(tex) = thumb_cache.borrow().get(&wall.path) {
             img.set_paintable(Some(tex));
         } else {
-            img_slots.borrow_mut().insert(wall.path.clone(), img.clone());
+            img_slots
+                .borrow_mut()
+                .insert(wall.path.clone(), img.clone());
             to_decode.push(wall.path.clone());
         }
         frame.append(&img);
@@ -581,7 +584,8 @@ pub(super) fn render_wallpapers_page(
                     let tx_bg = tx_run.clone();
                     std::thread::spawn(move || {
                         use gtk4::gdk_pixbuf::Pixbuf;
-                        let Some(pix) = Pixbuf::from_file_at_scale(&p_bg, 160, 160, true).ok() else {
+                        let Some(pix) = Pixbuf::from_file_at_scale(&p_bg, 160, 160, true).ok()
+                        else {
                             let _ = tx_bg.send(SystemMsg::WallpaperApplied(
                                 "Could not decode wallpaper pixels.".to_string(),
                             ));
@@ -642,4 +646,3 @@ pub(super) fn render_wallpapers_page(
         });
     }
 }
-

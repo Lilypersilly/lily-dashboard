@@ -9,8 +9,8 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box, Button, DrawingArea, GestureDrag,
-    Orientation, Overlay, PolicyType, ScrolledWindow, TextView, WrapMode,
+    Align, Application, ApplicationWindow, Box, Button, DrawingArea, GestureDrag, Orientation,
+    Overlay, PolicyType, ScrolledWindow, TextView, WrapMode,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use serde::{Deserialize, Serialize};
@@ -164,7 +164,9 @@ fn active_gdk_monitor() -> Option<gdk::Monitor> {
         .and_then(|json| {
             json.as_array()?.iter().find_map(|m| {
                 if m.get("focused").and_then(|f| f.as_bool()).unwrap_or(false) {
-                    m.get("name").and_then(|n| n.as_str()).map(|s| s.to_string())
+                    m.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|s| s.to_string())
                 } else {
                     None
                 }
@@ -263,9 +265,7 @@ fn build_sticky_window(
         .tooltip_text("Cycle sticky note tint")
         .build();
 
-    let drag_spacer = Box::builder()
-        .hexpand(true)
-        .build();
+    let drag_spacer = Box::builder().hexpand(true).build();
     drag_spacer.set_cursor_from_name(Some("grab"));
 
     let del_btn = Button::builder()
@@ -307,13 +307,20 @@ fn build_sticky_window(
         let sc = move_start_cursor.clone();
         let mgr_m = mgr_rc.clone();
         move_drag.connect_drag_update(move |_, dx, dy| {
-            let (nx, ny) = if let (Some((gx0, gy0)), Some((gx, gy))) = (sc.get(), hypr_cursor_pos()) {
+            let (nx, ny) = if let (Some((gx0, gy0)), Some((gx, gy))) = (sc.get(), hypr_cursor_pos())
+            {
                 let (wx0, wy0) = sw.get();
-                ((wx0 + (gx - gx0)).clamp(0, 3840), (wy0 + (gy - gy0)).clamp(0, 2160))
+                (
+                    (wx0 + (gx - gx0)).clamp(0, 3840),
+                    (wy0 + (gy - gy0)).clamp(0, 2160),
+                )
             } else {
                 let dxi = dx.round() as i32;
                 let dyi = dy.round() as i32;
-                ((cx.get() + dxi).clamp(0, 3840), (cy.get() + dyi).clamp(0, 2160))
+                (
+                    (cx.get() + dxi).clamp(0, 3840),
+                    (cy.get() + dyi).clamp(0, 2160),
+                )
             };
             if nx == cx.get() && ny == cy.get() {
                 return;
@@ -458,10 +465,7 @@ fn build_sticky_window(
     root_card.append(&draw_bar);
 
     // --- BODY: OVERLAY OF TEXTVIEW + DRAWING CANVAS + CORNER RESIZE GRIP ---
-    let body_overlay = Overlay::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .build();
+    let body_overlay = Overlay::builder().hexpand(true).vexpand(true).build();
 
     let text_view = TextView::builder()
         .wrap_mode(WrapMode::WordChar)
@@ -643,10 +647,10 @@ fn build_sticky_window(
     let cur_h = Rc::new(Cell::new(note.h.max(160)));
 
     let corners: &[(Align, Align, i32, &str, bool, bool)] = &[
-        (Align::Start, Align::Start, 10, "nwse-resize", true, true),   // Top-Left
-        (Align::End, Align::Start, 10, "nesw-resize", false, true),    // Top-Right
-        (Align::Start, Align::End, 16, "nesw-resize", true, false),    // Bottom-Left
-        (Align::End, Align::End, 16, "nwse-resize", false, false),     // Bottom-Right
+        (Align::Start, Align::Start, 10, "nwse-resize", true, true), // Top-Left
+        (Align::End, Align::Start, 10, "nesw-resize", false, true),  // Top-Right
+        (Align::Start, Align::End, 16, "nesw-resize", true, false),  // Bottom-Left
+        (Align::End, Align::End, 16, "nwse-resize", false, false),   // Bottom-Right
     ];
 
     for &(halign, valign, hit_sz, cursor_name, resize_left, resize_top) in corners {
@@ -684,11 +688,12 @@ fn build_sticky_window(
             let mgr_r = mgr_rc.clone();
             resize_drag.connect_drag_update(move |_, dx, dy| {
                 let (x0, y0, w0, h0) = sr.get();
-                let (ddx, ddy) = if let (Some((gx0, gy0)), Some((gx, gy))) = (sc.get(), hypr_cursor_pos()) {
-                    (gx - gx0, gy - gy0)
-                } else {
-                    (dx.round() as i32, dy.round() as i32)
-                };
+                let (ddx, ddy) =
+                    if let (Some((gx0, gy0)), Some((gx, gy))) = (sc.get(), hypr_cursor_pos()) {
+                        (gx - gx0, gy - gy0)
+                    } else {
+                        (dx.round() as i32, dy.round() as i32)
+                    };
 
                 let (nx, nw) = if resize_left {
                     let nw = (w0 - ddx).clamp(200, 760);

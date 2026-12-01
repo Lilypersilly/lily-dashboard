@@ -20,7 +20,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use zbus::dbus_interface;
 
@@ -154,10 +154,7 @@ fn fetch_workspace_preview(ws_id: i32, ws_name: String) -> WsPreviewData {
                     .and_then(|a| a.get(1))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(200.0);
-                let floating = c
-                    .get("floating")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let floating = c.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
                 let focus_hist = c
                     .get("focusHistoryID")
                     .and_then(|v| v.as_i64())
@@ -194,7 +191,13 @@ fn draw_rounded_rect(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f64, h: f64, 
     let rad = r.min(w / 2.0).min(h / 2.0).max(0.0);
     cr.new_sub_path();
     cr.arc(x + w - rad, y + rad, rad, -std::f64::consts::FRAC_PI_2, 0.0);
-    cr.arc(x + w - rad, y + h - rad, rad, 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(
+        x + w - rad,
+        y + h - rad,
+        rad,
+        0.0,
+        std::f64::consts::FRAC_PI_2,
+    );
     cr.arc(
         x + rad,
         y + h - rad,
@@ -234,11 +237,7 @@ fn populate_ws_preview_popover(popover: &Popover, data: WsPreviewData) {
         .css_classes(vec!["fav-group-header".to_string()])
         .build();
     let meta = Label::builder()
-        .label(&format!(
-            "{} • {} win",
-            data.mon_name,
-            data.windows.len()
-        ))
+        .label(&format!("{} • {} win", data.mon_name, data.windows.len()))
         .css_classes(vec!["plan-subnote".to_string()])
         .build();
     hdr.append(&title);
@@ -898,7 +897,10 @@ pub fn build_status_strip() -> GtkBox {
                                 .output()
                                 .ok()
                                 .and_then(|o| {
-                                    String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok()
+                                    String::from_utf8_lossy(&o.stdout)
+                                        .trim()
+                                        .parse::<u32>()
+                                        .ok()
                                 })
                                 .unwrap_or(0);
                             let _ = tx_bg.send(NotifState { unread, dnd });
@@ -936,7 +938,9 @@ pub fn build_status_strip() -> GtkBox {
                 let _ = Command::new("swaync-client").args(["-d", "-sw"]).spawn();
             }
             "dunst" => {
-                let _ = Command::new("dunstctl").args(["set-paused", "toggle"]).status();
+                let _ = Command::new("dunstctl")
+                    .args(["set-paused", "toggle"])
+                    .status();
                 ref_rc();
             }
             "mako" => {
@@ -1079,10 +1083,7 @@ impl SniWatcher {
 
     #[dbus_interface(property)]
     fn registered_status_notifier_items(&self) -> Vec<String> {
-        self.items
-            .lock()
-            .map(|l| l.clone())
-            .unwrap_or_default()
+        self.items.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
     #[dbus_interface(property)]
@@ -1131,25 +1132,25 @@ fn query_sni_item(conn: &zbus::blocking::Connection, entry: &str) -> Option<Tray
         .get_property::<String>("Title")
         .or_else(|_| proxy.get_property::<String>("Id"))
         .ok()?;
-    let icon_name: String = proxy
-        .get_property::<String>("IconName")
-        .unwrap_or_default();
+    let icon_name: String = proxy.get_property::<String>("IconName").unwrap_or_default();
 
     let mut icon_rgba = None;
     if let Ok(pixmaps) = proxy.get_property::<Vec<(i32, i32, Vec<u8>)>>("IconPixmap") {
         // Pick pixmap closest to 24px (preferring >= 16px)
         let best = pixmaps
             .into_iter()
-            .filter(|(w, h, data)| *w > 0 && *h > 0 && data.len() == (*w as usize * *h as usize * 4))
+            .filter(|(w, h, data)| {
+                *w > 0 && *h > 0 && data.len() == (*w as usize * *h as usize * 4)
+            })
             .min_by_key(|(w, _, _)| (*w - 24).abs());
         if let Some((w, h, argb)) = best {
             let mut rgba = vec![0u8; argb.len()];
             for chunk_idx in 0..(argb.len() / 4) {
                 let i = chunk_idx * 4;
-                rgba[i] = argb[i + 1];     // R
+                rgba[i] = argb[i + 1]; // R
                 rgba[i + 1] = argb[i + 2]; // G
                 rgba[i + 2] = argb[i + 3]; // B
-                rgba[i + 3] = argb[i];     // A
+                rgba[i + 3] = argb[i]; // A
             }
             icon_rgba = Some((w, h, rgba));
         }
@@ -1229,10 +1230,7 @@ pub fn build_system_tray() -> GtkBox {
             }
 
             let mut candidate_entries: Vec<String> = if owns_watcher {
-                items_arc
-                    .lock()
-                    .map(|l| l.clone())
-                    .unwrap_or_default()
+                items_arc.lock().map(|l| l.clone()).unwrap_or_default()
             } else {
                 fetch_external_watcher_items(&conn)
             };

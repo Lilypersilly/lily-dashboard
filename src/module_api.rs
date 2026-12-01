@@ -9,7 +9,7 @@
 //! // @dash-id: my_tab
 //! // @dash-title: My Tab
 //! // @dash-lifecycle: stateful   // stateless | stateful | visible_only
-//! // @dash-hooks: init, shutdown, visibility
+//! // @dash-hooks: init, shutdown, visibility, search
 //! // Dashpendencies: reqwest = "0.12", chrono = "0.4"
 //! ```
 
@@ -42,7 +42,9 @@ pub enum ModuleKind {
 }
 
 impl Default for ModuleKind {
-    fn default() -> Self { Self::Tab }
+    fn default() -> Self {
+        Self::Tab
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +58,196 @@ pub enum CoreEvent {
 }
 
 pub type SubscriptionId = u64;
+
+/// One lightweight search hit. Providers should return at most a small number of
+/// in-memory results and keep `query` fast enough to run on the GTK main thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchResult {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub icon: Option<String>,
+    pub score: i32,
+    pub action_id: String,
+}
+
+impl SearchResult {
+    pub fn new(title: impl Into<String>, action_id: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: None,
+            icon: None,
+            score: 0,
+            action_id: action_id.into(),
+        }
+    }
+
+    pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn score(mut self, score: i32) -> Self {
+        self.score = score;
+        self
+    }
+}
+
+#[derive(Clone)]
+pub struct SearchProvider {
+    pub id: String,
+    pub title: String,
+    pub prefixes: Vec<String>,
+    pub global: bool,
+    query: Rc<dyn Fn(&str) -> Vec<SearchResult>>,
+    execute: Rc<dyn Fn(&str)>,
+}
+
+impl SearchProvider {
+    pub fn new<Q, E>(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        prefixes: impl IntoIterator<Item = impl Into<String>>,
+        query: Q,
+        execute: E,
+    ) -> Self
+    where
+        Q: Fn(&str) -> Vec<SearchResult> + 'static,
+        E: Fn(&str) + 'static,
+    {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            prefixes: prefixes
+                .into_iter()
+                .map(|prefix| prefix.into().trim().to_lowercase())
+                .filter(|prefix| !prefix.is_empty())
+                .collect(),
+            global: true,
+            query: Rc::new(query),
+            execute: Rc::new(execute),
+        }
+    }
+
+    pub fn global(mut self, enabled: bool) -> Self {
+        self.global = enabled;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub provider_id: String,
+    pub provider_title: String,
+    pub result: SearchResult,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchBatch {
+    pub results: Vec<SearchMatch>,
+    pub prefix_triggered: bool,
+}
+
+/// Shared synchronous registry for fast, in-memory providers.
+///
+/// Each provider is capped at eight results and each query at 32 results. Provider
+/// callbacks run on the GTK main thread and must not perform blocking I/O. Providers
+/// should return their best-scoring results first.
+#[derive(Clone, Default)]
+pub struct SearchRegistry {
+    providers: Rc<RefCell<Vec<SearchProvider>>>,
+}
+
+impl SearchRegistry {
+    pub fn register(&self, provider: SearchProvider) {
+        let mut providers = self.providers.borrow_mut();
+        providers.retain(|existing| existing.id != provider.id);
+        providers.push(provider);
+    }
+
+    pub fn query(&self, input: &str) -> SearchBatch {
+        const PROVIDER_RESULT_LIMIT: usize = 8;
+        const TOTAL_RESULT_LIMIT: usize = 32;
+
+        let input = input.trim();
+        if input.is_empty() {
+            return SearchBatch::default();
+        }
+
+        let providers = self.providers.borrow().clone();
+        let lower = input.to_lowercase();
+        let matched_prefix = providers.iter().find_map(|provider| {
+            provider
+                .prefixes
+                .iter()
+                .find(|prefix| {
+                    lower.strip_prefix(prefix.as_str()).is_some_and(|tail| {
+                        prefix.ends_with(':')
+                            || tail.chars().next().is_some_and(char::is_whitespace)
+                    })
+                })
+                .map(|prefix| (provider.id.clone(), prefix.len()))
+        });
+
+        let (query, selected_provider) = if let Some((id, prefix_len)) = matched_prefix {
+            (input[prefix_len..].trim(), Some(id))
+        } else {
+            (input, None)
+        };
+        let mut results = Vec::new();
+
+        for provider in providers {
+            if selected_provider
+                .as_ref()
+                .is_some_and(|selected| selected != &provider.id)
+                || (selected_provider.is_none() && !provider.global)
+            {
+                continue;
+            }
+            let mut provider_results = (provider.query)(query);
+            provider_results.truncate(PROVIDER_RESULT_LIMIT);
+            provider_results
+                .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+            for result in provider_results {
+                results.push(SearchMatch {
+                    provider_id: provider.id.clone(),
+                    provider_title: provider.title.clone(),
+                    result,
+                });
+            }
+        }
+
+        results.sort_by(|a, b| {
+            b.result
+                .score
+                .cmp(&a.result.score)
+                .then_with(|| a.provider_title.cmp(&b.provider_title))
+                .then_with(|| a.result.title.cmp(&b.result.title))
+        });
+        results.truncate(TOTAL_RESULT_LIMIT);
+
+        SearchBatch {
+            results,
+            prefix_triggered: selected_provider.is_some(),
+        }
+    }
+
+    pub fn execute(&self, result: &SearchMatch) {
+        let provider = self
+            .providers
+            .borrow()
+            .iter()
+            .find(|provider| provider.id == result.provider_id)
+            .cloned();
+        if let Some(provider) = provider {
+            (provider.execute)(&result.result.action_id);
+        }
+    }
+}
 
 #[derive(Clone)]
 struct EventBusInner {
@@ -71,27 +263,45 @@ pub struct EventBus {
 
 impl EventBus {
     pub fn new() -> Self {
-        Self { inner: EventBusInner {
-            next_id: Rc::new(Cell::new(1)),
-            core_subscribers: Rc::new(RefCell::new(HashMap::new())),
-            custom_subscribers: Rc::new(RefCell::new(HashMap::new())),
-        } }
+        Self {
+            inner: EventBusInner {
+                next_id: Rc::new(Cell::new(1)),
+                core_subscribers: Rc::new(RefCell::new(HashMap::new())),
+                custom_subscribers: Rc::new(RefCell::new(HashMap::new())),
+            },
+        }
     }
 
     pub fn subscribe<F>(&self, callback: F) -> SubscriptionGuard
-    where F: Fn(&CoreEvent) + 'static {
+    where
+        F: Fn(&CoreEvent) + 'static,
+    {
         let id = self.inner.next_id.get();
         self.inner.next_id.set(id.wrapping_add(1));
-        self.inner.core_subscribers.borrow_mut().insert(id, Rc::new(callback));
-        SubscriptionGuard { bus: self.clone(), id }
+        self.inner
+            .core_subscribers
+            .borrow_mut()
+            .insert(id, Rc::new(callback));
+        SubscriptionGuard {
+            bus: self.clone(),
+            id,
+        }
     }
 
     pub fn subscribe_custom<F>(&self, topic: impl Into<String>, callback: F) -> SubscriptionGuard
-    where F: Fn(&str, &str) + 'static {
+    where
+        F: Fn(&str, &str) + 'static,
+    {
         let id = self.inner.next_id.get();
         self.inner.next_id.set(id.wrapping_add(1));
-        self.inner.custom_subscribers.borrow_mut().insert(id, (topic.into(), Rc::new(callback)));
-        SubscriptionGuard { bus: self.clone(), id }
+        self.inner
+            .custom_subscribers
+            .borrow_mut()
+            .insert(id, (topic.into(), Rc::new(callback)));
+        SubscriptionGuard {
+            bus: self.clone(),
+            id,
+        }
     }
 
     pub fn publish(&self, event: CoreEvent) {
@@ -101,10 +311,16 @@ impl EventBus {
     }
 
     pub fn publish_custom(&self, topic: &str, payload: &str) {
-        let matches: Vec<_> = self.inner.custom_subscribers.borrow().iter()
+        let matches: Vec<_> = self
+            .inner
+            .custom_subscribers
+            .borrow()
+            .iter()
             .filter_map(|(id, (sub_topic, cb))| (sub_topic == topic).then(|| (*id, cb.clone())))
             .collect();
-        for (_, callback) in matches { callback(topic, payload); }
+        for (_, callback) in matches {
+            callback(topic, payload);
+        }
     }
 
     pub fn unsubscribe(&self, id: SubscriptionId) {
@@ -119,7 +335,9 @@ pub struct SubscriptionGuard {
 }
 
 impl Drop for SubscriptionGuard {
-    fn drop(&mut self) { self.bus.unsubscribe(self.id); }
+    fn drop(&mut self) {
+        self.bus.unsubscribe(self.id);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +348,13 @@ pub struct MonitorInfo {
 }
 
 impl Default for MonitorInfo {
-    fn default() -> Self { Self { logical_width: 0, logical_height: 0, scale_factor: 1.0 } }
+    fn default() -> Self {
+        Self {
+            logical_width: 0,
+            logical_height: 0,
+            scale_factor: 1.0,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -155,9 +379,15 @@ impl ModuleStorage {
         root.push("lily-dashboard/modules");
         let _ = std::fs::create_dir_all(&root);
         let path = root.join(format!("{}.json", module_id));
-        Self { inner: Rc::new(RefCell::new(ModuleStorageInner {
-            path, sensitive, debounce_ms: 900, dirty: false, pending: None,
-        })) }
+        Self {
+            inner: Rc::new(RefCell::new(ModuleStorageInner {
+                path,
+                sensitive,
+                debounce_ms: 900,
+                dirty: false,
+                pending: None,
+            })),
+        }
     }
 
     pub fn debounce(self, milliseconds: u64) -> Self {
@@ -172,7 +402,9 @@ impl ModuleStorage {
     }
 
     pub fn save<T: Serialize>(&self, value: &T) {
-        let Ok(json) = serde_json::to_vec_pretty(value) else { return; };
+        let Ok(json) = serde_json::to_vec_pretty(value) else {
+            return;
+        };
         let inner = self.inner.clone();
         {
             let mut guard = inner.borrow_mut();
@@ -183,13 +415,17 @@ impl ModuleStorage {
         gtk4::glib::timeout_add_local_once(Duration::from_millis(delay), move || {
             let (path, sensitive, json) = {
                 let mut guard = inner.borrow_mut();
-                if !guard.dirty { return; }
+                if !guard.dirty {
+                    return;
+                }
                 guard.dirty = false;
                 let json = guard.pending.take().unwrap_or_default();
                 (guard.path.clone(), guard.sensitive, json)
             };
             let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-            if std::fs::write(&tmp, &json).is_err() { return; }
+            if std::fs::write(&tmp, &json).is_err() {
+                return;
+            }
             #[cfg(unix)]
             if sensitive {
                 use std::os::unix::fs::PermissionsExt;
@@ -228,18 +464,25 @@ pub struct ModuleContext {
     pub apply_tabs: Rc<dyn Fn()>,
     pub switch_tab: Rc<dyn Fn(&str)>,
     pub events: EventBus,
+    pub search: SearchRegistry,
     pub storages: Rc<RefCell<HashMap<String, ModuleStorage>>>,
     pub play_sound: Rc<dyn Fn(&str)>,
     pub monitor: Rc<RefCell<MonitorInfo>>,
 }
 
 impl ModuleContext {
+    pub fn register_search_provider(&self, provider: SearchProvider) {
+        self.search.register(provider);
+    }
+
     pub fn storage(&self, module_id: &str) -> ModuleStorage {
         if let Some(existing) = self.storages.borrow().get(module_id) {
             return existing.clone();
         }
         let storage = ModuleStorage::new(module_id, false);
-        self.storages.borrow_mut().insert(module_id.to_string(), storage.clone());
+        self.storages
+            .borrow_mut()
+            .insert(module_id.to_string(), storage.clone());
         storage
     }
 
@@ -248,7 +491,9 @@ impl ModuleContext {
             return existing.clone();
         }
         let storage = ModuleStorage::new(module_id, true);
-        self.storages.borrow_mut().insert(module_id.to_string(), storage.clone());
+        self.storages
+            .borrow_mut()
+            .insert(module_id.to_string(), storage.clone());
         storage
     }
 
@@ -294,6 +539,7 @@ pub struct ModuleDescriptor {
     pub build_system_tab: Option<fn(&ModuleContext) -> Widget>,
     pub system_tab_title: Option<&'static str>,
     pub init: Option<fn()>,
+    pub search: Option<fn(&ModuleContext)>,
     pub shutdown: Option<fn()>,
     pub on_visibility: Option<fn(bool)>,
     pub on_drawer_state: Option<fn(bool)>,
@@ -310,6 +556,7 @@ impl Default for ModuleDescriptor {
             build_system_tab: None,
             system_tab_title: None,
             init: None,
+            search: None,
             shutdown: None,
             on_visibility: None,
             on_drawer_state: None,
@@ -559,13 +806,86 @@ pub fn load_or_create_vault_passwords() -> Result<String, String> {
 
 pub fn save_vault_passwords(content: &str) -> Result<(), String> {
     let lock = VAULT_BRIDGE.get_or_init(|| Mutex::new(None));
-    let func = lock
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|b| b.save));
+    let func = lock.lock().ok().and_then(|g| g.as_ref().map(|b| b.save));
     match func {
         Some(f) => f(content),
         None => Err("Locker module is not installed in modules/.".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_registry_routes_prefix_and_executes_result() {
+        let registry = SearchRegistry::default();
+        let executed = Rc::new(RefCell::new(None::<String>));
+        let executed_cb = executed.clone();
+        registry.register(SearchProvider::new(
+            "plans",
+            "Plans",
+            ["p", "plan:"],
+            |query| {
+                if query.eq_ignore_ascii_case("today") {
+                    vec![SearchResult::new("Today", "today").score(90)]
+                } else {
+                    Vec::new()
+                }
+            },
+            move |action_id| *executed_cb.borrow_mut() = Some(action_id.to_string()),
+        ));
+
+        let batch = registry.query("P today");
+        assert!(batch.prefix_triggered);
+        assert_eq!(batch.results.len(), 1);
+        assert_eq!(batch.results[0].result.title, "Today");
+        registry.execute(&batch.results[0]);
+        assert_eq!(executed.borrow().as_deref(), Some("today"));
+
+        assert!(registry.query("plan:today").prefix_triggered);
+    }
+
+    #[test]
+    fn search_registry_caps_and_ranks_results() {
+        let registry = SearchRegistry::default();
+        registry.register(SearchProvider::new(
+            "many",
+            "Many",
+            std::iter::empty::<String>(),
+            |_| {
+                (0..12)
+                    .map(|score| {
+                        SearchResult::new(format!("Result {}", score), score.to_string())
+                            .score(score)
+                    })
+                    .collect()
+            },
+            |_| {},
+        ));
+
+        let batch = registry.query("anything");
+        assert_eq!(batch.results.len(), 8);
+        assert_eq!(batch.results[0].result.score, 7);
+        assert!(!batch.prefix_triggered);
+    }
+
+    #[test]
+    fn prefix_only_provider_is_not_queried_globally() {
+        let registry = SearchRegistry::default();
+        registry.register(
+            SearchProvider::new(
+                "private",
+                "Private",
+                ["c"],
+                |_| vec![SearchResult::new("Secret", "secret")],
+                |_| {},
+            )
+            .global(false),
+        );
+
+        assert!(registry.query("secret").results.is_empty());
+        assert_eq!(registry.query("c secret").results.len(), 1);
     }
 }
 
@@ -690,7 +1010,9 @@ pub fn launch_color_picker_with_cb(
                 if !slurp_out.status.success() {
                     return None;
                 }
-                let geom = String::from_utf8_lossy(&slurp_out.stdout).trim().to_string();
+                let geom = String::from_utf8_lossy(&slurp_out.stdout)
+                    .trim()
+                    .to_string();
                 if geom.is_empty() {
                     return None;
                 }

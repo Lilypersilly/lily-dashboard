@@ -34,3 +34,5 @@ modules/*
 
 # Local scratch, agent rules, & release notes
 AGENTS.md
+
+.vscode/

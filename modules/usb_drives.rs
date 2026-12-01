@@ -24,9 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{
-    Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc,
+    mpsc, Mutex, OnceLock,
 };
 use std::time::Duration;
 
@@ -266,9 +265,11 @@ fn scan_usb_partitions() -> Vec<UsbPartition> {
     }
 
     out.sort_by(|a, b| {
-        b.is_mounted()
-            .cmp(&a.is_mounted())
-            .then_with(|| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase()))
+        b.is_mounted().cmp(&a.is_mounted()).then_with(|| {
+            a.display_name()
+                .to_lowercase()
+                .cmp(&b.display_name().to_lowercase())
+        })
     });
 
     out
@@ -833,9 +834,7 @@ fn build_drive_row(
     close_drawer: &Rc<dyn Fn()>,
     tx: &mpsc::Sender<UsbMsg>,
 ) -> Box {
-    let row_box = Box::builder()
-        .orientation(Orientation::Horizontal)
-        .build();
+    let row_box = Box::builder().orientation(Orientation::Horizontal).build();
 
     let is_mounted = part.is_mounted();
     let mut btn_classes = vec!["fav-item-btn".to_string()];

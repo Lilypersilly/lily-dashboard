@@ -8,9 +8,7 @@
 
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{
-    Align, Box, Button, Calendar, Entry, Label, Orientation, PolicyType, ScrolledWindow,
-};
+use gtk4::{Align, Box, Button, Calendar, Entry, Label, Orientation, PolicyType, ScrolledWindow};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -52,7 +50,12 @@ fn save_store(store: &CalendarStore) {
 }
 
 fn date_key(dt: &glib::DateTime) -> String {
-    format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day_of_month())
+    format!(
+        "{:04}-{:02}-{:02}",
+        dt.year(),
+        dt.month(),
+        dt.day_of_month()
+    )
 }
 
 fn pretty_date(dt: &glib::DateTime) -> String {
@@ -180,12 +183,7 @@ pub fn build_calendar_ui() -> Box {
                 box_r.remove(&child);
             }
 
-            let items = st_r
-                .borrow()
-                .events
-                .get(&key)
-                .cloned()
-                .unwrap_or_default();
+            let items = st_r.borrow().events.get(&key).cloned().unwrap_or_default();
 
             if items.is_empty() {
                 let empty = Label::builder()

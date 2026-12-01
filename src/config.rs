@@ -192,7 +192,11 @@ fn find_required_lua_binds_file(hypr_dir: &Path) -> Option<PathBuf> {
                 && (after_kw.starts_with('(')
                     || after_kw.starts_with(|c: char| c.is_whitespace() || c == '"' || c == '\''))
             {
-                if let Some(quote) = after_paren.chars().next().filter(|&c| c == '"' || c == '\'') {
+                if let Some(quote) = after_paren
+                    .chars()
+                    .next()
+                    .filter(|&c| c == '"' || c == '\'')
+                {
                     if let Some(end_q) = after_paren[1..].find(quote) {
                         let mod_name = after_paren[1..1 + end_q].trim();
                         let lower = mod_name.to_ascii_lowercase();
@@ -323,8 +327,16 @@ pub struct HyprlandConfig {
     pub blur_enabled: Option<bool>,
     pub blur_size: Option<i32>,
     pub blur_passes: Option<i32>,
+    pub blur_proportional: Option<bool>,
+    pub blur_shader_blend: Option<bool>,
+    pub blur_xray: Option<bool>,
+    pub blur_noise: Option<f64>,
+    pub blur_contrast: Option<f64>,
+    pub blur_brightness: Option<f64>,
     pub active_opacity: Option<f64>,
     pub inactive_opacity: Option<f64>,
+    /// Persistent per-device input overrides, keyed by Hyprland device name.
+    pub input_devices: HashMap<String, HyprInputConfig>,
     /// Hyprland active window border color style: "solid", "gradient", or "config"
     pub active_border_mode: String,
     /// Solid border color or Gradient Start ("accent", "accent2", "selection", "fg_main", "bg_pill", or "#RRGGBB")
@@ -335,6 +347,22 @@ pub struct HyprlandConfig {
     pub active_border_angle: i32,
     /// Per-monitor Hyprland scale overrides (connector name -> scale factor)
     pub monitor_scales: HashMap<String, f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct HyprInputConfig {
+    pub sensitivity: Option<f64>,
+    pub accel_profile: Option<String>,
+    pub natural_scroll: Option<bool>,
+    pub tap_to_click: Option<bool>,
+    pub disable_while_typing: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HyprInputDevice {
+    pub name: String,
+    pub is_touchpad: bool,
 }
 
 impl Default for HyprlandConfig {
@@ -353,8 +381,15 @@ impl Default for HyprlandConfig {
             blur_enabled: None,
             blur_size: None,
             blur_passes: None,
+            blur_proportional: None,
+            blur_shader_blend: None,
+            blur_xray: None,
+            blur_noise: None,
+            blur_contrast: None,
+            blur_brightness: None,
             active_opacity: None,
             inactive_opacity: None,
+            input_devices: HashMap::new(),
             active_border_mode: "solid".to_string(),
             active_border_color1: "accent".to_string(),
             active_border_color2: "accent2".to_string(),
@@ -505,7 +540,10 @@ impl Default for LayoutConfig {
             trigger_hover_open: false,
             pinned_monitor: String::new(),
             default_tab: "run".to_string(),
-            sidebar_items: DEFAULT_SIDEBAR_ITEMS.iter().map(|s| s.to_string()).collect(),
+            sidebar_items: DEFAULT_SIDEBAR_ITEMS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             collapsed_folders: Vec::new(),
             panel_width: 400,
             anim_duration_ms: 350,
@@ -1409,6 +1447,118 @@ pub fn hypr_set_keyword(key: &str, val: &str) {
     }
 }
 
+fn lua_string_literal(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    format!("\"{}\"", escaped)
+}
+
+fn hypr_device_lua_expr(device: &str, option: &str, value: &str) -> String {
+    format!(
+        "hl.device({{ name = {}, {} = {} }})",
+        lua_string_literal(device),
+        option,
+        lua_value_literal(value)
+    )
+}
+
+pub fn hypr_set_device_option(device: &str, classic_option: &str, lua_option: &str, value: &str) {
+    if is_hyprlua() {
+        run_hypr_device_command(
+            vec![
+                "eval".to_string(),
+                hypr_device_lua_expr(device, lua_option, value),
+            ],
+            format!("Hyprlua input setting for '{}'", device),
+        );
+    } else {
+        let key = format!("device[{}]:{}", device, classic_option);
+        run_hypr_device_command(
+            vec!["keyword".to_string(), key.clone(), value.to_string()],
+            format!("Hyprland input setting '{}'", key),
+        );
+    }
+}
+
+fn run_hypr_device_command(args: Vec<String>, description: String) {
+    std::thread::spawn(move || {
+        let result = Command::new("hyprctl").args(&args).output();
+        match result {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if detail.is_empty() {
+                    String::from_utf8_lossy(&output.stdout).trim().to_string()
+                } else {
+                    detail
+                };
+                eprintln!(
+                    "failed to apply {} ({}): {}",
+                    description, output.status, detail
+                );
+            }
+            Err(error) => eprintln!("failed to run hyprctl for {}: {}", description, error),
+        }
+    });
+}
+
+pub fn list_hypr_input_devices() -> Result<Vec<HyprInputDevice>, String> {
+    let output = Command::new("hyprctl")
+        .args(["devices", "-j"])
+        .output()
+        .map_err(|error| format!("failed to run hyprctl devices -j: {}", error))?;
+    if !output.status.success() {
+        return Err(format!("hyprctl devices -j exited with {}", output.status));
+    }
+    parse_hypr_input_devices(&output.stdout)
+}
+
+fn parse_hypr_input_devices(output: &[u8]) -> Result<Vec<HyprInputDevice>, String> {
+    let devices: serde_json::Value = serde_json::from_slice(output)
+        .map_err(|error| format!("could not parse hyprctl devices output: {}", error))?;
+    let mut result = Vec::new();
+    if let Some(mice) = devices.get("mice").and_then(serde_json::Value::as_array) {
+        for mouse in mice {
+            let Some(name) = mouse
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let is_touchpad = mouse
+                .get("isTouchpad")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| name.to_ascii_lowercase().contains("touchpad"));
+            result.push(HyprInputDevice {
+                name: name.to_string(),
+                is_touchpad,
+            });
+        }
+    }
+    result.sort_by(|left, right| left.name.cmp(&right.name));
+    result.dedup_by(|left, right| left.name == right.name);
+    Ok(result)
+}
+
+pub fn hypr_get_option_string(key: &str) -> Option<String> {
+    let out = Command::new("hyprctl")
+        .args(["getoption", key, "-j"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v.get("str")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 pub fn hypr_get_option_i32(key: &str) -> Option<i32> {
     let out = Command::new("hyprctl")
         .args(["getoption", key, "-j"])
@@ -1483,6 +1633,39 @@ pub fn apply_hyprland_settings(h: &HyprlandConfig) {
     if let Some(v) = h.blur_passes {
         pairs.push(("decoration:blur:passes", v.to_string()));
     }
+    if let Some(v) = h.blur_shader_blend {
+        pairs.push((
+            "render:use_shader_blur_blend",
+            if v { "true" } else { "false" }.to_string(),
+        ));
+    }
+    if let Some(v) = h.blur_proportional {
+        pairs.push((
+            "decoration:blur:proportional",
+            if v { "true" } else { "false" }.to_string(),
+        ));
+    }
+    if let Some(v) = h.blur_xray {
+        pairs.push((
+            "decoration:blur:xray",
+            if v { "true" } else { "false" }.to_string(),
+        ));
+    }
+    if let Some(v) = h.blur_noise {
+        pairs.push(("decoration:blur:noise", format!("{:.4}", v.clamp(0.0, 1.0))));
+    }
+    if let Some(v) = h.blur_contrast {
+        pairs.push((
+            "decoration:blur:contrast",
+            format!("{:.3}", v.clamp(0.0, 2.0)),
+        ));
+    }
+    if let Some(v) = h.blur_brightness {
+        pairs.push((
+            "decoration:blur:brightness",
+            format!("{:.3}", v.clamp(0.0, 2.0)),
+        ));
+    }
     if let Some(v) = h.active_opacity {
         pairs.push(("decoration:active_opacity", format!("{:.2}", v)));
     }
@@ -1533,6 +1716,37 @@ pub fn apply_hyprland_settings(h: &HyprlandConfig) {
             }
         }
     }
+
+    for (device, settings) in &h.input_devices {
+        if let Some(value) = settings.sensitivity {
+            hypr_set_device_option(
+                device,
+                "sensitivity",
+                "sensitivity",
+                &format!("{:.2}", value.clamp(-1.0, 1.0)),
+            );
+        }
+        if let Some(value) = &settings.accel_profile {
+            hypr_set_device_option(device, "accel_profile", "accel_profile", value);
+        }
+        if let Some(value) = settings.natural_scroll {
+            let value = if value { "true" } else { "false" };
+            hypr_set_device_option(device, "natural_scroll", "natural_scroll", value);
+        }
+        if let Some(value) = settings.tap_to_click {
+            let value = if value { "true" } else { "false" };
+            hypr_set_device_option(device, "tap-to-click", "tap_to_click", value);
+        }
+        if let Some(value) = settings.disable_while_typing {
+            let value = if value { "true" } else { "false" };
+            hypr_set_device_option(
+                device,
+                "disable_while_typing",
+                "disable_while_typing",
+                value,
+            );
+        }
+    }
 }
 
 /// Executes a modular power action ("shutdown", "reboot", "logout", "suspend", "lock").
@@ -1541,6 +1755,7 @@ pub fn run_power_action(action: &str) {
         "shutdown" => {
             let _ = Command::new("systemctl").arg("poweroff").spawn();
         }
+
         "reboot" => {
             let _ = Command::new("systemctl").arg("reboot").spawn();
         }
@@ -1572,6 +1787,48 @@ pub fn run_power_action(action: &str) {
     }
 }
 
+#[cfg(test)]
+mod hypr_control_tests {
+    use super::*;
+
+    #[test]
+    fn parses_pointer_devices_and_identifies_touchpads() {
+        let output = br#"{
+            "mice": [
+                {"name":"USB Mouse"},
+                {"name":"Built-in Touchpad"},
+                {"name":"USB Mouse"}
+            ]
+        }"#;
+        let devices = parse_hypr_input_devices(output).unwrap();
+        assert_eq!(
+            devices,
+            vec![
+                HyprInputDevice {
+                    name: "Built-in Touchpad".to_string(),
+                    is_touchpad: true,
+                },
+                HyprInputDevice {
+                    name: "USB Mouse".to_string(),
+                    is_touchpad: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn lua_device_setting_escapes_name_and_keeps_typed_value() {
+        assert_eq!(
+            hypr_device_lua_expr("mouse\"1", "sensitivity", "-0.5"),
+            "hl.device({ name = \"mouse\\\"1\", sensitivity = -0.5 })"
+        );
+        assert_eq!(
+            hypr_device_lua_expr("touchpad", "tap_to_click", "true"),
+            "hl.device({ name = \"touchpad\", tap_to_click = true })"
+        );
+    }
+}
+
 // ==========================================
 // BUNDLED JOSEFIN SANS (SIL OFL-1.1) & FONT DISCOVERY
 // ==========================================
@@ -1595,10 +1852,10 @@ pub fn ensure_bundled_fonts() {
     // If Josefin Sans is already installed elsewhere on the system, skip writing
     if let Ok(out) = Command::new("fc-list").args([":", "family"]).output() {
         let stdout = String::from_utf8_lossy(&out.stdout);
-        if stdout
-            .lines()
-            .any(|l| l.split(',').any(|p| p.trim().eq_ignore_ascii_case("Josefin Sans")))
-        {
+        if stdout.lines().any(|l| {
+            l.split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("Josefin Sans"))
+        }) {
             return;
         }
     }
@@ -1607,9 +1864,15 @@ pub fn ensure_bundled_fonts() {
         let _ = fs::write(dest_dir.join("JosefinSans-Regular.ttf"), JOSEFIN_REGULAR);
         let _ = fs::write(dest_dir.join("JosefinSans-Bold.ttf"), JOSEFIN_BOLD);
         let _ = fs::write(dest_dir.join("JosefinSans-Italic.ttf"), JOSEFIN_ITALIC);
-        let _ = fs::write(dest_dir.join("JosefinSans-BoldItalic.ttf"), JOSEFIN_BOLD_ITALIC);
+        let _ = fs::write(
+            dest_dir.join("JosefinSans-BoldItalic.ttf"),
+            JOSEFIN_BOLD_ITALIC,
+        );
         let _ = fs::write(dest_dir.join("OFL.txt"), JOSEFIN_OFL);
-        let _ = Command::new("fc-cache").args(["-f"]).arg(&dest_dir).status();
+        let _ = Command::new("fc-cache")
+            .args(["-f"])
+            .arg(&dest_dir)
+            .status();
     }
 }
 
@@ -1758,10 +2021,7 @@ pub fn hypr_set_monitor_scale(name: &str, scale: f64) {
 
 /// Lists connected Hyprland monitor connector names (e.g. `["DP-3", "DVI-D-1"]`).
 pub fn list_connected_monitors() -> Vec<String> {
-    list_hypr_monitors()
-        .into_iter()
-        .map(|m| m.name)
-        .collect()
+    list_hypr_monitors().into_iter().map(|m| m.name).collect()
 }
 
 // ==========================================
@@ -2151,7 +2411,11 @@ pub fn list_styles() -> Vec<StylePackageInfo> {
             if !p.is_dir() {
                 continue;
             }
-            let Some(key) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+            let Some(key) = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+            else {
                 continue;
             };
             if key.starts_with('.') {
@@ -2187,10 +2451,7 @@ pub fn list_styles() -> Vec<StylePackageInfo> {
 }
 
 pub fn list_css_themes() -> Vec<(String, String)> {
-    list_styles()
-        .into_iter()
-        .map(|s| (s.key, s.name))
-        .collect()
+    list_styles().into_iter().map(|s| (s.key, s.name)).collect()
 }
 
 pub fn create_new_style(raw_name: &str) -> Result<String, String> {

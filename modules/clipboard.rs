@@ -1,7 +1,7 @@
 // @dash-id: clipboard
 // @dash-title: Clipboard
 // @dash-lifecycle: stateless
-// @dash-hooks: init, shutdown, visibility
+// @dash-hooks: init, shutdown, visibility, search
 //! Clipboard history tab backed by background `wl-paste --watch` listeners.
 //!
 //! Tracks up to 200 text entries and 20 PNG images (15 MB cap) entirely in RAM so
@@ -23,8 +23,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{
-    Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
+    Mutex, OnceLock,
 };
 use std::time::Duration;
 
@@ -52,7 +52,10 @@ impl ClipItem {
             ClipPayload::ImagePng(bytes) => {
                 let kb = bytes.len() / 1024;
                 if kb >= 1024 {
-                    format!("󰋩 Image ({:.1} MB PNG)", bytes.len() as f64 / (1024.0 * 1024.0))
+                    format!(
+                        "󰋩 Image ({:.1} MB PNG)",
+                        bytes.len() as f64 / (1024.0 * 1024.0)
+                    )
                 } else {
                     format!("󰋩 Image ({} KB PNG)", kb.max(1))
                 }
@@ -106,8 +109,16 @@ fn encode_base64(input: &[u8]) -> String {
     let mut i = 0;
     while i < input.len() {
         let b0 = input[i] as u32;
-        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let b1 = if i + 1 < input.len() {
+            input[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < input.len() {
+            input[i + 2] as u32
+        } else {
+            0
+        };
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
         out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
@@ -311,7 +322,10 @@ fn spawn_wl_paste_watcher(mime_type: &'static str, is_image: bool) {
             return;
         };
 
-        if let Ok(mut list) = WATCHER_CHILDREN.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        if let Ok(mut list) = WATCHER_CHILDREN
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+        {
             list.push(child);
         }
 
@@ -686,10 +700,16 @@ fn build_clip_row(
     let tooltip = match &item.payload {
         ClipPayload::Text(full) => {
             let truncated: String = full.chars().take(400).collect();
-            format!("Left-click to copy | Right-click to Pin or Delete\n\n{}", truncated)
+            format!(
+                "Left-click to copy | Right-click to Pin or Delete\n\n{}",
+                truncated
+            )
         }
         ClipPayload::ImagePng(_) => {
-            format!("Left-click to copy image | Right-click to Pin or Delete\n{}", preview)
+            format!(
+                "Left-click to copy image | Right-click to Pin or Delete\n{}",
+                preview
+            )
         }
     };
 
@@ -901,6 +921,104 @@ pub fn shutdown() {
 
 pub fn set_enabled(enabled: bool) {
     set_watcher_enabled(enabled);
+}
+
+pub fn register_search(ctx: &crate::module_api::ModuleContext) {
+    ctx.register_search_provider(
+        crate::module_api::SearchProvider::new(
+            "clipboard",
+            "Clipboard",
+            ["c", "clip"],
+            |query| {
+                let query_lower = query.trim().to_lowercase();
+                if query_lower.is_empty() {
+                    return Vec::new();
+                }
+                let Some(store) = STORE.get() else {
+                    return Vec::new();
+                };
+                let items = match store.try_lock() {
+                    Ok(items) => items,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        eprintln!("[clipboard search] history is busy; query skipped");
+                        return Vec::new();
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        eprintln!("[clipboard search] clipboard history lock is poisoned");
+                        return Vec::new();
+                    }
+                };
+                let mut results: Vec<_> = items
+                    .items
+                    .iter()
+                    .filter(|item| item.matches_query(&query_lower))
+                    .map(|item| {
+                        let score = if let ClipPayload::Text(text) = &item.payload {
+                            if text.trim().eq_ignore_ascii_case(&query_lower) {
+                                1000
+                            } else if item.pinned {
+                                800
+                            } else {
+                                600
+                            }
+                        } else if item.pinned {
+                            800
+                        } else {
+                            600
+                        };
+                        crate::module_api::SearchResult::new(
+                            item.preview_text(),
+                            item.id.to_string(),
+                        )
+                        .subtitle(if item.pinned {
+                            "Pinned clipboard item"
+                        } else {
+                            "Clipboard history"
+                        })
+                        .score(score)
+                    })
+                    .collect();
+                drop(items);
+                results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+                results.truncate(8);
+                results
+            },
+            |action_id| {
+                let Ok(id) = action_id.parse::<u64>() else {
+                    eprintln!("[clipboard search] invalid clipboard result action");
+                    return;
+                };
+                let Some(store) = STORE.get() else {
+                    eprintln!("[clipboard search] history is still loading");
+                    return;
+                };
+                let payload = match store.try_lock() {
+                    Ok(items) => items
+                        .items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .map(|item| item.payload.clone()),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        eprintln!("[clipboard search] history is busy; result cannot be copied");
+                        None
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        eprintln!("[clipboard search] clipboard history lock is poisoned");
+                        None
+                    }
+                };
+                if let Some(payload) = payload {
+                    copy_payload_to_clipboard(payload);
+                } else {
+                    eprintln!("[clipboard search] clipboard result is no longer available");
+                }
+            },
+        )
+        .global(false),
+    );
+    std::thread::spawn(|| {
+        let _ = store();
+    });
 }
 
 pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::ModuleHandle {

@@ -31,7 +31,6 @@ pub(super) struct AudioSnapshot {
     streams: Vec<AudioStream>,
 }
 
-
 pub(super) fn parse_pactl_volume(val: &Value) -> f64 {
     let Some(vol_obj) = val.get("volume").and_then(|v| v.as_object()) else {
         return 0.0;
@@ -70,7 +69,10 @@ pub(super) fn fetch_audio_snapshot() -> AudioSnapshot {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
 
-    if let Ok(out) = Command::new("pactl").args(["-f", "json", "list", "sinks"]).output() {
+    if let Ok(out) = Command::new("pactl")
+        .args(["-f", "json", "list", "sinks"])
+        .output()
+    {
         if let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&out.stdout) {
             for item in arr {
                 let name = item
@@ -101,7 +103,10 @@ pub(super) fn fetch_audio_snapshot() -> AudioSnapshot {
         }
     }
 
-    if let Ok(out) = Command::new("pactl").args(["-f", "json", "list", "sources"]).output() {
+    if let Ok(out) = Command::new("pactl")
+        .args(["-f", "json", "list", "sources"])
+        .output()
+    {
         if let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&out.stdout) {
             for item in arr {
                 let name = item
@@ -167,7 +172,6 @@ pub(super) fn fetch_audio_snapshot() -> AudioSnapshot {
 
     snap
 }
-
 
 pub(super) fn render_sound_page(
     container: &Box,
@@ -262,10 +266,7 @@ pub(super) fn render_sound_page(
             if sink.is_default {
                 classes.push("pinned".to_string());
             }
-            let btn = Button::builder()
-                .css_classes(classes)
-                .hexpand(true)
-                .build();
+            let btn = Button::builder().css_classes(classes).hexpand(true).build();
             let row = Box::builder()
                 .orientation(Orientation::Horizontal)
                 .spacing(8)
@@ -439,7 +440,8 @@ pub(super) fn render_sound_page(
                 .orientation(Orientation::Horizontal)
                 .spacing(6)
                 .build();
-            let label_txt = if stream.media_name.is_empty() || stream.media_name == stream.app_name {
+            let label_txt = if stream.media_name.is_empty() || stream.media_name == stream.app_name
+            {
                 stream.app_name.clone()
             } else {
                 format!("{} - {}", stream.app_name, stream.media_name)
@@ -497,4 +499,3 @@ pub(super) fn render_sound_page(
         }
     }
 }
-

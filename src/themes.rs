@@ -293,7 +293,9 @@ impl ThemeDefinition {
 }
 
 pub fn user_themes_dir() -> PathBuf {
-    let dir = glib::user_config_dir().join("lily-dashboard").join("themes");
+    let dir = glib::user_config_dir()
+        .join("lily-dashboard")
+        .join("themes");
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -333,7 +335,10 @@ fn parse_legacy_conf(path: &Path) -> Option<ThemeDefinition> {
     }
     let key = path.file_stem()?.to_string_lossy().to_string();
     let name = map.get("name").cloned().unwrap_or_else(|| key.clone());
-    let mode = map.get("mode").cloned().unwrap_or_else(|| "dark".to_string());
+    let mode = map
+        .get("mode")
+        .cloned()
+        .unwrap_or_else(|| "dark".to_string());
     let folder = map
         .get("folder_color")
         .cloned()
@@ -408,7 +413,9 @@ pub fn list_all_themes() -> Vec<ThemeDefinition> {
     }
 
     // 2. Legacy theme-switch palettes
-    let legacy_dir = glib::user_config_dir().join("theme-switch").join("palettes");
+    let legacy_dir = glib::user_config_dir()
+        .join("theme-switch")
+        .join("palettes");
     if let Ok(rd) = fs::read_dir(&legacy_dir) {
         for entry in rd.flatten() {
             let p = entry.path();
@@ -658,7 +665,11 @@ widgetStyle=Breeze
 /// `GtkIconTheme` mmaps `icon-theme.cache`) never observe a half-written directory or
 /// truncated cache file.
 fn apply_papirus_folder_color(is_light: bool, folder_color: &str) -> String {
-    let base_theme = if is_light { "Papirus-Light" } else { "Papirus-Dark" };
+    let base_theme = if is_light {
+        "Papirus-Light"
+    } else {
+        "Papirus-Dark"
+    };
     let sys_papirus = PathBuf::from("/usr/share/icons/Papirus");
     if !sys_papirus.is_dir() {
         return base_theme.to_string();
@@ -813,16 +824,26 @@ pub fn apply_global(d: &ThemeDefinition) -> String {
         "Papirus-Dark".to_string()
     };
     let gtk_dark = if is_light { "0" } else { "1" };
-    let gtk_theme = if is_light { "adw-gtk3" } else { "adw-gtk3-dark" };
-    let g_scheme = if is_light { "prefer-light" } else { "prefer-dark" };
+    let gtk_theme = if is_light {
+        "adw-gtk3"
+    } else {
+        "adw-gtk3-dark"
+    };
+    let g_scheme = if is_light {
+        "prefer-light"
+    } else {
+        "prefer-dark"
+    };
     let sel_fg = &d.fg_on_contrast;
 
     let default_term = ThemeDefinition::default().terminal;
     let tc = |idx: usize| -> &str {
-        d.terminal
-            .get(idx)
-            .map(|s| s.as_str())
-            .unwrap_or_else(|| default_term.get(idx).map(|s| s.as_str()).unwrap_or("cdd6f4"))
+        d.terminal.get(idx).map(|s| s.as_str()).unwrap_or_else(|| {
+            default_term
+                .get(idx)
+                .map(|s| s.as_str())
+                .unwrap_or("cdd6f4")
+        })
     };
 
     let proc_running = |name: &str| -> bool {
@@ -1155,8 +1176,16 @@ textview {{ padding: 16px; }}
             let _ = fs::write(dir.join("gtk.css"), &gtk_css);
             let s_ini = dir.join("settings.ini");
             if let Ok(mut ini) = fs::read_to_string(&s_ini) {
-                ini = replace_line_prefix(&ini, "gtk-theme-name=", &format!("gtk-theme-name={}", gtk_theme));
-                ini = replace_line_prefix(&ini, "gtk-icon-theme-name=", &format!("gtk-icon-theme-name={}", icon_theme));
+                ini = replace_line_prefix(
+                    &ini,
+                    "gtk-theme-name=",
+                    &format!("gtk-theme-name={}", gtk_theme),
+                );
+                ini = replace_line_prefix(
+                    &ini,
+                    "gtk-icon-theme-name=",
+                    &format!("gtk-icon-theme-name={}", icon_theme),
+                );
                 ini = replace_line_prefix(
                     &ini,
                     "gtk-application-prefer-dark-theme=",
@@ -1173,15 +1202,29 @@ textview {{ padding: 16px; }}
         }
 
         let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.desktop.interface", "color-scheme", g_scheme])
+            .args([
+                "set",
+                "org.gnome.desktop.interface",
+                "color-scheme",
+                g_scheme,
+            ])
             .status();
         let _ = Command::new("gsettings")
             .args(["set", "org.gnome.desktop.interface", "gtk-theme", gtk_theme])
             .status();
         let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.desktop.interface", "icon-theme", &icon_theme])
+            .args([
+                "set",
+                "org.gnome.desktop.interface",
+                "icon-theme",
+                &icon_theme,
+            ])
             .status();
-        let portal_scheme = if is_light { "'prefer-light'" } else { "'prefer-dark'" };
+        let portal_scheme = if is_light {
+            "'prefer-light'"
+        } else {
+            "'prefer-dark'"
+        };
         let _ = Command::new("dconf")
             .args(["write", "/org/x/apps/portal/color-scheme", portal_scheme])
             .status();
@@ -1244,7 +1287,11 @@ textview {{ padding: 16px; }}
 
                 let qt_conf_p = qt_base.join(qt_conf_name);
                 if let Ok(mut qt) = fs::read_to_string(&qt_conf_p) {
-                    qt = replace_line_prefix(&qt, "icon_theme=", &format!("icon_theme={}", icon_theme));
+                    qt = replace_line_prefix(
+                        &qt,
+                        "icon_theme=",
+                        &format!("icon_theme={}", icon_theme),
+                    );
                     qt = replace_line_prefix(
                         &qt,
                         "color_scheme_path=",
@@ -1761,7 +1808,11 @@ pub fn extract_theme_from_pixels(
         Some((sh, ss)) if sec_w >= best_w * 0.18 && !is_monochrome => (sh, ss),
         _ => (
             (primary_hue + 32.0).rem_euclid(360.0),
-            if is_monochrome { 0.12 } else { (primary_sat * 0.88).clamp(0.38, 0.78) },
+            if is_monochrome {
+                0.12
+            } else {
+                (primary_sat * 0.88).clamp(0.38, 0.78)
+            },
         ),
     };
 

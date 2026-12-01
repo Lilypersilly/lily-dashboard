@@ -25,9 +25,8 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{
-    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
-    mpsc,
+    mpsc, Arc, Condvar, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,7 +39,11 @@ fn log_msg(msg: &str) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(APP_LOG_FILE) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(APP_LOG_FILE)
+    {
         let _ = writeln!(f, "[{}] {}", ts, msg);
     }
 }
@@ -460,14 +463,20 @@ impl MusicStatsData {
 
     fn record_song(&mut self, mut track: TrackItem) {
         track.kind = MediaKind::Song;
-        let entry = self.song_plays.entry(track.id.clone()).or_insert((0, track.clone()));
+        let entry = self
+            .song_plays
+            .entry(track.id.clone())
+            .or_insert((0, track.clone()));
         entry.0 += 1;
         entry.1 = track;
         self.save();
     }
 
     fn record_playlist(&mut self, pl: PlaylistItem) {
-        let entry = self.playlist_plays.entry(pl.url.clone()).or_insert((0, pl.clone()));
+        let entry = self
+            .playlist_plays
+            .entry(pl.url.clone())
+            .or_insert((0, pl.clone()));
         entry.0 += 1;
         entry.1 = pl;
         self.save();
@@ -502,10 +511,21 @@ enum PlaylistQueueMode {
 
 enum WorkerMsg {
     PlaylistsLoaded(Result<(String, Vec<PlaylistItem>), String>),
-    TrackStreamStart { gen_id: u64, title: String },
-    TrackStreamItem { gen_id: u64, track: TrackItem },
-    TrackStreamDone { gen_id: u64 },
-    TrackStreamError { gen_id: u64, error: String },
+    TrackStreamStart {
+        gen_id: u64,
+        title: String,
+    },
+    TrackStreamItem {
+        gen_id: u64,
+        track: TrackItem,
+    },
+    TrackStreamDone {
+        gen_id: u64,
+    },
+    TrackStreamError {
+        gen_id: u64,
+        error: String,
+    },
     PlaylistQueued {
         mode: PlaylistQueueMode,
         tracks: Vec<TrackItem>,
@@ -542,7 +562,11 @@ fn find_ytmusicapi_python() -> Option<String> {
             let mut candidates: Vec<String> = Vec::new();
 
             for bin_name in ["ytm", "ytm-player"] {
-                if let Ok(out) = Command::new("which").env("PATH", &path_env).arg(bin_name).output() {
+                if let Ok(out) = Command::new("which")
+                    .env("PATH", &path_env)
+                    .arg(bin_name)
+                    .output()
+                {
                     if out.status.success() {
                         let bin_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
                         if let Ok(file) = std::fs::File::open(&bin_path) {
@@ -633,14 +657,18 @@ fn resolve_track_stream(track: &TrackItem, wait_for_available: bool) -> Result<S
         if wait_for_available {
             let wait_secs = (avail_at - now_unix_secs()).max(0.0);
             if wait_secs > 0.0 {
-                log_msg(&format!("Waiting {:.1}s for available_at on cached {}", wait_secs, track.id));
+                log_msg(&format!(
+                    "Waiting {:.1}s for available_at on cached {}",
+                    wait_secs, track.id
+                ));
                 std::thread::sleep(Duration::from_secs_f64(wait_secs));
             }
         }
         return Ok(cached_url);
     }
 
-    let python = find_ytmusicapi_python().ok_or_else(|| "Python with ytmusicapi not found".to_string())?;
+    let python =
+        find_ytmusicapi_python().ok_or_else(|| "Python with ytmusicapi not found".to_string())?;
     let auth_path = find_ytm_auth_file().unwrap_or_default();
     let wait_flag = if wait_for_available { "1" } else { "0" };
 
@@ -663,8 +691,16 @@ fn resolve_track_stream(track: &TrackItem, wait_for_available: bool) -> Result<S
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines().rev() {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let avail_at = val.get("available_at").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let url = val
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let avail_at = val
+                    .get("available_at")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
                 if url.starts_with("http") {
                     if let Ok(mut cache) = get_stream_cache().lock() {
                         cache.insert(track.id.clone(), (url.clone(), avail_at, Instant::now()));
@@ -681,7 +717,10 @@ fn resolve_track_stream(track: &TrackItem, wait_for_available: bool) -> Result<S
         .rfind(|l| !l.trim().is_empty())
         .unwrap_or("Stream unavailable")
         .to_string();
-    log_msg(&format!("resolve_track_stream failed for {} ('{}'): {}", track.id, track.title, err));
+    log_msg(&format!(
+        "resolve_track_stream failed for {} ('{}'): {}",
+        track.id, track.title, err
+    ));
     Err(err)
 }
 
@@ -868,7 +907,11 @@ fn decode_and_crop_bytes(path: &std::path::Path) -> Option<(glib::Bytes, bool, u
     let side = w.min(h);
     let square = pixbuf.new_subpixbuf((w - side) / 2, (h - side) / 2, side, side);
     let scaled = square.scale_simple(36, 36, InterpType::Bilinear)?;
-    Some((scaled.read_pixel_bytes(), scaled.has_alpha(), scaled.rowstride() as usize))
+    Some((
+        scaled.read_pixel_bytes(),
+        scaled.has_alpha(),
+        scaled.rowstride() as usize,
+    ))
 }
 
 fn build_album_art_widget(_key: &str, thumb_url: &str) -> Box {
@@ -885,7 +928,11 @@ fn build_album_art_widget(_key: &str, thumb_url: &str) -> Box {
         return frame;
     }
 
-    let img = Image::builder().pixel_size(36).width_request(36).height_request(36).build();
+    let img = Image::builder()
+        .pixel_size(36)
+        .width_request(36)
+        .height_request(36)
+        .build();
     frame.append(&img);
 
     let url_owned = thumb_url.to_string();
@@ -1067,7 +1114,10 @@ impl PlayerState {
             self.has_playback_started = false;
             self.reported_load_failure = false;
 
-            let clean_artist = track.uploader.strip_suffix(" - Topic").unwrap_or(&track.uploader);
+            let clean_artist = track
+                .uploader
+                .strip_suffix(" - Topic")
+                .unwrap_or(&track.uploader);
             let cover_url = if !track.thumb_url.is_empty() {
                 track.thumb_url.clone()
             } else {
@@ -1109,7 +1159,10 @@ impl PlayerState {
         // If already cached and available_at has passed, load immediately in 0.00s!
         if let Some((cached_url, avail_at)) = get_cached_stream_entry(&track.id) {
             if avail_at <= now_unix_secs() + 0.05 {
-                log_msg(&format!("play_track (instant cached): id={} title='{}'", track.id, track.title));
+                log_msg(&format!(
+                    "play_track (instant cached): id={} title='{}'",
+                    track.id, track.title
+                ));
                 self.send_mpv_load(&track, &cached_url);
                 self.trigger_prefetch();
                 return;
@@ -1124,7 +1177,10 @@ impl PlayerState {
 
         self.is_resolving = true;
         self.started_at = Instant::now();
-        log_msg(&format!("play_track (resolving): id={} title='{}'", track.id, track.title));
+        log_msg(&format!(
+            "play_track (resolving): id={} title='{}'",
+            track.id, track.title
+        ));
 
         let tx = self.worker_tx.clone();
         let track_bg = track.clone();
@@ -1155,41 +1211,44 @@ impl PlayerState {
     }
 
     fn query_progress(&mut self) -> Option<(f64, f64)> {
-    if self.is_resolving {
-        return None;
-    }
-    let track = self.current_track.clone()?;
-    let pos = query_mpv_f64("time-pos")?;
-    let dur = query_mpv_f64("duration")?;
-    if dur > 0.0 {
-        self.has_playback_started = true;
-        let pos_clamped = pos.max(0.0);
-
-        // Only push metadata to MPRIS once per track when real duration is known
-        if !self.mpris_duration_synced {
-            self.mpris_duration_synced = true;
-            if let Some(ref mut mpris) = self.mpris {
-                let clean_artist = track.uploader.strip_suffix(" - Topic").unwrap_or(&track.uploader);
-                let cover_url = if !track.thumb_url.is_empty() {
-                    track.thumb_url.clone()
-                } else {
-                    format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id)
-                };
-                let _ = mpris.set_metadata(MediaMetadata {
-                    title: Some(&track.title),
-                    artist: Some(clean_artist),
-                    album: Some("YouTube Music"),
-                    cover_url: Some(&cover_url),
-                    duration: Some(Duration::from_secs_f64(dur)),
-                });
-            }
+        if self.is_resolving {
+            return None;
         }
+        let track = self.current_track.clone()?;
+        let pos = query_mpv_f64("time-pos")?;
+        let dur = query_mpv_f64("duration")?;
+        if dur > 0.0 {
+            self.has_playback_started = true;
+            let pos_clamped = pos.max(0.0);
 
-        Some((pos_clamped, dur))
-    } else {
-        None
+            // Only push metadata to MPRIS once per track when real duration is known
+            if !self.mpris_duration_synced {
+                self.mpris_duration_synced = true;
+                if let Some(ref mut mpris) = self.mpris {
+                    let clean_artist = track
+                        .uploader
+                        .strip_suffix(" - Topic")
+                        .unwrap_or(&track.uploader);
+                    let cover_url = if !track.thumb_url.is_empty() {
+                        track.thumb_url.clone()
+                    } else {
+                        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id)
+                    };
+                    let _ = mpris.set_metadata(MediaMetadata {
+                        title: Some(&track.title),
+                        artist: Some(clean_artist),
+                        album: Some("YouTube Music"),
+                        cover_url: Some(&cover_url),
+                        duration: Some(Duration::from_secs_f64(dur)),
+                    });
+                }
+            }
+
+            Some((pos_clamped, dur))
+        } else {
+            None
+        }
     }
-}
 
     fn seek_to(&mut self, seconds: f64) {
         if self.current_track.is_none() || self.is_resolving {
@@ -1197,7 +1256,10 @@ impl PlayerState {
         }
         if let Ok(mut stream) = UnixStream::connect(MPV_SOCKET) {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(30)));
-            let cmd = format!("{{\"command\": [\"seek\", {:.2}, \"absolute\"]}}\n", seconds.max(0.0));
+            let cmd = format!(
+                "{{\"command\": [\"seek\", {:.2}, \"absolute\"]}}\n",
+                seconds.max(0.0)
+            );
             let _ = stream.write_all(cmd.as_bytes());
         }
         if let Some(ref mut mpris) = self.mpris {
@@ -1214,7 +1276,10 @@ impl PlayerState {
     fn set_volume(&self, volume: f64) {
         if let Ok(mut stream) = UnixStream::connect(MPV_SOCKET) {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(30)));
-            let cmd = format!("{{\"command\": [\"set_property\", \"volume\", {:.0}]}}\n", volume.clamp(0.0, 100.0));
+            let cmd = format!(
+                "{{\"command\": [\"set_property\", \"volume\", {:.0}]}}\n",
+                volume.clamp(0.0, 100.0)
+            );
             let _ = stream.write_all(cmd.as_bytes());
         }
     }
@@ -1282,9 +1347,8 @@ impl PlayerState {
                 if e_len == 0 {
                     self.queue.extend(tracks);
                 } else {
-                    let jitter = || -> f64 {
-                        ((random_usize() % 1001) as f64 / 1000.0 - 0.5) * 0.40
-                    };
+                    let jitter =
+                        || -> f64 { ((random_usize() % 1001) as f64 / 1000.0 - 0.5) * 0.40 };
                     let mut keyed: Vec<(f64, TrackItem)> = Vec::with_capacity(e_len + n_len);
                     for (j, t) in existing.into_iter().enumerate() {
                         let pos = (j as f64 + 0.5 + jitter()) / (e_len as f64);
@@ -1331,9 +1395,14 @@ impl PlayerState {
         }
         if query_mpv_bool("idle-active").unwrap_or(false) {
             if self.has_playback_started {
-                log_msg(&format!("Track '{}' finished; advancing to next", cur.title));
+                log_msg(&format!(
+                    "Track '{}' finished; advancing to next",
+                    cur.title
+                ));
                 return Ok(self.play_next());
-            } else if !self.reported_load_failure && self.started_at.elapsed() >= Duration::from_secs(3) {
+            } else if !self.reported_load_failure
+                && self.started_at.elapsed() >= Duration::from_secs(3)
+            {
                 invalidate_cached_stream(&cur.id);
                 if self.retry_count < 1 {
                     self.retry_count += 1;
@@ -1471,7 +1540,12 @@ fn shuffle_tracks(tracks: &mut [TrackItem]) {
     }
     for i in (1..len).rev() {
         let b = i * 4;
-        let rnd = u32::from_le_bytes([rand_bytes[b], rand_bytes[b + 1], rand_bytes[b + 2], rand_bytes[b + 3]]) as usize;
+        let rnd = u32::from_le_bytes([
+            rand_bytes[b],
+            rand_bytes[b + 1],
+            rand_bytes[b + 2],
+            rand_bytes[b + 3],
+        ]) as usize;
         tracks.swap(i, rnd % (i + 1));
     }
 }
@@ -1496,8 +1570,9 @@ fn fallback_playlist_thumb(playlist_url: &str, current_thumb: &str) -> String {
 fn fetch_user_playlists() -> Result<(String, Vec<PlaylistItem>), String> {
     let python = find_ytmusicapi_python()
         .ok_or_else(|| "Python with ytmusicapi not found (is ytm-player installed?)".to_string())?;
-    let auth_path = find_ytm_auth_file()
-        .ok_or_else(|| "No auth.json found in ~/.config/ytm-player/ (run 'ytm setup')".to_string())?;
+    let auth_path = find_ytm_auth_file().ok_or_else(|| {
+        "No auth.json found in ~/.config/ytm-player/ (run 'ytm setup')".to_string()
+    })?;
 
     let output = Command::new(&python)
         .env("PATH", augmented_path_env())
@@ -1525,7 +1600,10 @@ fn fetch_user_playlists() -> Result<(String, Vec<PlaylistItem>), String> {
         }
     }
 
-    log_msg(&format!("Loaded {} playlists via ytmusicapi", playlists.len()));
+    log_msg(&format!(
+        "Loaded {} playlists via ytmusicapi",
+        playlists.len()
+    ));
     if playlists.is_empty() {
         return Err("ytmusicapi returned no playlists.".to_string());
     }
@@ -1541,14 +1619,21 @@ fn music_cache_dir() -> std::path::PathBuf {
 }
 
 fn playlist_cache_path(url: &str) -> std::path::PathBuf {
-    let safe_name: String = url.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+    let safe_name: String = url
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
     music_cache_dir().join(format!("{}.json", safe_name))
 }
 
 fn load_cached_tracks(url: &str) -> Option<Vec<TrackItem>> {
     let data = std::fs::read_to_string(playlist_cache_path(url)).ok()?;
     let tracks: Vec<TrackItem> = serde_json::from_str(&data).ok()?;
-    if tracks.is_empty() { None } else { Some(tracks) }
+    if tracks.is_empty() {
+        None
+    } else {
+        Some(tracks)
+    }
 }
 
 fn save_cached_tracks(url: &str, tracks: &[TrackItem]) {
@@ -1568,11 +1653,19 @@ fn run_ytmusic_tracks(
     active_gen: &Arc<AtomicU64>,
     tx: &mpsc::Sender<WorkerMsg>,
 ) -> Result<usize, String> {
-    let python = find_ytmusicapi_python().ok_or_else(|| "Python with ytmusicapi not found".to_string())?;
+    let python =
+        find_ytmusicapi_python().ok_or_else(|| "Python with ytmusicapi not found".to_string())?;
 
     let mut child = Command::new(&python)
         .env("PATH", augmented_path_env())
-        .args(["-c", YTM_BRIDGE_PY, mode, auth_path, target, &limit.to_string()])
+        .args([
+            "-c",
+            YTM_BRIDGE_PY,
+            mode,
+            auth_path,
+            target,
+            &limit.to_string(),
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1594,13 +1687,19 @@ fn run_ytmusic_tracks(
         }
     }
 
-    let status = child.wait().map_err(|e| format!("ytmusicapi wait error: {}", e))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("ytmusicapi wait error: {}", e))?;
     if !status.success() && count == 0 {
         let mut err_msg = String::from("ytmusicapi request failed");
         if let Some(mut stderr) = child.stderr.take() {
             let mut buf = String::new();
             let _ = stderr.read_to_string(&mut buf);
-            log_msg(&format!("run_ytmusic_tracks stderr ({}): {}", target, buf.trim()));
+            log_msg(&format!(
+                "run_ytmusic_tracks stderr ({}): {}",
+                target,
+                buf.trim()
+            ));
             if let Some(last) = buf.lines().rfind(|l| !l.trim().is_empty()) {
                 err_msg = last.to_string();
             }
@@ -1628,7 +1727,15 @@ fn stream_ytm_tracks(
         .unwrap_or_default();
 
     if is_search {
-        match run_ytmusic_tracks(&auth_owned, "search", &query_or_url, search_limit.max(1), gen_id, &active_gen, &tx) {
+        match run_ytmusic_tracks(
+            &auth_owned,
+            "search",
+            &query_or_url,
+            search_limit.max(1),
+            gen_id,
+            &active_gen,
+            &tx,
+        ) {
             Ok(_) => {
                 if active_gen.load(Ordering::Relaxed) == gen_id {
                     let _ = tx.send(WorkerMsg::TrackStreamDone { gen_id });
@@ -1649,16 +1756,30 @@ fn stream_ytm_tracks(
             if active_gen.load(Ordering::Relaxed) != gen_id {
                 return;
             }
-            let _ = tx.send(WorkerMsg::TrackStreamItem { gen_id, track: track.clone() });
+            let _ = tx.send(WorkerMsg::TrackStreamItem {
+                gen_id,
+                track: track.clone(),
+            });
         }
 
         let (delta_tx, delta_rx) = mpsc::channel::<WorkerMsg>();
-        let _ = run_ytmusic_tracks(&auth_owned, "tracks", &query_or_url, 25, gen_id, &active_gen, &delta_tx);
+        let _ = run_ytmusic_tracks(
+            &auth_owned,
+            "tracks",
+            &query_or_url,
+            25,
+            gen_id,
+            &active_gen,
+            &delta_tx,
+        );
 
         let mut new_tracks = Vec::new();
         while let Ok(WorkerMsg::TrackStreamItem { track, .. }) = delta_rx.try_recv() {
             if known_ids.insert(track.id.clone()) {
-                let _ = tx.send(WorkerMsg::TrackStreamItem { gen_id, track: track.clone() });
+                let _ = tx.send(WorkerMsg::TrackStreamItem {
+                    gen_id,
+                    track: track.clone(),
+                });
                 new_tracks.push(track);
             }
         }
@@ -1674,7 +1795,15 @@ fn stream_ytm_tracks(
     }
 
     let (spy_tx, spy_rx) = mpsc::channel::<WorkerMsg>();
-    let res = run_ytmusic_tracks(&auth_owned, "tracks", &query_or_url, 0, gen_id, &active_gen, &spy_tx);
+    let res = run_ytmusic_tracks(
+        &auth_owned,
+        "tracks",
+        &query_or_url,
+        0,
+        gen_id,
+        &active_gen,
+        &spy_tx,
+    );
 
     let mut collected = Vec::new();
     while let Ok(msg) = spy_rx.try_recv() {
@@ -1700,7 +1829,11 @@ fn stream_ytm_tracks(
 }
 
 pub fn build_music_ui() -> Box {
-    let root = Box::builder().orientation(Orientation::Vertical).hexpand(true).vexpand(true).build();
+    let root = Box::builder()
+        .orientation(Orientation::Vertical)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
     let view_stack = Stack::new();
     view_stack.set_hhomogeneous(false);
     view_stack.set_hexpand(true);
@@ -1751,7 +1884,10 @@ pub fn build_music_ui() -> Box {
         music_page.append(&warn_card);
     }
 
-    let top_nav_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
+    let top_nav_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
     let home_nav_btn = Button::builder()
         .label("Home")
         .css_classes(vec!["plan-fmt-btn".to_string(), "active".to_string()])
@@ -1776,21 +1912,37 @@ pub fn build_music_ui() -> Box {
     nav_stack.set_vexpand(true);
 
     // PAGE 0: HOME
-    let home_screen = Box::builder().orientation(Orientation::Vertical).spacing(6).hexpand(true).vexpand(true).build();
+    let home_screen = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
     let home_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
         .vexpand(true)
         .hexpand(true)
         .build();
-    let home_content_box = Box::builder().orientation(Orientation::Vertical).spacing(6).build();
+    let home_content_box = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .build();
     home_scroll.set_child(Some(&home_content_box));
     crate::module_api::attach_viewport_culler(&home_scroll, &home_content_box);
     home_screen.append(&home_scroll);
 
     // PAGE A: PLAYLISTS
-    let playlists_screen = Box::builder().orientation(Orientation::Vertical).spacing(6).hexpand(true).vexpand(true).build();
-    let pl_header_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
+    let playlists_screen = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let pl_header_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
     let pl_header_lbl = Label::builder()
         .label("YOUR PLAYLISTS")
         .halign(Align::Start)
@@ -1799,7 +1951,10 @@ pub fn build_music_ui() -> Box {
         .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(vec!["fav-group-header".to_string()])
         .build();
-    let reload_pl_btn = Button::builder().label("Reload").css_classes(vec!["plan-close-btn".to_string()]).build();
+    let reload_pl_btn = Button::builder()
+        .label("Reload")
+        .css_classes(vec!["plan-close-btn".to_string()])
+        .build();
     pl_header_row.append(&pl_header_lbl);
     pl_header_row.append(&reload_pl_btn);
 
@@ -1809,16 +1964,30 @@ pub fn build_music_ui() -> Box {
         .vexpand(true)
         .hexpand(true)
         .build();
-    let playlists_box = Box::builder().orientation(Orientation::Vertical).spacing(6).build();
+    let playlists_box = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .build();
     pl_scroll.set_child(Some(&playlists_box));
     crate::module_api::attach_viewport_culler(&pl_scroll, &playlists_box);
     playlists_screen.append(&pl_header_row);
     playlists_screen.append(&pl_scroll);
 
     // PAGE B: TRACKS
-    let tracks_screen = Box::builder().orientation(Orientation::Vertical).spacing(6).hexpand(true).vexpand(true).build();
-    let tr_top_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
-    let back_to_pl_btn = Button::builder().label("<- Back").css_classes(vec!["plan-close-btn".to_string()]).build();
+    let tracks_screen = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let tr_top_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let back_to_pl_btn = Button::builder()
+        .label("<- Back")
+        .css_classes(vec!["plan-close-btn".to_string()])
+        .build();
     let shuffle_btn = Button::builder()
         .label("Shuffle Play")
         .css_classes(vec!["plan-fmt-btn".to_string(), "active".to_string()])
@@ -1843,16 +2012,29 @@ pub fn build_music_ui() -> Box {
         .tooltip_text("Double-click to change max search results count")
         .build();
 
-    let limit_edit_row = Box::builder().orientation(Orientation::Horizontal).spacing(4).visible(false).build();
-    let limit_lbl = Label::builder().label("Max:").css_classes(vec!["fav-score-badge".to_string()]).build();
+    let limit_edit_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(4)
+        .visible(false)
+        .build();
+    let limit_lbl = Label::builder()
+        .label("Max:")
+        .css_classes(vec!["fav-score-badge".to_string()])
+        .build();
     let limit_entry = Entry::builder()
         .text("25")
         .width_chars(5)
         .css_classes(vec!["fav-search".to_string()])
         .hexpand(true)
         .build();
-    let limit_save_btn = Button::builder().label("Save").css_classes(vec!["plan-close-btn".to_string()]).build();
-    let limit_cancel_btn = Button::builder().label("×").css_classes(vec!["plan-line-del-btn".to_string()]).build();
+    let limit_save_btn = Button::builder()
+        .label("Save")
+        .css_classes(vec!["plan-close-btn".to_string()])
+        .build();
+    let limit_cancel_btn = Button::builder()
+        .label("×")
+        .css_classes(vec!["plan-line-del-btn".to_string()])
+        .build();
     limit_edit_row.append(&limit_lbl);
     limit_edit_row.append(&limit_entry);
     limit_edit_row.append(&limit_save_btn);
@@ -1864,7 +2046,10 @@ pub fn build_music_ui() -> Box {
         .vexpand(true)
         .hexpand(true)
         .build();
-    let track_list_box = Box::builder().orientation(Orientation::Vertical).spacing(6).build();
+    let track_list_box = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .build();
     tr_scroll.set_child(Some(&track_list_box));
     crate::module_api::attach_viewport_culler(&tr_scroll, &track_list_box);
     tracks_screen.append(&tr_top_row);
@@ -1873,9 +2058,20 @@ pub fn build_music_ui() -> Box {
     tracks_screen.append(&tr_scroll);
 
     // PAGE C: QUEUE
-    let queue_screen = Box::builder().orientation(Orientation::Vertical).spacing(6).hexpand(true).vexpand(true).build();
-    let q_top_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
-    let back_from_q_btn = Button::builder().label("<- Back").css_classes(vec!["plan-close-btn".to_string()]).build();
+    let queue_screen = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let q_top_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let back_from_q_btn = Button::builder()
+        .label("<- Back")
+        .css_classes(vec!["plan-close-btn".to_string()])
+        .build();
     let q_title_lbl = Label::builder()
         .label("ACTIVE QUEUE")
         .halign(Align::Start)
@@ -1899,7 +2095,10 @@ pub fn build_music_ui() -> Box {
         .vexpand(true)
         .hexpand(true)
         .build();
-    let queue_list_box = Box::builder().orientation(Orientation::Vertical).spacing(6).build();
+    let queue_list_box = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .build();
     q_scroll.set_child(Some(&queue_list_box));
     crate::module_api::attach_viewport_culler(&q_scroll, &queue_list_box);
     queue_screen.append(&q_top_row);
@@ -1916,7 +2115,10 @@ pub fn build_music_ui() -> Box {
         .spacing(4)
         .css_classes(vec!["plan-composer-dock".to_string()])
         .build();
-    let np_header_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
+    let np_header_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
     let now_playing_lbl = Label::builder()
         .label("Not Playing")
         .halign(Align::Start)
@@ -1982,7 +2184,10 @@ pub fn build_music_ui() -> Box {
         });
     }
 
-    let meta_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
+    let meta_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
     let now_artist_lbl = Label::builder()
         .label("Right-click any song")
         .halign(Align::Start)
@@ -2004,16 +2209,37 @@ pub fn build_music_ui() -> Box {
     seek_scale.set_hexpand(true);
     seek_scale.set_css_classes(&["music-seek"]);
 
-    let controls_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
-    let prev_btn = Button::builder().label("󰒮").css_classes(vec!["plan-fmt-btn".to_string()]).hexpand(true).build();
-    let play_pause_btn = Button::builder().label("Play / Pause").css_classes(vec!["primary-btn".to_string()]).hexpand(true).build();
-    let next_btn = Button::builder().label("󰒭").css_classes(vec!["plan-fmt-btn".to_string()]).hexpand(true).build();
+    let controls_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let prev_btn = Button::builder()
+        .label("󰒮")
+        .css_classes(vec!["plan-fmt-btn".to_string()])
+        .hexpand(true)
+        .build();
+    let play_pause_btn = Button::builder()
+        .label("Play / Pause")
+        .css_classes(vec!["primary-btn".to_string()])
+        .hexpand(true)
+        .build();
+    let next_btn = Button::builder()
+        .label("󰒭")
+        .css_classes(vec!["plan-fmt-btn".to_string()])
+        .hexpand(true)
+        .build();
     controls_row.append(&prev_btn);
     controls_row.append(&play_pause_btn);
     controls_row.append(&next_btn);
 
-    let vol_row = Box::builder().orientation(Orientation::Horizontal).spacing(8).build();
-    let vol_lbl = Label::builder().label("Vol").css_classes(vec!["fav-score-badge".to_string()]).build();
+    let vol_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let vol_lbl = Label::builder()
+        .label("Vol")
+        .css_classes(vec!["fav-score-badge".to_string()])
+        .build();
     let vol_scale = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     vol_scale.set_value(100.0);
     vol_scale.set_draw_value(false);
@@ -2055,7 +2281,9 @@ pub fn build_music_ui() -> Box {
         .wrap(true)
         .max_width_chars(22)
         .build();
-    let err_open_btn = Button::builder().css_classes(vec!["fav-item-btn".to_string()]).build();
+    let err_open_btn = Button::builder()
+        .css_classes(vec!["fav-item-btn".to_string()])
+        .build();
     let err_msg_lbl = Label::builder()
         .label("Run `ytm setup` in your terminal\nto generate auth.json.")
         .justify(gtk4::Justification::Center)
@@ -2065,7 +2293,9 @@ pub fn build_music_ui() -> Box {
         .build();
     err_open_btn.set_child(Some(&err_msg_lbl));
     err_open_btn.connect_clicked(|_| {
-        let _ = Command::new("xdg-open").arg("https://music.youtube.com").spawn();
+        let _ = Command::new("xdg-open")
+            .arg("https://music.youtube.com")
+            .spawn();
     });
     let err_detail_lbl = Label::builder()
         .label("")
@@ -2075,7 +2305,10 @@ pub fn build_music_ui() -> Box {
         .max_width_chars(26)
         .css_classes(vec!["fav-score-badge".to_string()])
         .build();
-    let err_refresh_btn = Button::builder().label("Refresh Session").css_classes(vec!["plan-close-btn".to_string()]).build();
+    let err_refresh_btn = Button::builder()
+        .label("Refresh Session")
+        .css_classes(vec!["plan-close-btn".to_string()])
+        .build();
     error_page.append(&err_title);
     error_page.append(&err_open_btn);
     error_page.append(&err_detail_lbl);
@@ -2094,7 +2327,8 @@ pub fn build_music_ui() -> Box {
     let all_playlists: Rc<RefCell<Vec<PlaylistItem>>> = Rc::new(RefCell::new(Vec::new()));
     let current_playlist_tracks: Rc<RefCell<Vec<TrackItem>>> = Rc::new(RefCell::new(Vec::new()));
     let track_filter_query = Rc::new(RefCell::new(String::new()));
-    let pending_ui_tracks: Rc<RefCell<VecDeque<(u64, TrackItem, bool)>>> = Rc::new(RefCell::new(VecDeque::new()));
+    let pending_ui_tracks: Rc<RefCell<VecDeque<(u64, TrackItem, bool)>>> =
+        Rc::new(RefCell::new(VecDeque::new()));
     let active_stream_gen = Arc::new(AtomicU64::new(0));
     let current_view_title = Rc::new(RefCell::new(String::new()));
     let current_view_url = Rc::new(RefCell::new(String::new()));
@@ -2127,7 +2361,11 @@ pub fn build_music_ui() -> Box {
             .or_else(|| query_mpv_string("metadata/by-key/Artist"))
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| track.uploader.clone());
-        let artist = raw_artist.strip_suffix(" - Topic").unwrap_or(&raw_artist).trim().to_string();
+        let artist = raw_artist
+            .strip_suffix(" - Topic")
+            .unwrap_or(&raw_artist)
+            .trim()
+            .to_string();
         let formatted = format!("{} | {} | {}", song, album, artist);
         if let Some(display) = gtk4::gdk::Display::default() {
             display.clipboard().set_text(&formatted);
@@ -2154,7 +2392,11 @@ pub fn build_music_ui() -> Box {
     seek_scale.connect_change_value(move |scale, _, new_val| {
         let max_dur = scale.adjustment().upper();
         let target = new_val.clamp(0.0, max_dur);
-        time_lbl_seek.set_label(&format!("{} / {}", format_mm_ss(target), format_mm_ss(max_dur)));
+        time_lbl_seek.set_label(&format!(
+            "{} / {}",
+            format_mm_ss(target),
+            format_mm_ss(max_dur)
+        ));
         if last_seek_stamp.get().elapsed() >= Duration::from_millis(80) {
             last_seek_stamp.set(Instant::now());
             player_seek.borrow_mut().seek_to(target);
@@ -2180,7 +2422,16 @@ pub fn build_music_ui() -> Box {
             let cur_idx = player_q.borrow().queue_idx;
             let desired_start = cur_idx.saturating_sub(4);
             q_ws.set(desired_start);
-            render_queue_view(&q_box, &q_btn, &player_q, &np_t_q, &np_a_q, &pp_q, &refresh_weak, desired_start);
+            render_queue_view(
+                &q_box,
+                &q_btn,
+                &player_q,
+                &np_t_q,
+                &np_a_q,
+                &pp_q,
+                &refresh_weak,
+                desired_start,
+            );
             let target_y = (cur_idx.saturating_sub(2) as f64) * 56.0;
             let adj = q_scroll_jump.vadjustment();
             glib::idle_add_local_once(move || {
@@ -2205,7 +2456,9 @@ pub fn build_music_ui() -> Box {
             let current = q_ws_scroll.get();
             if desired.abs_diff(current) >= 6 || (desired == 0 && current != 0) {
                 q_ws_scroll.set(desired);
-                render_queue_view(&q_box_s, &q_btn_s, &player_s, &np_t_s, &np_a_s, &pp_s, &refresh_s, desired);
+                render_queue_view(
+                    &q_box_s, &q_btn_s, &player_s, &np_t_s, &np_a_s, &pp_s, &refresh_s, desired,
+                );
             }
         });
         closure
@@ -2242,7 +2495,16 @@ pub fn build_music_ui() -> Box {
 
             std::thread::spawn(move || {
                 let auth_opt = if auth.is_empty() { None } else { Some(auth) };
-                stream_ytm_tracks(auth_opt, title_owned, url_owned, false, 50, new_gen, gen_arc, tx_w);
+                stream_ytm_tracks(
+                    auth_opt,
+                    title_owned,
+                    url_owned,
+                    false,
+                    50,
+                    new_gen,
+                    gen_arc,
+                    tx_w,
+                );
             });
         })
     };
@@ -2289,7 +2551,8 @@ pub fn build_music_ui() -> Box {
                     };
                     let (tmp_tx, tmp_rx) = mpsc::channel::<WorkerMsg>();
                     let dummy_gen = Arc::new(AtomicU64::new(1));
-                    let _ = run_ytmusic_tracks(&auth_owned, "tracks", &url, 0, 1, &dummy_gen, &tmp_tx);
+                    let _ =
+                        run_ytmusic_tracks(&auth_owned, "tracks", &url, 0, 1, &dummy_gen, &tmp_tx);
                     let mut fetched = Vec::new();
                     while let Ok(WorkerMsg::TrackStreamItem { track, .. }) = tmp_rx.try_recv() {
                         fetched.push(track);
@@ -2319,7 +2582,18 @@ pub fn build_music_ui() -> Box {
         let refresh_q_h = refresh_queue_ui.clone();
 
         Rc::new(move || {
-            render_home_view(&h_box, &stats_h, &all_pl_h.borrow(), &open_pl_h, &queue_pl_h, &player_h, &np_t_h, &np_a_h, &pp_h, &refresh_q_h);
+            render_home_view(
+                &h_box,
+                &stats_h,
+                &all_pl_h.borrow(),
+                &open_pl_h,
+                &queue_pl_h,
+                &player_h,
+                &np_t_h,
+                &np_a_h,
+                &pp_h,
+                &refresh_q_h,
+            );
         })
     };
 
@@ -2432,17 +2706,19 @@ pub fn build_music_ui() -> Box {
                 // Ensure top/bottom spacers exist (they may have been wiped on playlist switch)
                 let spacers_intact = t_spacer_v.borrow().is_some()
                     && b_spacer_v.borrow().is_some()
-                    && t_spacer_v.borrow().as_ref().and_then(|s| s.parent()).is_some();
+                    && t_spacer_v
+                        .borrow()
+                        .as_ref()
+                        .and_then(|s| s.parent())
+                        .is_some();
 
                 let cur_start = ws_v.get();
                 let cur_end = we_v.get();
                 let has_rows = !rows_v.borrow().is_empty() && cur_end > cur_start && spacers_intact;
 
                 // Incremental infill if new window overlaps currently mounted rows!
-                let overlaps = !force_reset
-                    && has_rows
-                    && new_start < cur_end
-                    && new_end > cur_start;
+                let overlaps =
+                    !force_reset && has_rows && new_start < cur_end && new_end > cur_start;
 
                 if overlaps {
                     let mut rows = rows_v.borrow_mut();
@@ -2480,10 +2756,8 @@ pub fn build_music_ui() -> Box {
                     let mut q = cascade_q_v.borrow_mut();
                     // Infill below existing rows (scrolling down): top-to-bottom from live_end..new_end
                     if new_end > live_end {
-                        for (orig_idx, track) in filtered
-                            .iter()
-                            .skip(live_end)
-                            .take(new_end - live_end)
+                        for (orig_idx, track) in
+                            filtered.iter().skip(live_end).take(new_end - live_end)
                         {
                             q.push_back((*orig_idx, track.clone(), false));
                         }
@@ -2610,7 +2884,8 @@ pub fn build_music_ui() -> Box {
             let mut batch_loop = 0;
             let mut added_beyond_window = false;
             loop {
-                let Some((item_gen, track, is_search)) = pending_pop.borrow_mut().pop_front() else {
+                let Some((item_gen, track, is_search)) = pending_pop.borrow_mut().pop_front()
+                else {
                     break;
                 };
                 let current_gen = gen_pop.load(Ordering::Relaxed);
@@ -2672,7 +2947,11 @@ pub fn build_music_ui() -> Box {
                     let mut p = player_pop.borrow_mut();
                     let before_len = p.queue.len();
                     p.on_background_track_arrived(item_gen, track);
-                    if p.queue.len() != before_len { Some(p.queue.len()) } else { None }
+                    if p.queue.len() != before_len {
+                        Some(p.queue.len())
+                    } else {
+                        None
+                    }
                 };
                 if let Some(q_len) = new_q_len {
                     q_btn_pop.set_label(&format!("Queue ({})", q_len));
@@ -2777,9 +3056,18 @@ pub fn build_music_ui() -> Box {
 
         search_entry.connect_search_changed(move |entry| {
             let q = entry.text().trim().to_lowercase();
-            let page = nav_chg.visible_child_name().map(|s| s.to_string()).unwrap_or_else(|| "home".to_string());
+            let page = nav_chg
+                .visible_child_name()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "home".to_string());
             if page == "playlists" {
-                render_playlists_list(&pl_box_chg, &all_pl_chg.borrow(), &q, &open_pl_chg, &queue_pl_chg);
+                render_playlists_list(
+                    &pl_box_chg,
+                    &all_pl_chg.borrow(),
+                    &q,
+                    &open_pl_chg,
+                    &queue_pl_chg,
+                );
             } else if page == "tracks" && !view_title_chg.borrow().starts_with("SEARCH:") {
                 *filter_chg.borrow_mut() = q;
                 render_win_chg(0, true);
@@ -2803,8 +3091,12 @@ pub fn build_music_ui() -> Box {
             if q.is_empty() {
                 return;
             }
-            let page = nav_search.visible_child_name().map(|s| s.to_string()).unwrap_or_else(|| "home".to_string());
-            if page == "home" || (page == "tracks" && view_title_s.borrow().starts_with("SEARCH:")) {
+            let page = nav_search
+                .visible_child_name()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "home".to_string());
+            if page == "home" || (page == "tracks" && view_title_s.borrow().starts_with("SEARCH:"))
+            {
                 *filter_s.borrow_mut() = String::new();
                 *view_url_s.borrow_mut() = String::new();
                 *last_q_search.borrow_mut() = q.clone();
@@ -2828,7 +3120,10 @@ pub fn build_music_ui() -> Box {
     let prev_nav_q = prev_nav_page.clone();
     let refresh_on_open_q = refresh_queue_ui.clone();
     queue_view_btn.connect_clicked(move |_| {
-        let cur = nav_q_btn.visible_child_name().map(|s| s.to_string()).unwrap_or_else(|| "home".to_string());
+        let cur = nav_q_btn
+            .visible_child_name()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "home".to_string());
         if cur == "queue" {
             let target = prev_nav_q.borrow().clone();
             nav_q_btn.set_visible_child_name(&target);
@@ -2912,7 +3207,9 @@ pub fn build_music_ui() -> Box {
                 let title_str = format!("SEARCH: {}", q.to_uppercase());
                 std::thread::spawn(move || {
                     let auth_opt = if auth.is_empty() { None } else { Some(auth) };
-                    stream_ytm_tracks(auth_opt, title_str, q, true, clamped, new_gen, gen_arc, tx_w);
+                    stream_ytm_tracks(
+                        auth_opt, title_str, q, true, clamped, new_gen, gen_arc, tx_w,
+                    );
                 });
             }
         }
@@ -3110,7 +3407,13 @@ pub fn build_music_ui() -> Box {
                     v_stack_poll.set_visible_child_name("music");
                     pl_lbl_poll.set_label(&format!("YOUR PLAYLISTS ({})", playlists.len()));
                     pl_lbl_poll.set_tooltip_text(None);
-                    render_playlists_list(&pl_box_poll, &playlists, "", &open_pl_poll, &queue_pl_poll);
+                    render_playlists_list(
+                        &pl_box_poll,
+                        &playlists,
+                        "",
+                        &open_pl_poll,
+                        &queue_pl_poll,
+                    );
                     refresh_h_poll();
                 }
                 WorkerMsg::PlaylistsLoaded(Err(e)) => {
@@ -3136,7 +3439,9 @@ pub fn build_music_ui() -> Box {
                 WorkerMsg::TrackStreamItem { gen_id, track } => {
                     if gen_id == gen_poll.load(Ordering::Relaxed) {
                         let is_search = view_title_poll.borrow().starts_with("SEARCH:");
-                        pending_poll.borrow_mut().push_back((gen_id, track, is_search));
+                        pending_poll
+                            .borrow_mut()
+                            .push_back((gen_id, track, is_search));
                     }
                 }
                 WorkerMsg::TrackStreamDone { gen_id } => {
@@ -3165,17 +3470,27 @@ pub fn build_music_ui() -> Box {
                     }
                     refresh_q_poll();
                 }
-                WorkerMsg::StreamResolved { play_gen, track, result } => {
+                WorkerMsg::StreamResolved {
+                    play_gen,
+                    track,
+                    result,
+                } => {
                     let mut p = player_poll.borrow_mut();
                     if play_gen == p.play_gen.load(Ordering::Relaxed) {
                         p.is_resolving = false;
                         match result {
                             Ok(direct_url) => {
-                                log_msg(&format!("StreamResolved OK for '{}' (id={})", track.title, track.id));
+                                log_msg(&format!(
+                                    "StreamResolved OK for '{}' (id={})",
+                                    track.title, track.id
+                                ));
                                 p.send_mpv_load(&track, &direct_url);
                             }
                             Err(err) => {
-                                log_msg(&format!("StreamResolved ERR for '{}' (id={}): {}", track.title, track.id, err));
+                                log_msg(&format!(
+                                    "StreamResolved ERR for '{}' (id={}): {}",
+                                    track.title, track.id, err
+                                ));
                                 p.reported_load_failure = true;
                                 np_artist_poll.set_label(&format!("Unavailable: {}", err));
                                 pp_poll.set_label("Play / Pause");
@@ -3220,7 +3535,9 @@ pub fn build_music_ui() -> Box {
                             souvlaki::SeekDirection::Forward => delta.as_secs_f64(),
                             souvlaki::SeekDirection::Backward => -delta.as_secs_f64(),
                         };
-                        player_poll.borrow_mut().seek_to((cur_pos + offset).max(0.0));
+                        player_poll
+                            .borrow_mut()
+                            .seek_to((cur_pos + offset).max(0.0));
                     }
                 }
                 _ => {}
@@ -3285,8 +3602,16 @@ fn attach_playlist_context_menu(
 
         let actions: &[(&str, &str, PlaylistQueueMode)] = &[
             ("Play Next in Queue", "Next!", PlaylistQueueMode::PlayNext),
-            ("Append to End of Queue", "Queued!", PlaylistQueueMode::AppendEnd),
-            ("Shuffle into Queue", "Shuffled!", PlaylistQueueMode::ShuffleIn),
+            (
+                "Append to End of Queue",
+                "Queued!",
+                PlaylistQueueMode::AppendEnd,
+            ),
+            (
+                "Shuffle into Queue",
+                "Shuffled!",
+                PlaylistQueueMode::ShuffleIn,
+            ),
         ];
 
         for &(label, badge, mode) in actions {
@@ -3367,14 +3692,25 @@ fn render_home_view(
     } else {
         for pl in pls_to_show {
             let row_wrap = Box::builder().orientation(Orientation::Horizontal).build();
-            let card_class = if pl.is_album { "music-item-album" } else { "music-item-playlist" };
+            let card_class = if pl.is_album {
+                "music-item-album"
+            } else {
+                "music-item-playlist"
+            };
             let btn = Button::builder()
                 .css_classes(vec![card_class.to_string()])
                 .hexpand(true)
                 .tooltip_text("Left-click to open | Right-click to queue")
                 .build();
-            let row = Box::builder().orientation(Orientation::Horizontal).spacing(8).build();
-            let kind_tab = build_kind_tab(if pl.is_album { MediaKind::Album } else { MediaKind::Playlist });
+            let row = Box::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(8)
+                .build();
+            let kind_tab = build_kind_tab(if pl.is_album {
+                MediaKind::Album
+            } else {
+                MediaKind::Playlist
+            });
             let art = build_album_art_widget(&pl.url, &pl.thumb_url);
             let title_lbl = Label::builder()
                 .label(&pl.title)
@@ -3383,7 +3719,10 @@ fn render_home_view(
                 .width_chars(1)
                 .ellipsize(gtk4::pango::EllipsizeMode::End)
                 .build();
-            let arrow = Label::builder().label("->").css_classes(vec!["fav-score-badge".to_string()]).build();
+            let arrow = Label::builder()
+                .label("->")
+                .css_classes(vec!["fav-score-badge".to_string()])
+                .build();
             row.append(&kind_tab);
             row.append(&art);
             row.append(&title_lbl);
@@ -3424,7 +3763,9 @@ fn render_home_view(
             .build();
         container.append(&empty_s);
     } else {
-        let dummy_tracks: Rc<RefCell<Vec<TrackItem>>> = Rc::new(RefCell::new(top_songs.iter().map(|(_, t)| t.clone()).collect()));
+        let dummy_tracks: Rc<RefCell<Vec<TrackItem>>> = Rc::new(RefCell::new(
+            top_songs.iter().map(|(_, t)| t.clone()).collect(),
+        ));
         for (idx, (_, track)) in top_songs.into_iter().enumerate() {
             let row = build_single_track_row(
                 idx,
@@ -3462,14 +3803,25 @@ fn render_playlists_list(
             continue;
         }
         let row_wrap = Box::builder().orientation(Orientation::Horizontal).build();
-        let card_class = if pl.is_album { "music-item-album" } else { "music-item-playlist" };
+        let card_class = if pl.is_album {
+            "music-item-album"
+        } else {
+            "music-item-playlist"
+        };
         let btn = Button::builder()
             .css_classes(vec![card_class.to_string()])
             .hexpand(true)
             .tooltip_text("Left-click to open | Right-click to queue")
             .build();
-        let row = Box::builder().orientation(Orientation::Horizontal).spacing(8).build();
-        let kind_tab = build_kind_tab(if pl.is_album { MediaKind::Album } else { MediaKind::Playlist });
+        let row = Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .build();
+        let kind_tab = build_kind_tab(if pl.is_album {
+            MediaKind::Album
+        } else {
+            MediaKind::Playlist
+        });
         let art = build_album_art_widget(&pl.url, &pl.thumb_url);
         let title_lbl = Label::builder()
             .label(&pl.title)
@@ -3478,7 +3830,10 @@ fn render_playlists_list(
             .width_chars(1)
             .ellipsize(gtk4::pango::EllipsizeMode::End)
             .build();
-        let arrow = Label::builder().label("->").css_classes(vec!["fav-score-badge".to_string()]).build();
+        let arrow = Label::builder()
+            .label("->")
+            .css_classes(vec!["fav-score-badge".to_string()])
+            .build();
         row.append(&kind_tab);
         row.append(&art);
         row.append(&title_lbl);
@@ -3544,7 +3899,10 @@ fn build_single_track_row(
         })
         .build();
 
-    let outer_row = Box::builder().orientation(Orientation::Horizontal).spacing(8).build();
+    let outer_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .build();
     let kind_tab = build_kind_tab(track.kind);
     outer_row.append(&kind_tab);
     let thumb = if !track.thumb_url.is_empty() {
@@ -3557,8 +3915,15 @@ fn build_single_track_row(
     let art = build_album_art_widget(&track.id, &thumb);
     outer_row.append(&art);
 
-    let col = Box::builder().orientation(Orientation::Vertical).spacing(2).hexpand(true).build();
-    let top_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
+    let col = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(2)
+        .hexpand(true)
+        .build();
+    let top_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
     let title_lbl = Label::builder()
         .label(&track.title)
         .halign(Align::Start)
@@ -3665,9 +4030,18 @@ fn build_single_track_row(
                 });
             });
 
-            let menu_box = Box::builder().orientation(Orientation::Vertical).spacing(4).build();
-            let play_next_btn = Button::builder().label("Play Next").css_classes(vec!["fav-hide-btn".to_string()]).build();
-            let add_queue_btn = Button::builder().label("Add to Queue").css_classes(vec!["fav-hide-btn".to_string()]).build();
+            let menu_box = Box::builder()
+                .orientation(Orientation::Vertical)
+                .spacing(4)
+                .build();
+            let play_next_btn = Button::builder()
+                .label("Play Next")
+                .css_classes(vec!["fav-hide-btn".to_string()])
+                .build();
+            let add_queue_btn = Button::builder()
+                .label("Add to Queue")
+                .css_classes(vec!["fav-hide-btn".to_string()])
+                .build();
             menu_box.append(&play_next_btn);
             menu_box.append(&add_queue_btn);
             popover.set_child(Some(&menu_box));
@@ -3696,7 +4070,9 @@ fn build_single_track_row(
                 dur_pn.set_label("Next!");
                 let dur_reset = dur_pn.clone();
                 let orig = orig_dur_pn.clone();
-                glib::timeout_add_local_once(Duration::from_millis(1000), move || dur_reset.set_label(&orig));
+                glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+                    dur_reset.set_label(&orig)
+                });
             });
 
             let track_aq = track_ctx.clone();
@@ -3723,7 +4099,9 @@ fn build_single_track_row(
                 dur_aq.set_label("Queued!");
                 let dur_reset = dur_aq.clone();
                 let orig = orig_dur_aq.clone();
-                glib::timeout_add_local_once(Duration::from_millis(1000), move || dur_reset.set_label(&orig));
+                glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+                    dur_reset.set_label(&orig)
+                });
             });
 
             popover.popup();
@@ -3785,19 +4163,37 @@ fn render_queue_view(
     let end_show = (start_show + WINDOW_SIZE).min(total);
 
     if start_show > 0 {
-        container.append(&Box::builder().height_request((start_show as i32) * ROW_HEIGHT_PX).build());
+        container.append(
+            &Box::builder()
+                .height_request((start_show as i32) * ROW_HEIGHT_PX)
+                .build(),
+        );
     }
 
-    for (idx, track) in queue_items.into_iter().enumerate().skip(start_show).take(end_show - start_show) {
+    for (idx, track) in queue_items
+        .into_iter()
+        .enumerate()
+        .skip(start_show)
+        .take(end_show - start_show)
+    {
         let is_current = idx == current_idx;
-        let row = Box::builder().orientation(Orientation::Horizontal).spacing(4).build();
+        let row = Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(4)
+            .build();
 
         let mut btn_classes = vec!["fav-item-btn".to_string()];
         if is_current {
             btn_classes.push("pinned".to_string());
         }
-        let btn = Button::builder().css_classes(btn_classes).hexpand(true).build();
-        let outer_row = Box::builder().orientation(Orientation::Horizontal).spacing(8).build();
+        let btn = Button::builder()
+            .css_classes(btn_classes)
+            .hexpand(true)
+            .build();
+        let outer_row = Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .build();
 
         let thumb = if !track.thumb_url.is_empty() {
             track.thumb_url.clone()
@@ -3809,8 +4205,15 @@ fn render_queue_view(
         let art = build_album_art_widget(&track.id, &thumb);
         outer_row.append(&art);
 
-        let col = Box::builder().orientation(Orientation::Vertical).spacing(2).hexpand(true).build();
-        let top_row = Box::builder().orientation(Orientation::Horizontal).spacing(6).build();
+        let col = Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(2)
+            .hexpand(true)
+            .build();
+        let top_row = Box::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .build();
 
         let prefix = if is_current { "[NOW] " } else { "" };
         let title_lbl = Label::builder()
@@ -3890,7 +4293,11 @@ fn render_queue_view(
 
     let remaining_below = total.saturating_sub(end_show);
     if remaining_below > 0 {
-        container.append(&Box::builder().height_request((remaining_below as i32) * ROW_HEIGHT_PX).build());
+        container.append(
+            &Box::builder()
+                .height_request((remaining_below as i32) * ROW_HEIGHT_PX)
+                .build(),
+        );
     }
 }
 

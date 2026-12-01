@@ -33,6 +33,39 @@ When you drop a `.rs` file or `<name>/mod.rs` folder into `modules/` and press
   3. Click "Reload Dashboard" in the sidebar footer, confirm the third-party
      warning, and your new tab appears automatically in the sidebar!
 
+--------------------------------------------------------------------------------
+1.5. OSD COMMANDS
+--------------------------------------------------------------------------------
+
+The built-in on-screen display can be shown from a Hyprland keybind or terminal:
+
+  lily-dashboard --osd volume 45
+  lily-dashboard --osd brightness 70
+  lily-dashboard --osd mic muted
+  lily-dashboard --osd capslock on
+
+Volume and brightness accept values from 0 to 100. Without a value, Lily reads
+the current volume from `pactl`, brightness from `brightnessctl`, microphone
+mute state from `pactl`, or Caps Lock state from `hyprctl devices -j`.
+Explicit mic values are `on`, `off`, `muted`, or `unmuted`; Caps Lock accepts
+`on` or `off`. These commands only display current status; they do not change
+volume, brightness, or lock-key state.
+
+--------------------------------------------------------------------------------
+1.6. HYPRLAND INPUT & BLUR SETTINGS
+--------------------------------------------------------------------------------
+
+System -> Settings exposes live Hyprland blur options and per-pointer controls
+for sensitivity, acceleration profile, and natural scrolling. Touchpads also
+show tap-to-click and disable-while-typing options.
+
+Controls support classic Hyprland and Hyprlua. Changed values are saved as
+Lily Dashboard overrides in `~/.config/lily-dashboard/config.json`; they do
+not rewrite `hyprland.conf` or Lua config files. Turn on "Apply on Startup" in
+the Hyprland Settings section if you want saved overrides reapplied when Lily
+Dashboard starts. Device options apply to devices currently reported by
+`hyprctl devices -j`.
+
 
 --------------------------------------------------------------------------------
 2. HEADER METADATA COMMENTS (TOP 40 LINES OF YOUR .rs FILE)
@@ -61,7 +94,7 @@ but declaring them explicitly is recommended:
         - `visible_only` : Built lazily, with `on_show` / `on_hide` called
                            every time you enter or leave the tab.
 
-  // @dash-hooks: init, shutdown, visibility, drawer_state
+  // @dash-hooks: init, shutdown, visibility, drawer_state, search
       Optional comma-separated lifecycle functions exported by your module:
         - `init`         -> `pub fn init()`
                             Called once when Lily Dashboard starts.
@@ -74,6 +107,10 @@ but declaring them explicitly is recommended:
                             Called when the dashboard drawer opens/closes.
                             Useful for overlay modules to synchronize popout
                             visibility with the drawer state.
+        - `search`       -> `pub fn register_search(ctx: &ModuleContext)`
+                            Registers a fast in-memory provider for the Run
+                            omnibar. Queries run synchronously on the GTK main
+                            thread and return at most eight results per provider.
 
   // @dash-kind: tab
       Module type (default: `tab`):
@@ -121,6 +158,9 @@ What `ModuleContext` gives you:
         Refreshes sidebar tab layout & chrome settings.
   - `ctx.switch_tab: Rc<dyn Fn(&str)>`
         Jumps to another tab by ID (e.g. `(ctx.switch_tab)("music")`).
+  - `ctx.search: SearchRegistry`
+        Shared cross-module search registry used by Run. Register a provider
+        from `register_search`; use a stable provider ID and unique action IDs.
   - `ctx.events: Rc<EventBus>` (NEW)
         Pub/sub system for typed events (see EventBus section below).
   - `ctx.storages: Rc<DashMap<String, Rc<ModuleStorage>>>` (NEW)
@@ -129,6 +169,34 @@ What `ModuleContext` gives you:
         Play a sound effect by ID (e.g., "beep", "click", "success").
   - `ctx.monitor_info: MonitorInfo` (NEW)
         Current monitor dimensions, scale factor, and refresh rate..
+
+Search providers are registered without constructing their module's GTK widget
+tree. They may optionally declare prefixes (for example `"p"` for Plans); a
+prefixed query routes only to its matching provider, while an unprefixed query
+is offered to providers by default. Call `.global(false)` for sensitive or
+specialized providers that should only run when explicitly prefixed. Keep query
+callbacks in-memory and non-blocking.
+
+  pub fn register_search(ctx: &crate::module_api::ModuleContext) {
+      ctx.register_search_provider(crate::module_api::SearchProvider::new(
+          "my-module",
+          "My Module",
+          ["m"],
+          |query| {
+              if query.is_empty() { return Vec::new(); }
+              vec![
+                  crate::module_api::SearchResult::new("Open item", "open-item")
+                      .subtitle("My Module")
+                      .score(100),
+              ]
+          },
+          move |action_id| {
+              if action_id == "open-item" {
+                  // Perform the selected action using module-owned state.
+              }
+          },
+      ));
+  }
 
 What `ModuleHandle` returns:
   - `ModuleHandle::simple(widget)`
@@ -310,7 +378,6 @@ Custom CSS Style Packages (`~/.config/lily-dashboard/styles/<stylename>/`):
     @accent, @accent2, @selection, @accent_15, @accent_24, @accent_38,
     @accent_55, @fg_04, @fg_06, @fg_08, @fg_15
 
-
 --------------------------------------------------------------------------------
 8. COMPLETE MINIMAL EXAMPLE (`modules/hello.rs`)
 --------------------------------------------------------------------------------
@@ -451,5 +518,3 @@ keep these three GTK4 GSK renderer tips in mind for maximum FPS on onscreen rows
      `.pinned`, `.active`, or `.selected`. Because `.fav-item-btn` appears 20+
      times simultaneously in visible list viewports, keeping its idle state lean
      reduces onscreen GPU render nodes ~5x with nearly identical visuals.
-
-

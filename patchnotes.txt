@@ -163,7 +163,6 @@ TECHNICAL NOTES
   use standard `Rc<dyn Fn()>` pattern for zero-copy sharing.
 - Monitoring: Check `/tmp/lily-reload.log` for compile errors if Reload fails.
 
-
 ================================================================================
 BONUS: "KILL TAB" DESTRUCTIVE SOUND EFFECT
 ================================================================================
@@ -172,3 +171,44 @@ Right-click menu "Kill Tab" button now plays the `destructive_click` sound
 effect when clicked (`src/main.rs`). Users can customize this via Style Packages
 in `System -> Styling -> Sound Packs`.
 Provides clear audio feedback when force-stopping a module.
+
+================================================================================
+                  LILY DASHBOARD — PATCH NOTES
+Version 2 (2026-12-01)
+================================================================================
+
+FEATURE 1: RUN OMNIBAR SEARCH
+================================================================================
+
+- Added a shared, in-memory search-provider API for the Run tab.
+- Added provider integration for installed applications, dashboard tabs,
+launcher entries, and clipboard items, with optional prefix routing.
+- Selecting a result invokes its provider action without eagerly creating
+stateful module widgets.
+
+FEATURE 2: BUILT-IN ON-SCREEN DISPLAY
+================================================================================
+
+- Added a separate, click-through layer-shell OSD for volume, brightness,
+microphone mute, and Caps Lock status.
+- Trigger it with `lily-dashboard --osd <kind> [value]`; omitting the value
+queries the relevant status tool (`pactl`, `brightnessctl`, or `hyprctl`).
+- Explicit values display status only; they do not change system settings.
+
+FEATURE 3: HYPRLAND LUA CONTROLS
+================================================================================
+
+- Expanded System -> Settings with additional blur controls and per-pointer
+sensitivity, acceleration profile, and natural-scroll settings; touchpads
+also expose tap-to-click and disable-while-typing.
+- Controls support classic Hyprland and Hyprlua and persist dashboard-managed
+overrides in `config.json` without rewriting the user's Hyprland files.
+- The native Polkit agent remains on the roadmap and is not included here.
+
+DOCUMENTATION
+================================================================================
+
+- Updated README and module authoring guide with omnibar, OSD, and Hyprland
+controls information.
+- Removed the completed OSD item from the roadmap and marked Hyprland controls
+implemented; the native Polkit agent remains a separate roadmap feature.

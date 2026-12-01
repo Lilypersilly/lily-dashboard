@@ -98,7 +98,14 @@ fn load_art_bytes(art_url: &str) -> Option<Vec<u8>> {
     }
     if art_url.starts_with("http://") || art_url.starts_with("https://") {
         let out = Command::new("curl")
-            .args(["-sL", "--max-time", "4", "--max-filesize", "4194304", art_url])
+            .args([
+                "-sL",
+                "--max-time",
+                "4",
+                "--max-filesize",
+                "4194304",
+                art_url,
+            ])
             .output()
             .ok()?;
         if out.status.success() && !out.stdout.is_empty() {
@@ -143,7 +150,9 @@ fn move_popout_to_focused_monitor(window: &ApplicationWindow) {
         }
     }
     let Some(target) = active_name else { return };
-    let Some(display) = gdk::Display::default() else { return };
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
     let mons = display.monitors();
     for i in 0..mons.n_items() {
         if let Some(mon) = mons.item(i).and_downcast::<gdk::Monitor>() {

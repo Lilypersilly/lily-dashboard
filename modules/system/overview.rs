@@ -8,7 +8,9 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::{clear_box, launch_capture, launch_color_picker_inner, CaptureMode, SystemMsg, LAST_PICKED_COLOR};
+use super::{
+    clear_box, launch_capture, launch_color_picker_inner, CaptureMode, SystemMsg, LAST_PICKED_COLOR,
+};
 
 thread_local! {
     static OVERVIEW_TOOLS_OPEN: Cell<bool> = const { Cell::new(false) };
@@ -28,7 +30,6 @@ pub(super) struct OverviewSnapshot {
     gpu_vram_total: Option<u32>,
     dnd_enabled: Option<bool>,
 }
-
 
 pub(super) fn read_cpu_times() -> Option<(u64, u64)> {
     let text = fs::read_to_string("/proc/stat").ok()?;
@@ -87,7 +88,11 @@ pub(super) fn fetch_overview_snapshot(prev_cpu: &mut Option<(u64, u64)>) -> Over
     }
 
     if let Ok(up) = fs::read_to_string("/proc/uptime") {
-        if let Some(secs_f) = up.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+        if let Some(secs_f) = up
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+        {
             let secs = secs_f as u64;
             let days = secs / 86400;
             let hrs = (secs % 86400) / 3600;
@@ -134,7 +139,6 @@ pub(super) fn fetch_overview_snapshot(prev_cpu: &mut Option<(u64, u64)>) -> Over
     snap
 }
 
-
 pub(super) fn render_overview_page(
     container: &Box,
     snap: &OverviewSnapshot,
@@ -178,7 +182,10 @@ pub(super) fn render_overview_page(
         .css_classes(vec!["plan-step".to_string()])
         .build();
     let mem_v = Label::builder()
-        .label(&format!("{:.1} / {:.1} GiB", snap.mem_used_gb, snap.mem_total_gb))
+        .label(&format!(
+            "{:.1} / {:.1} GiB",
+            snap.mem_used_gb, snap.mem_total_gb
+        ))
         .css_classes(vec!["fav-score-badge".to_string()])
         .build();
     mem_row.append(&mem_k);
@@ -361,8 +368,20 @@ pub(super) fn render_overview_page(
                 cr.new_sub_path();
                 cr.arc(wf - rad, rad, rad, -std::f64::consts::FRAC_PI_2, 0.0);
                 cr.arc(wf - rad, hf - rad, rad, 0.0, std::f64::consts::FRAC_PI_2);
-                cr.arc(rad, hf - rad, rad, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-                cr.arc(rad, rad, rad, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+                cr.arc(
+                    rad,
+                    hf - rad,
+                    rad,
+                    std::f64::consts::FRAC_PI_2,
+                    std::f64::consts::PI,
+                );
+                cr.arc(
+                    rad,
+                    rad,
+                    rad,
+                    std::f64::consts::PI,
+                    3.0 * std::f64::consts::FRAC_PI_2,
+                );
                 cr.close_path();
                 cr.set_source_rgb(rf, gf, bf);
                 let _ = cr.fill();
@@ -428,10 +447,14 @@ pub(super) fn render_overview_page(
                 let _ = Command::new("swaync-client").arg("-d").status();
             }
             "dunst" => {
-                let _ = Command::new("dunstctl").args(["set-paused", "toggle"]).status();
+                let _ = Command::new("dunstctl")
+                    .args(["set-paused", "toggle"])
+                    .status();
             }
             "mako" => {
-                let _ = Command::new("makoctl").args(["mode", "-t", "do-not-disturb"]).status();
+                let _ = Command::new("makoctl")
+                    .args(["mode", "-t", "do-not-disturb"])
+                    .status();
             }
             _ => {}
         }
@@ -469,7 +492,11 @@ pub(super) fn render_overview_page(
 
     let is_susp_armed = suspend_armed.get();
     let suspend_btn = Button::builder()
-        .label(if is_susp_armed { "Sure? Suspend" } else { "󰤄 Suspend" })
+        .label(if is_susp_armed {
+            "Sure? Suspend"
+        } else {
+            "󰤄 Suspend"
+        })
         .css_classes(if is_susp_armed {
             vec!["plan-fmt-btn".to_string(), "active".to_string()]
         } else {
@@ -637,4 +664,3 @@ pub(super) fn render_overview_page(
     container.append(&tools_hdr_btn);
     container.append(&tools_card);
 }
-
