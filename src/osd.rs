@@ -1,7 +1,7 @@
 use gtk4::cairo::Region;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box, CssProvider, Label, Orientation, ProgressBar,
+    Align, Application, ApplicationWindow, Box, Label, Orientation, ProgressBar,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
@@ -184,7 +184,12 @@ fn build_window(app: &Application) -> OsdHandle {
         .orientation(Orientation::Vertical)
         .spacing(8)
         .width_request(300)
-        .css_classes(["lily-osd-card"])
+        .css_classes([
+            "layout-block",
+            "floating-surface",
+            "osd-card",
+            "lily-osd-card",
+        ])
         .build();
     let header = Box::builder()
         .orientation(Orientation::Horizontal)
@@ -207,24 +212,17 @@ fn build_window(app: &Application) -> OsdHandle {
         .build();
     card.append(&header);
     card.append(&level);
-    window.set_child(Some(&card));
 
-    let css = CssProvider::new();
-    css.load_from_string(
-        "window.lily-osd-window { background-color: transparent; }\
-         .lily-osd-card { background-color: @bg_main; border: 2px solid @accent; border-radius: 12px; padding: 12px 16px; }\
-         .lily-osd-title { color: @fg_main; font-size: 15px; font-weight: bold; }\
-         .lily-osd-value { color: @fg_main; font-size: 14px; }\
-         progressbar.lily-osd-level trough { background-color: @bg_recessed; border: none; border-radius: 99px; min-height: 8px; }\
-         progressbar.lily-osd-level progress { background-color: @accent; border: none; border-radius: 99px; min-height: 8px; }",
+    let surface = crate::shaders::wrap_floating_surface(
+        &window,
+        &card,
+        crate::shaders::FloatingSurfaceOpts {
+            track_mouse: false,
+            clip_rounded: true,
+            ..Default::default()
+        },
     );
-    if let Some(display) = gtk4::gdk::Display::default() {
-        gtk4::style_context_add_provider_for_display(
-            &display,
-            &css,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
+    window.set_child(Some(&surface.widget));
 
     OsdHandle {
         window,

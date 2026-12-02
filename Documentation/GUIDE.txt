@@ -34,22 +34,32 @@ When you drop a `.rs` file or `<name>/mod.rs` folder into `modules/` and press
      warning, and your new tab appears automatically in the sidebar!
 
 --------------------------------------------------------------------------------
-1.5. OSD COMMANDS
+1.5. OSD, NOTIFICATION & SWITCHER CLI COMMANDS
 --------------------------------------------------------------------------------
 
-The built-in on-screen display can be shown from a Hyprland keybind or terminal:
+The built-in on-screen display, native notification center, and Alt+Tab window
+switcher can be controlled from a Hyprland keybind or terminal:
 
   lily-dashboard --osd volume 45
   lily-dashboard --osd brightness 70
   lily-dashboard --osd mic muted
   lily-dashboard --osd capslock on
+  lily-dashboard --notifications
+  lily-dashboard --dnd
+  lily-dashboard --switcher          (or next / prev / close)
+  lily-dashboard --switcher-prev
 
 Volume and brightness accept values from 0 to 100. Without a value, Lily reads
 the current volume from `pactl`, brightness from `brightnessctl`, microphone
 mute state from `pactl`, or Caps Lock state from `hyprctl devices -j`.
 Explicit mic values are `on`, `off`, `muted`, or `unmuted`; Caps Lock accepts
-`on` or `off`. These commands only display current status; they do not change
-volume, brightness, or lock-key state.
+`on` or `off`. `--notifications` toggles the Notification Center (`lily-notification-center`
+when `tools.notification_daemon == "native"`, or `swaync`/`dunst`/`mako` history),
+and `--dnd` toggles Do Not Disturb. `--switcher` / `--switcher-prev` opens or
+cycles the `lily-switcher` `Layer::Overlay` window grid (defaulting to
+`Stay Open` mode so you can type to filter or navigate via `Tab`, `hjkl`,
+arrows, `1`-`9`, and `Enter`, with a header toggle for `Release Alt` mode and
+automatic Hyprlua + classic Hyprland focus/close dispatch).
 
 --------------------------------------------------------------------------------
 1.6. HYPRLAND INPUT & BLUR SETTINGS
@@ -177,9 +187,14 @@ Zero-overhead guarantees:
   - Default styles with **Full-UI Post-Processing** off stay on GTK4's native
     retained `GskRenderNode` path with crisp fractional-scaled text and zero
     offscreen texture copies.
-  - When the drawer finishes closing (or an `@dash-kind: overlay` host is
-    unmapped), the shader `FrameClock` tick callback removes itself (`0 Hz`
-    idle GPU usage).
+  - When the drawer finishes closing (or a floating window / `@dash-kind: overlay`
+    host is unmapped, or the media popout collapses to its 6px edge sliver),
+    the shader `FrameClock` tick callback removes itself (`0 Hz` idle GPU usage).
+  - All built-in floating surfaces (`lily-osd`, `lily-polkit`, `lily-sticky`,
+    `lily-media-popout`, `lily-notifications`, `lily-notification-center`,
+    `lily-switcher`) share `shaders::wrap_floating_surface` so Style Package
+    shaders and `ColorGradeBin` apply consistently across secondary layer-shell
+    windows.
   - GLSL compile/link errors fall back cleanly and show exact line/compiler
     diagnostics in `System -> Styling`.
 
@@ -568,9 +583,29 @@ Custom CSS Style Packages (`~/.config/lily-dashboard/styles/<stylename>/`):
   plus slot classes (`.slot-tab-list`, `.slot-main-panel`, `.slot-detail-pane`,
   `.slot-workspaces`, `.slot-tray`, `.slot-weather`, `.slot-power-row`,
   `.slot-reload`), or `.sidebar-nav-horizontal` for horizontal tab strips.
-  The standalone Media Popout also carries `.layout-block` and inherits active
-  GSK color grading, and can be customized via `.media-popout-card`,
-  `.media-popout-pill`, `.media-art-box`, and `.media-edge-sliver`.
+  Every built-in floating layer-shell widget shares `.layout-block` and
+  `.floating-surface` (plus `.floating-surface-clip` for rounded shader clipping)
+  alongside its widget-specific classes:
+    - OSD (`lily-osd`): `.osd-card`, `.lily-osd-card`, `.lily-osd-title`,
+      `.lily-osd-value`, `progressbar.lily-osd-level`
+    - Polkit (`lily-polkit`): `.polkit-card`, `.polkit-title`, `.polkit-message`
+    - Stickies (`lily-sticky`): `.sticky-card`, `.sticky-tint-0..4` (pastel
+      tints blended over `@bg_main` at `glass_opacity`), `.sticky-header`
+    - Media Popout (`lily-media-popout`): `.media-popout-card`,
+      `.media-popout-pill`, `.media-art-box`, `.media-edge-sliver`
+    - Notifications (`lily-notifications`, `lily-notification-center`):
+      `.notif-toast` (`.urgency-low`, `.urgency-normal`, `.urgency-critical`),
+      `.notif-center-card`, `.notif-group-box`, `.notif-history-item`,
+      `.notif-action-btn`, `.notif-otp-btn`
+    - Window Switcher (`lily-switcher`):
+      `.switcher-card`, `.switcher-title`, `.switcher-count-pill`,
+      `.switcher-filter-entry`, `.switcher-tile`, `.switcher-tile.selected`,
+      `.switcher-tile-title`, `.switcher-tile-class`, `.switcher-ws-badge`,
+      `.switcher-active-badge`, `.switcher-index-badge`,
+      `.switcher-icon-fallback`, `.switcher-hint-lbl`
+    - Audio EQ & Routing (`System -> Sound`):
+      `.eq-band-label`, `.eq-db-badge`, `.audio-route-chip`
+    - Workspace Hover Popover: `popover.fav-popover.floating-surface`
   For stateful tab pips, style `.sidebar-stateful-pip` (idle/greyed) and
   `.sidebar-stateful-pip.loaded` (active/colored), or target
   `.sidebar-nav-btn.stateful.loaded` / `.sidebar-nav-btn.stateful.unloaded`.
@@ -701,7 +736,8 @@ Each style lives in its own folder under `~/.config/lily-dashboard/styles/`:
     <stylename>.layout Optional plain-English shell geometry layout
     <stylename>.sounds Event sound map (dash_open, dash_close, button_hover,
                       button_click, tab_switch, pane_open, pane_close,
-                      destructive_click, vim_mode)
+                      destructive_click, vim_mode, notif_low, notif_normal,
+                      notif_critical)
 
 The entire `styles/` tree is watched recursively so CSS, images, `.layout`,
 `shaders/`, and `.sounds` edits hot-reload live. Users can mix CSS, layouts,

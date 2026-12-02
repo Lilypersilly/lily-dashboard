@@ -903,22 +903,7 @@ pub(super) fn render_dashboard_binds_tab(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "lily-dashboard".to_string());
 
-    for m in crate::modules_gen::all_modules()
-        .into_iter()
-        .filter(|m| m.kind == crate::module_api::ModuleKind::Tab)
-    {
-        let title = m.title;
-        let flag = format!("--tab {}", m.id);
-        let default_key: String = match m.id {
-            "clipboard" => "V".to_string(),
-            "passwords" => "K".to_string(),
-            _ => m
-                .title
-                .chars()
-                .find(|c| c.is_ascii_alphanumeric())
-                .map(|c| c.to_ascii_uppercase().to_string())
-                .unwrap_or_else(|| "X".to_string()),
-        };
+    let append_cli_bind_row = |title: &str, flag: &str, default_combo: &str| {
         let row = Box::builder()
             .orientation(Orientation::Horizontal)
             .spacing(5)
@@ -931,9 +916,9 @@ pub(super) fn render_dashboard_binds_tab(
             .css_classes(vec!["plan-body".to_string()])
             .build();
         let key_e = Entry::builder()
-            .text(&format!("SUPER+SHIFT+{}", default_key))
+            .text(default_combo)
             .hexpand(true)
-            .tooltip_text("Key combo, e.g. SUPER+V or SUPER+SHIFT+M")
+            .tooltip_text("Key combo, e.g. SUPER+V or ALT+Tab")
             .build();
         let full_cmd = format!("{} {}", exe_bin, flag);
 
@@ -1011,7 +996,29 @@ pub(super) fn render_dashboard_binds_tab(
         row.append(&copy_b);
         row.append(&bind_b);
         cli_card.append(&row);
+    };
+
+    for m in crate::modules_gen::all_modules()
+        .into_iter()
+        .filter(|m| m.kind == crate::module_api::ModuleKind::Tab)
+    {
+        let flag = format!("--tab {}", m.id);
+        let default_key: String = match m.id {
+            "clipboard" => "V".to_string(),
+            "passwords" => "K".to_string(),
+            _ => m
+                .title
+                .chars()
+                .find(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase().to_string())
+                .unwrap_or_else(|| "X".to_string()),
+        };
+        let combo = format!("SUPER+SHIFT+{}", default_key);
+        append_cli_bind_row(m.title, &flag, &combo);
     }
+
+    append_cli_bind_row("Window Switcher", "--switcher", "ALT+Tab");
+    append_cli_bind_row("Switcher Prev", "--switcher-prev", "ALT+SHIFT+Tab");
     container.append(&cli_card);
 }
 

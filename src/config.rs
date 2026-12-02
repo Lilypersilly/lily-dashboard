@@ -60,7 +60,7 @@ pub struct ToolsConfig {
     pub wallpaper_backend: String,
     /// For "custom" backend: `{path}` and `{monitor}` placeholders are substituted
     pub wallpaper_custom_cmd: String,
-    /// "swaync", "dunst", "mako", or "none"
+    /// "native", "swaync", "dunst", "mako", or "none"
     pub notification_daemon: String,
     /// "calendar" (open built-in Calendar tab) or "custom"
     pub clock_click_mode: String,
@@ -111,7 +111,7 @@ impl Default for ToolsConfig {
         } else if bin_exists("makoctl") {
             "mako"
         } else {
-            "none"
+            "native"
         }
         .to_string();
 
@@ -699,6 +699,147 @@ impl Default for ThemeTargetsConfig {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
+pub struct NotificationsConfig {
+    /// Toast & Notification Center anchor corner: "top-right", "top-left", "bottom-right", "bottom-left"
+    pub corner: String,
+    /// Default toast expiration timeout in milliseconds (when sender passes -1)
+    pub default_timeout_ms: u32,
+    /// Maximum number of stacked toast cards visible at once
+    pub max_visible_toasts: usize,
+    /// Maximum number of notifications retained in the RAM-only history ring buffer
+    pub max_history: usize,
+    /// Do Not Disturb mode for the native notification daemon
+    pub dnd: bool,
+    /// App names (case-insensitive) whose toast popups and sounds are muted
+    pub muted_apps: Vec<String>,
+    /// Trigger UI sound events for incoming notifications by urgency
+    pub play_sounds: bool,
+    /// Detect 4-8 digit OTP/2FA codes and show a one-click Copy button
+    pub show_otp_copy: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            corner: "top-right".to_string(),
+            default_timeout_ms: 5000,
+            max_visible_toasts: 4,
+            max_history: 100,
+            dnd: false,
+            muted_apps: Vec::new(),
+            play_sounds: true,
+            show_otp_copy: true,
+        }
+    }
+}
+
+/// Center frequencies (Hz) for the 6-band PipeWire parametric equalizer.
+pub const EQ_BAND_FREQS: [f64; 6] = [60.0, 170.0, 500.0, 1500.0, 4000.0, 10000.0];
+/// Human-readable labels for each 6-band EQ slider.
+pub const EQ_BAND_LABELS: [&str; 6] = ["60Hz", "170Hz", "500Hz", "1.5kHz", "4kHz", "10kHz"];
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct SwitcherConfig {
+    /// Confirm and focus the selected window when releasing Alt (unless filtering).
+    pub confirm_on_alt_release: bool,
+    /// Show open windows from all workspaces rather than only the active workspace.
+    pub all_workspaces: bool,
+    /// Begin filtering automatically when typing printable characters.
+    pub type_to_filter: bool,
+    /// Maximum grid columns in the window switcher (clamped to 2..=5).
+    pub max_columns: usize,
+}
+
+impl Default for SwitcherConfig {
+    fn default() -> Self {
+        Self {
+            confirm_on_alt_release: false,
+            all_workspaces: true,
+            type_to_filter: true,
+            max_columns: 4,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct AudioEqConfig {
+    /// Opt-in PipeWire filter-chain virtual EQ sink (`lily-eq-sink`).
+    pub enabled: bool,
+    /// Active preset key ("flat", "bass_boost", "vocal", "night_mode", "clarity", "v_shape", or custom).
+    pub preset: String,
+    /// Per-band gain in dB (clamped to [-12.0, 12.0]).
+    pub gains_db: [f64; 6],
+    /// Target physical sink name for `lily-eq-output` (empty = auto-select active non-EQ sink).
+    pub target_sink: String,
+    /// User-saved custom EQ curves keyed by preset name.
+    pub custom_presets: HashMap<String, [f64; 6]>,
+}
+
+impl Default for AudioEqConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: "flat".to_string(),
+            gains_db: [0.0; 6],
+            target_sink: String::new(),
+            custom_presets: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppAudioRoute {
+    /// Normalized lowercase binary or application name (e.g., "firefox", "mpv", "discord").
+    pub app_binary: String,
+    /// Target Pulse/PipeWire sink `name` to route matching streams to.
+    pub target_sink: String,
+    /// Friendly device description for display when the sink is offline.
+    pub target_label: String,
+    /// Whether this rule is active.
+    pub enabled: bool,
+}
+
+impl Default for AppAudioRoute {
+    fn default() -> Self {
+        Self {
+            app_binary: String::new(),
+            target_sink: String::new(),
+            target_label: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub eq: AudioEqConfig,
+    pub app_routes: Vec<AppAudioRoute>,
+}
+
+fn sanitize_eq_gains(gains: &mut [f64; 6]) {
+    for g in gains.iter_mut() {
+        if !g.is_finite() {
+            *g = 0.0;
+        } else {
+            *g = g.clamp(-12.0, 12.0);
+        }
+    }
+}
+
+fn sanitize_audio_and_switcher(cfg: &mut AppConfig) {
+    cfg.switcher.max_columns = cfg.switcher.max_columns.clamp(2, 5);
+    sanitize_eq_gains(&mut cfg.audio.eq.gains_db);
+    for gains in cfg.audio.eq.custom_presets.values_mut() {
+        sanitize_eq_gains(gains);
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct AppConfig {
     /// "auto" (read `paths.theme_conf_file`, fall back to marshmellow-dark), a built-in preset key, or "custom"
     pub theme_preset: String,
@@ -753,6 +894,9 @@ pub struct AppConfig {
     /// Opt-in `@dash-kind: shell` module ID overriding the dashboard shell geometry.
     /// Empty string = standard Lily Dashboard shell (Classic Sidebar or `.layout`).
     pub active_shell: String,
+    pub notifications: NotificationsConfig,
+    pub switcher: SwitcherConfig,
+    pub audio: AudioConfig,
 }
 
 impl Default for AppConfig {
@@ -788,6 +932,9 @@ impl Default for AppConfig {
             post_process_enabled: false,
             post_process_preset: "style".to_string(),
             active_shell: String::new(),
+            notifications: NotificationsConfig::default(),
+            switcher: SwitcherConfig::default(),
+            audio: AudioConfig::default(),
         }
     }
 }
@@ -870,6 +1017,12 @@ fn load_from_disk() -> AppConfig {
                 parsed.font_scale = 1.0;
             }
             parsed.font_scale = parsed.font_scale.clamp(0.75, 1.35);
+            parsed.notifications.default_timeout_ms =
+                parsed.notifications.default_timeout_ms.clamp(1000, 30000);
+            parsed.notifications.max_visible_toasts =
+                parsed.notifications.max_visible_toasts.clamp(1, 8);
+            parsed.notifications.max_history = parsed.notifications.max_history.clamp(10, 500);
+            sanitize_audio_and_switcher(&mut parsed);
             let hyprlua_active = match parsed.tools.hypr_dispatch_mode.as_str() {
                 "hyprlua" => true,
                 "classic" => false,
@@ -933,6 +1086,12 @@ pub fn update_in_memory<F: FnOnce(&mut AppConfig)>(f: F) -> AppConfig {
     f(&mut guard);
     guard.hyprland.rounding_scale = guard.hyprland.rounding_scale.clamp(0.0, 1.0);
     guard.hyprland.glass_opacity = guard.hyprland.glass_opacity.clamp(0.30, 1.0);
+    guard.notifications.default_timeout_ms =
+        guard.notifications.default_timeout_ms.clamp(1000, 30000);
+    guard.notifications.max_visible_toasts =
+        guard.notifications.max_visible_toasts.clamp(1, 8);
+    guard.notifications.max_history = guard.notifications.max_history.clamp(10, 500);
+    sanitize_audio_and_switcher(&mut guard);
     guard.clone()
 }
 
@@ -2144,7 +2303,10 @@ pub const STARTER_SOUNDS_TEMPLATE: &str = "\
 # pane_open = assets/sounds/pane_open.wav\n\
 # pane_close = assets/sounds/pane_close.wav\n\
 # destructive_click = assets/sounds/warning.wav\n\
-# vim_mode = assets/sounds/mode.wav\n";
+# vim_mode = assets/sounds/mode.wav\n\
+# notif_low = assets/sounds/notif_low.wav @ 0.6\n\
+# notif_normal = assets/sounds/notif_normal.wav @ 0.75\n\
+# notif_critical = assets/sounds/notif_critical.wav @ 0.9\n";
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]

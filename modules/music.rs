@@ -1,6 +1,7 @@
 // @dash-id: music
 // @dash-title: Music
 // @dash-lifecycle: stateful
+// @dash-hooks: search
 // Dashpendencies: souvlaki = { version = "0.7", default-features = false, features = ["use_zbus"] }, zbus = "3.15"
 //! YouTube Music player tab backed by `yt-dlp` and a local `mpv` IPC socket.
 //!
@@ -33,6 +34,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MPV_SOCKET: &str = "/tmp/lily-ymusic-mpv.sock";
 const APP_LOG_FILE: &str = "/tmp/lily-ymusic.log";
 const THUMB_RAM_DIR: &str = "/tmp/lily-ymusic-thumbs";
+const LIKED_MUSIC_URL: &str = "https://music.youtube.com/playlist?list=LM";
+const LOCAL_TOP100_URL: &str = "local://top-100";
+const LOCAL_TOP100_TITLE: &str = "Top 100 (Local)";
+const LOCAL_TOP100_MAX: usize = 100;
 
 fn log_msg(msg: &str) {
     let ts = SystemTime::now()
@@ -372,6 +377,14 @@ def cmd_resolve(auth_path, vid, title="", artist="", wait_flag="1"):
     url, avail_at = res
     print(json.dumps({"url": url, "available_at": avail_at}), flush=True)
 
+def cmd_rate(auth_path, vid, rating):
+    yt = get_yt(auth_path, require_auth=True)
+    rating_upper = (rating or "LIKE").strip().upper()
+    if rating_upper not in ("LIKE", "INDIFFERENT", "DISLIKE"):
+        raise RuntimeError(f"Invalid rating: {rating_upper}")
+    yt.rate_song(vid, rating_upper)
+    print(json.dumps({"ok": True, "id": vid, "rating": rating_upper}), flush=True)
+
 def main():
     mode = sys.argv[1]
     auth_path = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -387,6 +400,10 @@ def main():
         artist = sys.argv[5] if len(sys.argv) > 5 else ""
         wait_flag = sys.argv[6] if len(sys.argv) > 6 else "1"
         cmd_resolve(auth_path, vid, title, artist, wait_flag)
+    elif mode == "rate":
+        vid = sys.argv[3]
+        rating = sys.argv[4] if len(sys.argv) > 4 else "LIKE"
+        cmd_rate(auth_path, vid, rating)
 
 if __name__ == "__main__":
     main()
@@ -470,6 +487,7 @@ impl MusicStatsData {
         entry.0 += 1;
         entry.1 = track;
         self.save();
+        sync_search_index_stats(self);
     }
 
     fn record_playlist(&mut self, pl: PlaylistItem) {
@@ -480,6 +498,7 @@ impl MusicStatsData {
         entry.0 += 1;
         entry.1 = pl;
         self.save();
+        sync_search_index_stats(self);
     }
 
     fn top_playlists(&self, limit: usize) -> Vec<(u32, PlaylistItem)> {
@@ -493,6 +512,31 @@ impl MusicStatsData {
         v.sort_by(|a, b| b.0.cmp(&a.0));
         v.into_iter().take(limit).collect()
     }
+}
+
+enum Top100Action {
+    Add(TrackItem),
+    Remove(String),
+}
+
+#[derive(Clone)]
+enum OmnibarAction {
+    PlaySong(TrackItem),
+    OpenAndPlayPlaylist(PlaylistItem),
+}
+
+#[derive(Clone, Debug, Default)]
+struct MusicSearchIndex {
+    stats: MusicStatsData,
+    playlists: Vec<PlaylistItem>,
+    top100_tracks: Vec<TrackItem>,
+    cached_tracks: HashMap<String, (TrackItem, String)>,
+}
+
+static MUSIC_SEARCH_INDEX: OnceLock<Mutex<MusicSearchIndex>> = OnceLock::new();
+
+thread_local! {
+    static PENDING_OMNIBAR_ACTION: RefCell<Option<OmnibarAction>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -534,6 +578,11 @@ enum WorkerMsg {
         play_gen: u64,
         track: TrackItem,
         result: Result<String, String>,
+    },
+    RateSongResult {
+        track: TrackItem,
+        liked: bool,
+        result: Result<(), String>,
     },
 }
 
@@ -1669,11 +1718,513 @@ fn load_cached_tracks(url: &str) -> Option<Vec<TrackItem>> {
     }
 }
 
+fn playlists_meta_cache_path() -> std::path::PathBuf {
+    music_cache_dir().join("playlists_meta.json")
+}
+
+fn load_cached_playlists_meta() -> Vec<PlaylistItem> {
+    let Ok(data) = std::fs::read_to_string(playlists_meta_cache_path()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<PlaylistItem>>(&data).unwrap_or_default()
+}
+
+fn save_cached_playlists_meta(playlists: &[PlaylistItem]) {
+    let remote_only: Vec<&PlaylistItem> = playlists
+        .iter()
+        .filter(|pl| pl.url != LOCAL_TOP100_URL)
+        .collect();
+    if let Ok(json) = serde_json::to_string(&remote_only) {
+        let path = playlists_meta_cache_path();
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn insert_top100_entry(tracks: &mut Vec<TrackItem>, mut track: TrackItem) {
+    track.kind = MediaKind::Song;
+    track.list_url.clear();
+    tracks.retain(|t| t.id != track.id);
+    tracks.insert(0, track);
+    tracks.truncate(LOCAL_TOP100_MAX);
+}
+
+fn remove_top100_entry(tracks: &mut Vec<TrackItem>, track_id: &str) -> bool {
+    let before = tracks.len();
+    tracks.retain(|t| t.id != track_id);
+    tracks.len() != before
+}
+
+fn load_local_top100() -> Vec<TrackItem> {
+    let Ok(data) = std::fs::read_to_string(playlist_cache_path(LOCAL_TOP100_URL)) else {
+        return Vec::new();
+    };
+    let mut tracks = serde_json::from_str::<Vec<TrackItem>>(&data).unwrap_or_default();
+    tracks.truncate(LOCAL_TOP100_MAX);
+    tracks
+}
+
+fn save_local_top100(tracks: &[TrackItem]) {
+    let capped = &tracks[..tracks.len().min(LOCAL_TOP100_MAX)];
+    if let Ok(json) = serde_json::to_string(capped) {
+        let path = playlist_cache_path(LOCAL_TOP100_URL);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn local_top100_playlist_item() -> PlaylistItem {
+    PlaylistItem {
+        title: LOCAL_TOP100_TITLE.to_string(),
+        url: LOCAL_TOP100_URL.to_string(),
+        thumb_url: fallback_playlist_thumb(LOCAL_TOP100_URL, ""),
+        is_album: false,
+    }
+}
+
+fn with_local_top100_pinned(mut playlists: Vec<PlaylistItem>) -> Vec<PlaylistItem> {
+    playlists.retain(|pl| pl.url != LOCAL_TOP100_URL);
+    playlists.insert(0, local_top100_playlist_item());
+    playlists
+}
+
+fn add_to_local_top100(track: TrackItem) -> Vec<TrackItem> {
+    let mut tracks = load_local_top100();
+    insert_top100_entry(&mut tracks, track);
+    save_local_top100(&tracks);
+    sync_search_index_top100(&tracks);
+    tracks
+}
+
+fn remove_from_local_top100(track_id: &str) -> Vec<TrackItem> {
+    let mut tracks = load_local_top100();
+    if remove_top100_entry(&mut tracks, track_id) {
+        save_local_top100(&tracks);
+        sync_search_index_top100(&tracks);
+    }
+    tracks
+}
+
+fn update_liked_music_cache(track: &TrackItem, liked: bool) {
+    let path = playlist_cache_path(LIKED_MUSIC_URL);
+    if !path.exists() {
+        return;
+    }
+    let mut tracks = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|data| serde_json::from_str::<Vec<TrackItem>>(&data).ok())
+        .unwrap_or_default();
+    if liked {
+        if !tracks.iter().any(|t| t.id == track.id) {
+            let mut clean = track.clone();
+            clean.kind = MediaKind::Song;
+            clean.list_url.clear();
+            tracks.insert(0, clean);
+        }
+    } else {
+        tracks.retain(|t| t.id != track.id);
+    }
+    if let Ok(json) = serde_json::to_string(&tracks) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn rate_song_ytm(auth_path_opt: Option<&str>, video_id: &str, like: bool) -> Result<(), String> {
+    let python =
+        find_ytmusicapi_python().ok_or_else(|| "Python with ytmusicapi not found".to_string())?;
+    let auth_path = auth_path_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(find_ytm_auth_file)
+        .ok_or_else(|| "No YTM auth.json found".to_string())?;
+    let rating = if like { "LIKE" } else { "INDIFFERENT" };
+
+    let output = Command::new(&python)
+        .env("PATH", augmented_path_env())
+        .args(["-c", YTM_BRIDGE_PY, "rate", &auth_path, video_id, rating])
+        .output()
+        .map_err(|e| format!("Failed to run rate_song: {}", e))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let err = stderr
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .unwrap_or("ytmusicapi rate_song failed")
+        .to_string();
+    log_msg(&format!(
+        "rate_song_ytm failed for {} ({}): {}",
+        video_id, rating, err
+    ));
+    Err(err)
+}
+
+fn sync_search_index_stats(stats: &MusicStatsData) {
+    if let Some(mtx) = MUSIC_SEARCH_INDEX.get() {
+        if let Ok(mut idx) = mtx.lock() {
+            idx.stats = stats.clone();
+        }
+    }
+}
+
+fn sync_search_index_playlists(playlists: &[PlaylistItem]) {
+    if let Some(mtx) = MUSIC_SEARCH_INDEX.get() {
+        if let Ok(mut idx) = mtx.lock() {
+            let mut merged = with_local_top100_pinned(playlists.to_vec());
+            let mut seen: HashSet<String> = merged.iter().map(|p| p.url.clone()).collect();
+            for (_, pl) in idx.stats.playlist_plays.values() {
+                if seen.insert(pl.url.clone()) {
+                    merged.push(pl.clone());
+                }
+            }
+            idx.playlists = merged;
+        }
+    }
+}
+
+fn sync_search_index_tracks(playlist_url: &str, tracks: &[TrackItem]) {
+    if let Some(mtx) = MUSIC_SEARCH_INDEX.get() {
+        if let Ok(mut idx) = mtx.lock() {
+            let source_title = idx
+                .playlists
+                .iter()
+                .find(|p| p.url == playlist_url)
+                .map(|p| p.title.clone())
+                .or_else(|| {
+                    idx.stats
+                        .playlist_plays
+                        .get(playlist_url)
+                        .map(|(_, p)| p.title.clone())
+                })
+                .unwrap_or_else(|| "Cached Playlist".to_string());
+            for t in tracks {
+                if t.kind == MediaKind::Song && !t.id.is_empty() {
+                    idx.cached_tracks
+                        .entry(t.id.clone())
+                        .or_insert_with(|| (t.clone(), source_title.clone()));
+                }
+            }
+        }
+    }
+}
+
+fn sync_search_index_top100(tracks: &[TrackItem]) {
+    if let Some(mtx) = MUSIC_SEARCH_INDEX.get() {
+        if let Ok(mut idx) = mtx.lock() {
+            idx.top100_tracks = tracks.to_vec();
+            let top_pl = local_top100_playlist_item();
+            if let Some(existing) = idx.playlists.iter_mut().find(|p| p.url == LOCAL_TOP100_URL) {
+                *existing = top_pl;
+            } else {
+                idx.playlists.insert(0, top_pl);
+            }
+            for t in tracks {
+                if !t.id.is_empty() {
+                    idx.cached_tracks
+                        .entry(t.id.clone())
+                        .or_insert_with(|| (t.clone(), LOCAL_TOP100_TITLE.to_string()));
+                }
+            }
+        }
+    }
+}
+
+fn build_music_search_index_from_disk() -> MusicSearchIndex {
+    let stats = MusicStatsData::load();
+    let top100_tracks = load_local_top100();
+    let mut playlists = with_local_top100_pinned(load_cached_playlists_meta());
+    let mut seen_urls: HashSet<String> = playlists.iter().map(|p| p.url.clone()).collect();
+    for (_, pl) in stats.playlist_plays.values() {
+        if seen_urls.insert(pl.url.clone()) {
+            playlists.push(pl.clone());
+        }
+    }
+
+    let mut cached_tracks = HashMap::new();
+    for t in &top100_tracks {
+        if !t.id.is_empty() {
+            cached_tracks
+                .entry(t.id.clone())
+                .or_insert_with(|| (t.clone(), LOCAL_TOP100_TITLE.to_string()));
+        }
+    }
+    for pl in &playlists {
+        if pl.url == LOCAL_TOP100_URL {
+            continue;
+        }
+        if let Some(tracks) = load_cached_tracks(&pl.url) {
+            for t in tracks {
+                if t.kind == MediaKind::Song && !t.id.is_empty() {
+                    cached_tracks
+                        .entry(t.id.clone())
+                        .or_insert_with(|| (t, pl.title.clone()));
+                }
+            }
+        }
+    }
+
+    MusicSearchIndex {
+        stats,
+        playlists,
+        top100_tracks,
+        cached_tracks,
+    }
+}
+
+fn query_music_search_index(
+    index: &MusicSearchIndex,
+    raw_query: &str,
+) -> Vec<crate::module_api::SearchResult> {
+    let q = raw_query.trim().to_lowercase();
+    let mut results = Vec::new();
+
+    if q.is_empty() {
+        let mut played_pls: Vec<(u32, &PlaylistItem)> = index
+            .playlists
+            .iter()
+            .map(|pl| {
+                let plays = index
+                    .stats
+                    .playlist_plays
+                    .get(&pl.url)
+                    .map(|(c, _)| *c)
+                    .unwrap_or(0);
+                (plays, pl)
+            })
+            .collect();
+        played_pls.sort_by(|a, b| {
+            let a_local = a.1.url == LOCAL_TOP100_URL;
+            let b_local = b.1.url == LOCAL_TOP100_URL;
+            b_local.cmp(&a_local).then_with(|| b.0.cmp(&a.0))
+        });
+
+        for (i, (plays, pl)) in played_pls.into_iter().take(4).enumerate() {
+            let sub = if pl.url == LOCAL_TOP100_URL {
+                format!("Local Playlist - {} tracks", index.top100_tracks.len())
+            } else if plays > 0 {
+                format!("Playlist - {} plays", plays)
+            } else if pl.is_album {
+                "Cached Album".to_string()
+            } else {
+                "Cached Playlist".to_string()
+            };
+            results.push(
+                crate::module_api::SearchResult::new(
+                    pl.title.clone(),
+                    format!("playlist:{}", pl.url),
+                )
+                .subtitle(sub)
+                .score(920 - (i as i32 * 10)),
+            );
+        }
+
+        let mut seen_songs = HashSet::new();
+        for (i, (plays, track)) in index.stats.top_songs(4).into_iter().enumerate() {
+            if seen_songs.insert(track.id.clone()) {
+                results.push(
+                    crate::module_api::SearchResult::new(
+                        track.title.clone(),
+                        format!("song:{}", track.id),
+                    )
+                    .subtitle(format!("{} - {} plays", track.uploader, plays))
+                    .score(850 - (i as i32 * 10)),
+                );
+            }
+        }
+        for (i, track) in index.top100_tracks.iter().take(4).enumerate() {
+            if seen_songs.insert(track.id.clone()) {
+                results.push(
+                    crate::module_api::SearchResult::new(
+                        track.title.clone(),
+                        format!("song:{}", track.id),
+                    )
+                    .subtitle(format!("{} - {}", track.uploader, LOCAL_TOP100_TITLE))
+                    .score(800 - (i as i32 * 10)),
+                );
+            }
+        }
+        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+        results.truncate(8);
+        return results;
+    }
+
+    for pl in &index.playlists {
+        let title_lower = pl.title.to_lowercase();
+        let base_score = if title_lower == q {
+            1100
+        } else if title_lower.starts_with(&q) {
+            950
+        } else if title_lower.contains(&q) {
+            750
+        } else {
+            continue;
+        };
+        let plays = index
+            .stats
+            .playlist_plays
+            .get(&pl.url)
+            .map(|(c, _)| *c)
+            .unwrap_or(0);
+        let bonus = if pl.url == LOCAL_TOP100_URL { 20 } else { 0 } + plays.min(50) as i32;
+        let sub = if pl.url == LOCAL_TOP100_URL {
+            format!("Local Playlist - {} tracks", index.top100_tracks.len())
+        } else if plays > 0 {
+            format!("Playlist - {} plays", plays)
+        } else if pl.is_album {
+            "Cached Album".to_string()
+        } else {
+            "Cached Playlist".to_string()
+        };
+        results.push(
+            crate::module_api::SearchResult::new(pl.title.clone(), format!("playlist:{}", pl.url))
+                .subtitle(sub)
+                .score(base_score + bonus),
+        );
+    }
+
+    let top100_ids: HashSet<&str> = index.top100_tracks.iter().map(|t| t.id.as_str()).collect();
+    let mut song_candidates: HashMap<&str, (&TrackItem, u32, &str)> = HashMap::new();
+    for (id, (track, src)) in &index.cached_tracks {
+        song_candidates.insert(id.as_str(), (track, 0, src.as_str()));
+    }
+    for track in &index.top100_tracks {
+        song_candidates.insert(track.id.as_str(), (track, 0, LOCAL_TOP100_TITLE));
+    }
+    for (id, (plays, track)) in &index.stats.song_plays {
+        let src = song_candidates
+            .get(id.as_str())
+            .map(|(_, _, s)| *s)
+            .unwrap_or("Top Song");
+        song_candidates.insert(id.as_str(), (track, *plays, src));
+    }
+
+    for (id, (track, plays, src)) in song_candidates {
+        let title_lower = track.title.to_lowercase();
+        let uploader_lower = track.uploader.to_lowercase();
+        let base_score = if title_lower == q {
+            1050
+        } else if title_lower.starts_with(&q) {
+            900
+        } else if title_lower.contains(&q) {
+            720
+        } else if uploader_lower == q {
+            800
+        } else if uploader_lower.starts_with(&q) {
+            700
+        } else if uploader_lower.contains(&q) {
+            580
+        } else {
+            continue;
+        };
+        let bonus = (plays.saturating_mul(2)).min(60) as i32
+            + if top100_ids.contains(id) { 15 } else { 0 };
+        let sub = if plays > 0 {
+            format!("{} - {} plays", track.uploader, plays)
+        } else {
+            format!("{} - {}", track.uploader, src)
+        };
+        results.push(
+            crate::module_api::SearchResult::new(track.title.clone(), format!("song:{}", track.id))
+                .subtitle(sub)
+                .score(base_score + bonus),
+        );
+    }
+
+    results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+    results.truncate(8);
+    results
+}
+
+pub fn register_search(ctx: &crate::module_api::ModuleContext) {
+    let switch_tab = ctx.switch_tab.clone();
+    let events = ctx.events.clone();
+    ctx.register_search_provider(
+        crate::module_api::SearchProvider::new(
+            "music",
+            "Music",
+            ["m", "m:"],
+            |query| {
+                let Some(mtx) = MUSIC_SEARCH_INDEX.get() else {
+                    return Vec::new();
+                };
+                let Ok(index) = mtx.try_lock() else {
+                    return Vec::new();
+                };
+                query_music_search_index(&index, query)
+            },
+            move |action_id| {
+                let Some(mtx) = MUSIC_SEARCH_INDEX.get() else {
+                    return;
+                };
+                let Ok(index) = mtx.try_lock() else {
+                    return;
+                };
+                let action = if let Some(pl_url) = action_id.strip_prefix("playlist:") {
+                    index
+                        .playlists
+                        .iter()
+                        .find(|p| p.url == pl_url)
+                        .cloned()
+                        .or_else(|| {
+                            index
+                                .stats
+                                .playlist_plays
+                                .get(pl_url)
+                                .map(|(_, p)| p.clone())
+                        })
+                        .map(OmnibarAction::OpenAndPlayPlaylist)
+                } else if let Some(song_id) = action_id.strip_prefix("song:") {
+                    index
+                        .stats
+                        .song_plays
+                        .get(song_id)
+                        .map(|(_, t)| t.clone())
+                        .or_else(|| {
+                            index
+                                .top100_tracks
+                                .iter()
+                                .find(|t| t.id == song_id)
+                                .cloned()
+                        })
+                        .or_else(|| index.cached_tracks.get(song_id).map(|(t, _)| t.clone()))
+                        .map(OmnibarAction::PlaySong)
+                } else {
+                    None
+                };
+                drop(index);
+
+                if let Some(action) = action {
+                    PENDING_OMNIBAR_ACTION.with(|slot| *slot.borrow_mut() = Some(action));
+                    (switch_tab)("music");
+                    events.publish_custom("music:omnibar", "");
+                }
+            },
+        )
+        .global(false),
+    );
+
+    std::thread::spawn(|| {
+        let _ = MUSIC_SEARCH_INDEX.get_or_init(|| Mutex::new(build_music_search_index_from_disk()));
+    });
+}
+
 fn save_cached_tracks(url: &str, tracks: &[TrackItem]) {
     if !tracks.is_empty() {
         if let Ok(json) = serde_json::to_string(tracks) {
             let _ = std::fs::write(playlist_cache_path(url), json);
         }
+        sync_search_index_tracks(url, tracks);
     }
 }
 
@@ -1783,6 +2334,20 @@ fn stream_ytm_tracks(
         return;
     }
 
+    if !is_search && query_or_url == LOCAL_TOP100_URL {
+        let tracks = load_local_top100();
+        for track in tracks {
+            if active_gen.load(Ordering::Relaxed) != gen_id {
+                return;
+            }
+            let _ = tx.send(WorkerMsg::TrackStreamItem { gen_id, track });
+        }
+        if active_gen.load(Ordering::Relaxed) == gen_id {
+            let _ = tx.send(WorkerMsg::TrackStreamDone { gen_id });
+        }
+        return;
+    }
+
     if let Some(mut cached_tracks) = load_cached_tracks(&query_or_url) {
         let mut known_ids: HashSet<String> = cached_tracks.iter().map(|t| t.id.clone()).collect();
         for track in &cached_tracks {
@@ -1861,7 +2426,7 @@ fn stream_ytm_tracks(
     }
 }
 
-pub fn build_music_ui() -> Box {
+pub fn build_music_ui(ctx: &crate::module_api::ModuleContext) -> Box {
     let root = Box::builder()
         .orientation(Orientation::Vertical)
         .hexpand(true)
@@ -2165,12 +2730,19 @@ pub fn build_music_ui() -> Box {
         .valign(Align::Center)
         .child(&now_playing_lbl)
         .build();
+    let like_btn = Button::builder()
+        .label("󰋕")
+        .css_classes(vec!["plan-fmt-btn".to_string()])
+        .tooltip_text("Like current song on YouTube Music")
+        .sensitive(false)
+        .build();
     let queue_view_btn = Button::builder()
         .label("Queue (0)")
         .css_classes(vec!["plan-fmt-btn".to_string()])
         .tooltip_text("View and manage your active song queue")
         .build();
     np_header_row.append(&title_marquee_scroll);
+    np_header_row.append(&like_btn);
     np_header_row.append(&queue_view_btn);
 
     {
@@ -2364,7 +2936,17 @@ pub fn build_music_ui() -> Box {
     let player = Rc::new(RefCell::new(PlayerState::new(tx.clone())));
     let stats = Rc::new(RefCell::new(MusicStatsData::load()));
     let active_auth_path = Rc::new(RefCell::new(find_ytm_auth_file().unwrap_or_default()));
-    let all_playlists: Rc<RefCell<Vec<PlaylistItem>>> = Rc::new(RefCell::new(Vec::new()));
+    let all_playlists: Rc<RefCell<Vec<PlaylistItem>>> =
+        Rc::new(RefCell::new(vec![local_top100_playlist_item()]));
+    let liked_ids: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(
+        load_cached_tracks(LIKED_MUSIC_URL)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.id)
+            .collect(),
+    ));
+    let rating_in_flight: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+    let autoplay_first_gen: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     let current_playlist_tracks: Rc<RefCell<Vec<TrackItem>>> = Rc::new(RefCell::new(Vec::new()));
     let track_filter_query = Rc::new(RefCell::new(String::new()));
     let pending_ui_tracks: Rc<RefCell<VecDeque<(u64, TrackItem, bool)>>> =
@@ -2444,6 +3026,89 @@ pub fn build_music_ui() -> Box {
         glib::Propagation::Proceed
     });
 
+    let sync_like_btn: Rc<dyn Fn()> = {
+        let btn = like_btn.clone();
+        let player_l = player.clone();
+        let liked_l = liked_ids.clone();
+        Rc::new(move || {
+            let cur_id = player_l
+                .borrow()
+                .current_track
+                .as_ref()
+                .map(|t| t.id.clone());
+            match cur_id {
+                Some(id) => {
+                    btn.set_sensitive(true);
+                    if liked_l.borrow().contains(&id) {
+                        btn.set_label("󰋑");
+                        btn.add_css_class("active");
+                        btn.set_tooltip_text(Some("Remove Like on YouTube Music"));
+                    } else {
+                        btn.set_label("󰋕");
+                        btn.remove_css_class("active");
+                        btn.set_tooltip_text(Some("Like on YouTube Music"));
+                    }
+                }
+                None => {
+                    btn.set_sensitive(false);
+                    btn.set_label("󰋕");
+                    btn.remove_css_class("active");
+                    btn.set_tooltip_text(Some("Like current song on YouTube Music"));
+                }
+            }
+        })
+    };
+
+    {
+        let player_like = player.clone();
+        let liked_click = liked_ids.clone();
+        let in_flight_click = rating_in_flight.clone();
+        let auth_like = active_auth_path.clone();
+        let tx_like = tx.clone();
+        let sync_like = sync_like_btn.clone();
+        like_btn.connect_clicked(move |_| {
+            let Some(track) = player_like.borrow().current_track.clone() else {
+                return;
+            };
+            if !in_flight_click.borrow_mut().insert(track.id.clone()) {
+                return;
+            }
+            let want_liked = !liked_click.borrow().contains(&track.id);
+            if want_liked {
+                liked_click.borrow_mut().insert(track.id.clone());
+            } else {
+                liked_click.borrow_mut().remove(&track.id);
+            }
+            sync_like();
+
+            let auth = auth_like.borrow().clone();
+            let tx_w = tx_like.clone();
+            std::thread::spawn(move || {
+                let auth_opt = if auth.is_empty() {
+                    None
+                } else {
+                    Some(auth.as_str())
+                };
+                let result = rate_song_ytm(auth_opt, &track.id, want_liked);
+                let _ = tx_w.send(WorkerMsg::RateSongResult {
+                    track,
+                    liked: want_liked,
+                    result,
+                });
+            });
+        });
+    }
+
+    let top100_slot: Rc<RefCell<Option<Rc<dyn Fn(Top100Action)>>>> = Rc::new(RefCell::new(None));
+    let top100_action_cb: Rc<dyn Fn(Top100Action)> = {
+        let slot = top100_slot.clone();
+        Rc::new(move |act| {
+            if let Some(ref cb) = *slot.borrow() {
+                cb(act);
+            }
+        })
+    };
+
     let q_win_start = Rc::new(Cell::new(0usize));
     let refresh_queue_ui: Rc<dyn Fn()> = {
         let q_box = queue_list_box.clone();
@@ -2454,6 +3119,7 @@ pub fn build_music_ui() -> Box {
         let pp_q = play_pause_btn.clone();
         let q_ws = q_win_start.clone();
         let q_scroll_jump = q_scroll.clone();
+        let top100_q = top100_action_cb.clone();
 
         let refresh_rc: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let refresh_weak = refresh_rc.clone();
@@ -2471,6 +3137,7 @@ pub fn build_music_ui() -> Box {
                 &pp_q,
                 &refresh_weak,
                 desired_start,
+                &top100_q,
             );
             let target_y = (cur_idx.saturating_sub(2) as f64) * 56.0;
             let adj = q_scroll_jump.vadjustment();
@@ -2489,6 +3156,7 @@ pub fn build_music_ui() -> Box {
         let np_a_s = now_artist_lbl.clone();
         let pp_s = play_pause_btn.clone();
         let refresh_s = refresh_rc.clone();
+        let top100_s = top100_action_cb.clone();
 
         q_vadj.connect_value_changed(move |adj| {
             let scroll_y = adj.value().max(0.0) as usize;
@@ -2498,6 +3166,7 @@ pub fn build_music_ui() -> Box {
                 q_ws_scroll.set(desired);
                 render_queue_view(
                     &q_box_s, &q_btn_s, &player_s, &np_t_s, &np_a_s, &pp_s, &refresh_s, desired,
+                    &top100_s,
                 );
             }
         });
@@ -2562,7 +3231,9 @@ pub fn build_music_ui() -> Box {
             if url.is_empty() || title.starts_with("SEARCH:") {
                 return;
             }
-            let _ = std::fs::remove_file(playlist_cache_path(&url));
+            if url != LOCAL_TOP100_URL {
+                let _ = std::fs::remove_file(playlist_cache_path(&url));
+            }
             let new_gen = gen_ref.fetch_add(1, Ordering::Relaxed) + 1;
             let auth = auth_ref.borrow().clone();
             let tx_w = tx_ref.clone();
@@ -2581,7 +3252,9 @@ pub fn build_music_ui() -> Box {
             let auth = auth_q.borrow().clone();
             let tx_bg = tx_q.clone();
             std::thread::spawn(move || {
-                let tracks = if let Some(cached) = load_cached_tracks(&url) {
+                let tracks = if url == LOCAL_TOP100_URL {
+                    load_local_top100()
+                } else if let Some(cached) = load_cached_tracks(&url) {
                     cached
                 } else {
                     let auth_owned = if !auth.is_empty() {
@@ -2620,6 +3293,7 @@ pub fn build_music_ui() -> Box {
         let np_a_h = now_artist_lbl.clone();
         let pp_h = play_pause_btn.clone();
         let refresh_q_h = refresh_queue_ui.clone();
+        let top100_h = top100_action_cb.clone();
 
         Rc::new(move || {
             render_home_view(
@@ -2633,6 +3307,7 @@ pub fn build_music_ui() -> Box {
                 &np_a_h,
                 &pp_h,
                 &refresh_q_h,
+                &top100_h,
             );
         })
     };
@@ -2647,6 +3322,7 @@ pub fn build_music_ui() -> Box {
         let tr_box_pop = track_list_box.clone();
         let tr_lbl_pop = active_pl_title_lbl.clone();
         let view_title_pop = current_view_title.clone();
+        let view_url_pop = current_view_url.clone();
         let stream_done_pop = is_stream_finished.clone();
         let gen_pop = active_stream_gen.clone();
         let player_pop = player.clone();
@@ -2657,6 +3333,7 @@ pub fn build_music_ui() -> Box {
         let refresh_q_pop = refresh_queue_ui.clone();
         let open_pl_pop = open_playlist_or_album.clone();
         let queue_pl_pop = queue_playlist_cb.clone();
+        let top100_pop = top100_action_cb.clone();
         let q_btn_pop = queue_view_btn.clone();
         let filter_pop = track_filter_query.clone();
 
@@ -2874,12 +3551,14 @@ pub fn build_music_ui() -> Box {
             let next_scroll_card = cascade_q_timer.borrow_mut().pop_front();
             if let Some((orig_idx, track, prepend_top)) = next_scroll_card {
                 let is_search = view_title_pop.borrow().starts_with("SEARCH:");
+                let is_top100 = view_url_pop.borrow().as_str() == LOCAL_TOP100_URL;
                 let cur_gen = gen_pop.load(Ordering::Relaxed);
                 let row = build_single_track_row(
                     orig_idx,
                     cur_gen,
                     track,
                     is_search,
+                    is_top100,
                     &cur_tracks_pop,
                     &player_pop,
                     &stats_pop,
@@ -2889,6 +3568,7 @@ pub fn build_music_ui() -> Box {
                     &refresh_q_pop,
                     &open_pl_pop,
                     &queue_pl_pop,
+                    &top100_pop,
                 );
                 if prepend_top {
                     // Insert right after top_spacer (bottom-up waterfall when scrolling up!)
@@ -2955,11 +3635,13 @@ pub fn build_music_ui() -> Box {
                 let fq = filter_pop.borrow().clone();
                 if idx < WINDOW_SIZE && ws_timer.get() == 0 && fq.is_empty() {
                     ensure_spacers(&tr_box_pop, &t_spacer_timer, &b_spacer_timer);
+                    let is_top100 = view_url_pop.borrow().as_str() == LOCAL_TOP100_URL;
                     let row = build_single_track_row(
                         idx,
                         item_gen,
                         track.clone(),
                         is_search,
+                        is_top100,
                         &cur_tracks_pop,
                         &player_pop,
                         &stats_pop,
@@ -2969,6 +3651,7 @@ pub fn build_music_ui() -> Box {
                         &refresh_q_pop,
                         &open_pl_pop,
                         &queue_pl_pop,
+                        &top100_pop,
                     );
                     let prev_sibling = rows_timer
                         .borrow()
@@ -3052,6 +3735,58 @@ pub fn build_music_ui() -> Box {
                 });
             }
         });
+    }
+
+    {
+        let all_pl_t = all_playlists.clone();
+        let nav_t = nav_stack.clone();
+        let pl_box_t = playlists_box.clone();
+        let search_t = search_entry.clone();
+        let open_pl_t = open_playlist_or_album.clone();
+        let queue_pl_t = queue_playlist_cb.clone();
+        let view_url_t = current_view_url.clone();
+        let cur_tracks_t = current_playlist_tracks.clone();
+        let tr_lbl_t = active_pl_title_lbl.clone();
+        let tr_box_t = track_list_box.clone();
+        let render_win_t = render_virtual_window.clone();
+        let refresh_h_t = refresh_home_ui.clone();
+
+        *top100_slot.borrow_mut() = Some(Rc::new(move |action: Top100Action| {
+            let updated = match action {
+                Top100Action::Add(track) => add_to_local_top100(track),
+                Top100Action::Remove(track_id) => remove_from_local_top100(&track_id),
+            };
+            {
+                let mut pls = all_pl_t.borrow_mut();
+                let top_item = local_top100_playlist_item();
+                if let Some(existing) = pls.iter_mut().find(|p| p.url == LOCAL_TOP100_URL) {
+                    *existing = top_item;
+                } else {
+                    pls.insert(0, top_item);
+                }
+            }
+            let page = nav_t
+                .visible_child_name()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "home".to_string());
+            if page == "playlists" {
+                let q = search_t.text().trim().to_lowercase();
+                render_playlists_list(&pl_box_t, &all_pl_t.borrow(), &q, &open_pl_t, &queue_pl_t);
+            } else if page == "tracks" && *view_url_t.borrow() == LOCAL_TOP100_URL {
+                *cur_tracks_t.borrow_mut() = updated.clone();
+                tr_lbl_t.set_label(&format!(
+                    "{} ({})",
+                    LOCAL_TOP100_TITLE.to_uppercase(),
+                    updated.len()
+                ));
+                render_win_t(0, true);
+                if updated.is_empty() {
+                    append_empty_top100_hint(&tr_box_t);
+                }
+            } else if page == "home" {
+                refresh_h_t();
+            }
+        }));
     }
 
     {
@@ -3282,9 +4017,93 @@ pub fn build_music_ui() -> Box {
         })
     };
 
+    let handle_pending_omnibar: Rc<dyn Fn()> = {
+        let player_omni = player.clone();
+        let stats_omni = stats.clone();
+        let np_t_omni = now_playing_lbl.clone();
+        let np_a_omni = now_artist_lbl.clone();
+        let pp_omni = play_pause_btn.clone();
+        let refresh_q_omni = refresh_queue_ui.clone();
+        let sync_like_omni = sync_like_btn.clone();
+        let open_pl_omni = open_playlist_or_album.clone();
+        let gen_omni = active_stream_gen.clone();
+        let autoplay_omni = autoplay_first_gen.clone();
+        let v_stack_omni = view_stack.clone();
+
+        Rc::new(move || {
+            let Some(action) = PENDING_OMNIBAR_ACTION.with(|slot| slot.borrow_mut().take()) else {
+                return;
+            };
+            v_stack_omni.set_visible_child_name("music");
+            match action {
+                OmnibarAction::PlaySong(track) => {
+                    autoplay_omni.set(None);
+                    stats_omni.borrow_mut().record_song(track.clone());
+                    np_t_omni.set_label(&track.title);
+                    np_a_omni.set_label(&track.uploader);
+                    pp_omni.set_label("Pause");
+                    {
+                        let mut p = player_omni.borrow_mut();
+                        if p.queue.is_empty() {
+                            p.queue = vec![track.clone()];
+                            p.queue_idx = 0;
+                        } else {
+                            let insert_pos = (p.queue_idx + 1).min(p.queue.len());
+                            p.queue.insert(insert_pos, track.clone());
+                            p.queue_idx = insert_pos;
+                        }
+                        p.queue_source = QueueSource::Manual;
+                        p.play_track(track);
+                    }
+                    refresh_q_omni();
+                    sync_like_omni();
+                }
+                OmnibarAction::OpenAndPlayPlaylist(pl) => {
+                    let cached: Vec<TrackItem> = if pl.url == LOCAL_TOP100_URL {
+                        load_local_top100()
+                    } else {
+                        load_cached_tracks(&pl.url).unwrap_or_default()
+                    };
+                    open_pl_omni(pl);
+                    let cur_gen = gen_omni.load(Ordering::Relaxed);
+                    let songs: Vec<TrackItem> = cached
+                        .into_iter()
+                        .filter(|t| t.kind == MediaKind::Song)
+                        .collect();
+                    if let Some(first) = songs.first().cloned() {
+                        autoplay_omni.set(None);
+                        stats_omni.borrow_mut().record_song(first.clone());
+                        np_t_omni.set_label(&first.title);
+                        np_a_omni.set_label(&first.uploader);
+                        pp_omni.set_label("Pause");
+                        {
+                            let mut p = player_omni.borrow_mut();
+                            p.queue = songs;
+                            p.queue_idx = 0;
+                            p.queue_source = QueueSource::PlaylistSequential(cur_gen);
+                            p.play_track(first);
+                        }
+                        refresh_q_omni();
+                        sync_like_omni();
+                    } else {
+                        autoplay_omni.set(Some(cur_gen));
+                    }
+                }
+            }
+        })
+    };
+
+    let omnibar_sub = {
+        let handler = handle_pending_omnibar.clone();
+        ctx.events.subscribe_custom("music:omnibar", move |_, _| {
+            handler();
+        })
+    };
+
     refresh_home_ui();
     nav_stack.set_visible_child_name("home");
     load_playlists_action();
+    handle_pending_omnibar();
 
     let retry_pl = load_playlists_action.clone();
     err_refresh_btn.connect_clicked(move |_| retry_pl());
@@ -3401,9 +4220,11 @@ pub fn build_music_ui() -> Box {
     let cur_tracks_poll = current_playlist_tracks.clone();
     let pending_poll = pending_ui_tracks.clone();
     let view_title_poll = current_view_title.clone();
+    let view_url_poll = current_view_url.clone();
     let stream_done_poll = is_stream_finished.clone();
     let gen_poll = active_stream_gen.clone();
     let player_poll = player.clone();
+    let stats_poll = stats.clone();
     let np_title_poll = now_playing_lbl.clone();
     let np_artist_poll = now_artist_lbl.clone();
     let pp_poll = play_pause_btn.clone();
@@ -3415,6 +4236,12 @@ pub fn build_music_ui() -> Box {
     let root_weak = root.downgrade();
     let refresh_h_poll = refresh_home_ui.clone();
     let refresh_q_poll = refresh_queue_ui.clone();
+    let liked_poll = liked_ids.clone();
+    let in_flight_poll = rating_in_flight.clone();
+    let sync_like_poll = sync_like_btn.clone();
+    let autoplay_poll = autoplay_first_gen.clone();
+    let last_like_synced_track: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let _omnibar_guard = omnibar_sub;
 
     glib::timeout_add_local(Duration::from_millis(150), move || {
         if root_weak.upgrade().is_none() {
@@ -3450,14 +4277,17 @@ pub fn build_music_ui() -> Box {
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 WorkerMsg::PlaylistsLoaded(Ok((auth_path, playlists))) => {
+                    save_cached_playlists_meta(&playlists);
+                    let pinned = with_local_top100_pinned(playlists);
                     *auth_poll.borrow_mut() = auth_path;
-                    *all_pl_poll.borrow_mut() = playlists.clone();
+                    *all_pl_poll.borrow_mut() = pinned.clone();
+                    sync_search_index_playlists(&pinned);
                     v_stack_poll.set_visible_child_name("music");
-                    pl_lbl_poll.set_label(&format!("YOUR PLAYLISTS ({})", playlists.len()));
+                    pl_lbl_poll.set_label(&format!("YOUR PLAYLISTS ({})", pinned.len()));
                     pl_lbl_poll.set_tooltip_text(None);
                     render_playlists_list(
                         &pl_box_poll,
-                        &playlists,
+                        &pinned,
                         "",
                         &open_pl_poll,
                         &queue_pl_poll,
@@ -3465,9 +4295,19 @@ pub fn build_music_ui() -> Box {
                     refresh_h_poll();
                 }
                 WorkerMsg::PlaylistsLoaded(Err(e)) => {
-                    pl_lbl_poll.set_label("PLAYLISTS (AUTH FAILED - SEARCH STILL WORKS)");
+                    let local_only = vec![local_top100_playlist_item()];
+                    *all_pl_poll.borrow_mut() = local_only.clone();
+                    pl_lbl_poll.set_label("PLAYLISTS (LOCAL ONLY - AUTH FAILED)");
                     pl_lbl_poll.set_tooltip_text(Some(&e));
                     err_detail_poll.set_label(&e);
+                    render_playlists_list(
+                        &pl_box_poll,
+                        &local_only,
+                        "",
+                        &open_pl_poll,
+                        &queue_pl_poll,
+                    );
+                    refresh_h_poll();
                     v_stack_poll.set_visible_child_name("music");
                 }
                 WorkerMsg::TrackStreamStart { gen_id, title } => {
@@ -3486,6 +4326,36 @@ pub fn build_music_ui() -> Box {
                 }
                 WorkerMsg::TrackStreamItem { gen_id, track } => {
                     if gen_id == gen_poll.load(Ordering::Relaxed) {
+                        if *view_url_poll.borrow() == LIKED_MUSIC_URL
+                            && track.kind == MediaKind::Song
+                        {
+                            liked_poll.borrow_mut().insert(track.id.clone());
+                            if player_poll
+                                .borrow()
+                                .current_track
+                                .as_ref()
+                                .map(|c| c.id == track.id)
+                                .unwrap_or(false)
+                            {
+                                sync_like_poll();
+                            }
+                        }
+                        if autoplay_poll.get() == Some(gen_id) && track.kind == MediaKind::Song {
+                            autoplay_poll.set(None);
+                            stats_poll.borrow_mut().record_song(track.clone());
+                            np_title_poll.set_label(&track.title);
+                            np_artist_poll.set_label(&track.uploader);
+                            pp_poll.set_label("Pause");
+                            {
+                                let mut p = player_poll.borrow_mut();
+                                p.queue = vec![track.clone()];
+                                p.queue_idx = 0;
+                                p.queue_source = QueueSource::PlaylistSequential(gen_id);
+                                p.play_track(track.clone());
+                            }
+                            refresh_q_poll();
+                            sync_like_poll();
+                        }
                         let is_search = view_title_poll.borrow().starts_with("SEARCH:");
                         pending_poll
                             .borrow_mut()
@@ -3499,6 +4369,9 @@ pub fn build_music_ui() -> Box {
                             let count = cur_tracks_poll.borrow().len();
                             let title = view_title_poll.borrow().clone();
                             tr_lbl_poll.set_label(&format!("{} ({})", title, count));
+                            if count == 0 && *view_url_poll.borrow() == LOCAL_TOP100_URL {
+                                append_empty_top100_hint(&tr_box_poll);
+                            }
                         }
                     }
                 }
@@ -3546,7 +4419,92 @@ pub fn build_music_ui() -> Box {
                         }
                     }
                 }
+                WorkerMsg::RateSongResult {
+                    track,
+                    liked,
+                    result,
+                } => {
+                    in_flight_poll.borrow_mut().remove(&track.id);
+                    let still_current = || {
+                        player_poll
+                            .borrow()
+                            .current_track
+                            .as_ref()
+                            .map(|c| c.id == track.id)
+                            .unwrap_or(false)
+                    };
+                    match result {
+                        Ok(()) => {
+                            update_liked_music_cache(&track, liked);
+                            if still_current() {
+                                np_artist_poll.set_label(if liked {
+                                    "Liked on YouTube Music"
+                                } else {
+                                    "Removed Like"
+                                });
+                                let lbl_r = np_artist_poll.clone();
+                                let p_r = player_poll.clone();
+                                let tid = track.id.clone();
+                                let uploader = track.uploader.clone();
+                                glib::timeout_add_local_once(
+                                    Duration::from_millis(1200),
+                                    move || {
+                                        let same = p_r
+                                            .borrow()
+                                            .current_track
+                                            .as_ref()
+                                            .map(|c| c.id == tid)
+                                            .unwrap_or(false);
+                                        if same {
+                                            lbl_r.set_label(&uploader);
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if liked {
+                                liked_poll.borrow_mut().remove(&track.id);
+                            } else {
+                                liked_poll.borrow_mut().insert(track.id.clone());
+                            }
+                            sync_like_poll();
+                            log_msg(&format!("Quick Like error: {}", err));
+                            if still_current() {
+                                np_artist_poll.set_label("Like failed (check YTM auth)");
+                                let lbl_r = np_artist_poll.clone();
+                                let p_r = player_poll.clone();
+                                let tid = track.id.clone();
+                                let uploader = track.uploader.clone();
+                                glib::timeout_add_local_once(
+                                    Duration::from_millis(2000),
+                                    move || {
+                                        let same = p_r
+                                            .borrow()
+                                            .current_track
+                                            .as_ref()
+                                            .map(|c| c.id == tid)
+                                            .unwrap_or(false);
+                                        if same {
+                                            lbl_r.set_label(&uploader);
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
             }
+        }
+
+        let cur_track_id = player_poll
+            .borrow()
+            .current_track
+            .as_ref()
+            .map(|t| t.id.clone());
+        if *last_like_synced_track.borrow() != cur_track_id {
+            *last_like_synced_track.borrow_mut() = cur_track_id;
+            sync_like_poll();
         }
 
         while let Ok(event) = mpris_rx.try_recv() {
@@ -3596,6 +4554,16 @@ pub fn build_music_ui() -> Box {
     });
 
     root
+}
+
+fn append_empty_top100_hint(container: &Box) {
+    let empty = Label::builder()
+        .label("Top 100 is empty.\nRight-click any song and choose\nAdd to Top 100 to start.")
+        .justify(gtk4::Justification::Center)
+        .css_classes(vec!["fav-score-badge".to_string()])
+        .margin_top(20)
+        .build();
+    container.append(&empty);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3705,6 +4673,7 @@ fn render_home_view(
     np_artist: &Label,
     pp_btn: &Button,
     refresh_queue_ui: &Rc<dyn Fn()>,
+    top100_action_cb: &Rc<dyn Fn(Top100Action)>,
 ) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
@@ -3820,6 +4789,7 @@ fn render_home_view(
                 0,
                 track,
                 true,
+                false,
                 &dummy_tracks,
                 player,
                 stats_rc,
@@ -3829,6 +4799,7 @@ fn render_home_view(
                 refresh_queue_ui,
                 open_playlist_cb,
                 queue_playlist_cb,
+                top100_action_cb,
             );
             container.append(&row);
         }
@@ -3910,6 +4881,7 @@ fn build_single_track_row(
     stream_gen: u64,
     track: TrackItem,
     is_search_result: bool,
+    is_top100_view: bool,
     current_playlist_tracks: &Rc<RefCell<Vec<TrackItem>>>,
     player: &Rc<RefCell<PlayerState>>,
     stats_rc: &Rc<RefCell<MusicStatsData>>,
@@ -3919,6 +4891,7 @@ fn build_single_track_row(
     refresh_queue_ui: &Rc<dyn Fn()>,
     open_playlist_cb: &Rc<dyn Fn(PlaylistItem)>,
     queue_playlist_cb: &Rc<dyn Fn(String, PlaylistQueueMode)>,
+    top100_action_cb: &Rc<dyn Fn(Top100Action)>,
 ) -> Box {
     let row_box = Box::builder().orientation(Orientation::Horizontal).build();
     let card_class = match track.kind {
@@ -3941,7 +4914,7 @@ fn build_single_track_row(
         .css_classes(btn_classes)
         .hexpand(true)
         .tooltip_text(match track.kind {
-            MediaKind::Song => "Left-click to play | Right-click for Play Next / Add to Queue",
+            MediaKind::Song => "Left-click to play | Right-click for Queue / Top 100",
             MediaKind::Album => "Left-click to open Album | Right-click to queue",
             MediaKind::Playlist => "Left-click to open Playlist | Right-click to queue",
         })
@@ -4057,6 +5030,7 @@ fn build_single_track_row(
         let dur_ctx = dur_lbl.clone();
         let orig_dur_ctx = track.duration_str.clone();
         let refresh_q_ctx = refresh_queue_ui.clone();
+        let top100_ctx = top100_action_cb.clone();
 
         right_click.connect_pressed(move |_, _, _, _| {
             let Some(parent_row) = row_weak.upgrade() else {
@@ -4092,6 +5066,64 @@ fn build_single_track_row(
                 .build();
             menu_box.append(&play_next_btn);
             menu_box.append(&add_queue_btn);
+
+            if is_top100_view {
+                let move_top_btn = Button::builder()
+                    .label("Move to Top (#1)")
+                    .css_classes(vec!["fav-hide-btn".to_string()])
+                    .build();
+                let remove_top_btn = Button::builder()
+                    .label("Remove from Top 100")
+                    .css_classes(vec!["fav-hide-btn".to_string()])
+                    .build();
+                menu_box.append(&move_top_btn);
+                menu_box.append(&remove_top_btn);
+
+                let pop_mt = popover.downgrade();
+                let cb_mt = top100_ctx.clone();
+                let track_mt = track_ctx.clone();
+                move_top_btn.connect_clicked(move |_| {
+                    if let Some(p) = pop_mt.upgrade() {
+                        p.popdown();
+                    }
+                    cb_mt(Top100Action::Add(track_mt.clone()));
+                });
+
+                let pop_rt = popover.downgrade();
+                let cb_rt = top100_ctx.clone();
+                let id_rt = track_ctx.id.clone();
+                remove_top_btn.connect_clicked(move |_| {
+                    if let Some(p) = pop_rt.upgrade() {
+                        p.popdown();
+                    }
+                    cb_rt(Top100Action::Remove(id_rt.clone()));
+                });
+            } else {
+                let add_top100_btn = Button::builder()
+                    .label("Add to Top 100")
+                    .css_classes(vec!["fav-hide-btn".to_string()])
+                    .build();
+                menu_box.append(&add_top100_btn);
+
+                let pop_t = popover.downgrade();
+                let cb_t = top100_ctx.clone();
+                let track_t = track_ctx.clone();
+                let dur_t = dur_ctx.clone();
+                let orig_dur_t = orig_dur_ctx.clone();
+                add_top100_btn.connect_clicked(move |_| {
+                    if let Some(p) = pop_t.upgrade() {
+                        p.popdown();
+                    }
+                    cb_t(Top100Action::Add(track_t.clone()));
+                    dur_t.set_label("Top 100!");
+                    let dur_reset = dur_t.clone();
+                    let orig = orig_dur_t.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+                        dur_reset.set_label(&orig)
+                    });
+                });
+            }
+
             popover.set_child(Some(&menu_box));
 
             let track_pn = track_ctx.clone();
@@ -4180,6 +5212,7 @@ fn render_queue_view(
     pp_btn: &Button,
     refresh_self: &Rc<RefCell<Option<Rc<dyn Fn()>>>>,
     requested_start: usize,
+    top100_action_cb: &Rc<dyn Fn(Top100Action)>,
 ) {
     const ROW_HEIGHT_PX: i32 = 56;
     const WINDOW_SIZE: usize = 35;
@@ -4310,6 +5343,61 @@ fn render_queue_view(
             }
         });
 
+        let right_click = GestureClick::builder().button(3).build();
+        let row_weak = row.downgrade();
+        let track_q = track.clone();
+        let top100_q = top100_action_cb.clone();
+        let pos_lbl_q = pos_lbl.clone();
+        let orig_pos_q = format!("#{}", idx + 1);
+        right_click.connect_pressed(move |_, _, _, _| {
+            let Some(parent_row) = row_weak.upgrade() else {
+                return;
+            };
+            let popover = Popover::builder()
+                .css_classes(vec!["fav-popover".to_string()])
+                .autohide(true)
+                .build();
+            popover.set_parent(&parent_row);
+            popover.connect_closed(|p| {
+                let p_weak = p.downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(pop) = p_weak.upgrade() {
+                        pop.unparent();
+                    }
+                });
+            });
+            let menu_box = Box::builder()
+                .orientation(Orientation::Vertical)
+                .spacing(4)
+                .build();
+            let add_top100_btn = Button::builder()
+                .label("Add to Top 100")
+                .css_classes(vec!["fav-hide-btn".to_string()])
+                .build();
+            menu_box.append(&add_top100_btn);
+            popover.set_child(Some(&menu_box));
+
+            let pop_w = popover.downgrade();
+            let cb_q = top100_q.clone();
+            let t_q = track_q.clone();
+            let pos_fb = pos_lbl_q.clone();
+            let orig_fb = orig_pos_q.clone();
+            add_top100_btn.connect_clicked(move |_| {
+                if let Some(p) = pop_w.upgrade() {
+                    p.popdown();
+                }
+                cb_q(Top100Action::Add(t_q.clone()));
+                pos_fb.set_label("Top 100!");
+                let pos_reset = pos_fb.clone();
+                let orig_r = orig_fb.clone();
+                glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+                    pos_reset.set_label(&orig_r);
+                });
+            });
+            popover.popup();
+        });
+        btn.add_controller(right_click);
+
         let del_btn = Button::builder()
             .label("×")
             .valign(Align::Center)
@@ -4349,6 +5437,129 @@ fn render_queue_view(
     }
 }
 
-pub fn build(_ctx: &crate::module_api::ModuleContext) -> crate::module_api::ModuleHandle {
-    crate::module_api::ModuleHandle::simple(build_music_ui())
+pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::ModuleHandle {
+    crate::module_api::ModuleHandle::simple(build_music_ui(ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(id: &str, title: &str, uploader: &str) -> TrackItem {
+        TrackItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            uploader: uploader.to_string(),
+            duration_str: "3:00".to_string(),
+            thumb_url: String::new(),
+            kind: MediaKind::Song,
+            list_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn top100_prepends_new_entries_and_evicts_101st() {
+        let mut list = Vec::new();
+        for i in 1..=100 {
+            insert_top100_entry(
+                &mut list,
+                sample_track(&format!("id_{}", i), &format!("Song {}", i), "Artist"),
+            );
+        }
+        assert_eq!(list.len(), 100);
+        assert_eq!(list[0].id, "id_100");
+        assert_eq!(list[99].id, "id_1");
+
+        // Adding 101st entry puts it at index 0 and kicks off the oldest entry ("id_1")
+        insert_top100_entry(&mut list, sample_track("id_101", "Song 101", "Artist"));
+        assert_eq!(list.len(), 100);
+        assert_eq!(list[0].id, "id_101");
+        assert_eq!(list[99].id, "id_2");
+        assert!(!list.iter().any(|t| t.id == "id_1"));
+    }
+
+    #[test]
+    fn top100_deduplicates_existing_entry_to_top_and_removes() {
+        let mut list = vec![
+            sample_track("a", "First", "A"),
+            sample_track("b", "Second", "B"),
+            sample_track("c", "Third", "C"),
+        ];
+        insert_top100_entry(&mut list, sample_track("b", "Second", "B"));
+        assert_eq!(
+            list.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a", "c"]
+        );
+
+        assert!(remove_top100_entry(&mut list, "a"));
+        assert!(!remove_top100_entry(&mut list, "missing"));
+        assert_eq!(
+            list.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "c"]
+        );
+    }
+
+    #[test]
+    fn omnibar_search_queries_playlists_and_songs_and_caps_at_eight() {
+        let mut stats = MusicStatsData::default();
+        let top_song = sample_track("s1", "Midnight City", "M83");
+        stats.song_plays.insert("s1".to_string(), (12, top_song));
+
+        let mut playlists = vec![PlaylistItem {
+            title: LOCAL_TOP100_TITLE.to_string(),
+            url: LOCAL_TOP100_URL.to_string(),
+            thumb_url: String::new(),
+            is_album: false,
+        }];
+        for i in 0..4 {
+            playlists.push(PlaylistItem {
+                title: format!("Synthwave Mix {}", i),
+                url: format!("https://music.youtube.com/playlist?list=PL{}", i),
+                thumb_url: String::new(),
+                is_album: false,
+            });
+        }
+
+        let mut cached_tracks = HashMap::new();
+        cached_tracks.insert(
+            "s2".to_string(),
+            (
+                sample_track("s2", "Synthwave Dreams", "Timecop1983"),
+                "Synthwave Mix 0".to_string(),
+            ),
+        );
+        for i in 0..6 {
+            let sid = format!("sx{}", i);
+            cached_tracks.insert(
+                sid.clone(),
+                (
+                    sample_track(&sid, &format!("Synthwave Track {}", i), "Artist"),
+                    "Synthwave Mix 0".to_string(),
+                ),
+            );
+        }
+
+        let index = MusicSearchIndex {
+            stats,
+            playlists,
+            top100_tracks: vec![sample_track("s3", "Top 100 Banger", "Artist")],
+            cached_tracks,
+        };
+
+        let synth = query_music_search_index(&index, "synthwave");
+        assert_eq!(synth.len(), 8);
+        assert!(synth.iter().any(|r| r.action_id == "song:s2"));
+        assert!(synth
+            .iter()
+            .any(|r| r.action_id == "playlist:https://music.youtube.com/playlist?list=PL0"));
+
+        let top_res = query_music_search_index(&index, "top 100");
+        assert!(top_res
+            .iter()
+            .any(|r| r.action_id == format!("playlist:{}", LOCAL_TOP100_URL)));
+
+        let empty_res = query_music_search_index(&index, "");
+        assert!(!empty_res.is_empty());
+        assert!(empty_res.len() <= 8);
+    }
 }

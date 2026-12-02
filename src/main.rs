@@ -7,18 +7,21 @@
 
 #![allow(deprecated)]
 
+mod audio_ctl;
 mod config;
 mod layout;
 mod media_popout;
 mod module_api;
 mod module_loader;
 mod modules_gen;
+mod notifications;
 mod osd;
 mod polkit;
 mod session;
 mod shaders;
 mod sounds;
 mod stickies;
+mod switcher;
 mod themes;
 mod tray;
 mod weather;
@@ -109,7 +112,10 @@ fn main() {
         *reload_theme_startup.borrow_mut() = Some(reload_cb);
     });
     app.connect_shutdown(|_| {
+        switcher::shutdown();
+        audio_ctl::shutdown();
         polkit::shutdown();
+        notifications::shutdown();
         OVERLAY_HANDLES_GLOBAL.with(|slot| slot.borrow_mut().clear());
         if let Some(hook) = SHUTDOWN_HOOK_GLOBAL.with(|slot| slot.borrow_mut().take()) {
             hook();
@@ -148,7 +154,10 @@ fn main() {
             }
             let media_handle = media_popout::init_media_popout(app);
             let stickies_handle = stickies::init_stickies(app);
+            audio_ctl::init();
+            switcher::init(app);
             polkit::init(app);
+            notifications::init(app);
 
             let reload_theme = reload_theme_act
                 .borrow()
@@ -200,6 +209,10 @@ fn main() {
                        --theme <key>        Apply a theme globally by key or name\n\
                        --dash-only          With --theme, apply to Lily Dashboard only\n\
                        --osd <kind> [value] Show volume, brightness, mic, or capslock status\n\
+                       --notifications      Toggle the Notification Center\n\
+                       --dnd                Toggle Do Not Disturb\n\
+                       --switcher [dir]     Open/cycle the Alt+Tab window switcher (next, prev, close)\n\
+                       --switcher-prev      Cycle backward in the Alt+Tab window switcher\n\
                        -h, --help           Show this help"
                 );
                 return 0.into();
@@ -227,6 +240,9 @@ fn main() {
             let mut want_open = false;
             let mut want_close = false;
             let mut want_toggle = false;
+            let mut want_notifications = false;
+            let mut want_dnd = false;
+            let mut switcher_action: Option<switcher::SwitcherAction> = None;
 
             let mut i = 0;
             while i < args.len() {
@@ -253,9 +269,94 @@ fn main() {
                     "--open" => want_open = true,
                     "--close" => want_close = true,
                     "--toggle" => want_toggle = true,
+                    "--notifications" => want_notifications = true,
+                    "--dnd" => want_dnd = true,
+                    "--switcher" => {
+                        let sub = args.get(i + 1).map(|s| s.as_str());
+                        switcher_action = Some(match sub {
+                            Some("prev") => {
+                                i += 1;
+                                switcher::SwitcherAction::Prev
+                            }
+                            Some("close") => {
+                                i += 1;
+                                switcher::SwitcherAction::Close
+                            }
+                            Some("next") => {
+                                i += 1;
+                                switcher::SwitcherAction::Next
+                            }
+                            _ => switcher::SwitcherAction::Next,
+                        });
+                    }
+                    "--switcher-prev" => {
+                        switcher_action = Some(switcher::SwitcherAction::Prev);
+                    }
                     _ => {}
                 }
                 i += 1;
+            }
+
+            if let Some(action) = switcher_action {
+                switcher::trigger(app, action);
+                return 0.into();
+            }
+
+            if want_dnd {
+                match config::get().tools.notification_daemon.as_str() {
+                    "native" => {
+                        let _ = notifications::toggle_dnd();
+                    }
+                    "swaync" => {
+                        let _ = std::process::Command::new("swaync-client")
+                            .args(["-d", "-sw"])
+                            .spawn();
+                    }
+                    "dunst" => {
+                        let _ = std::process::Command::new("dunstctl")
+                            .args(["set-paused", "toggle"])
+                            .spawn();
+                    }
+                    "mako" => {
+                        let _ = std::process::Command::new("makoctl")
+                            .args(["mode", "-t", "do-not-disturb"])
+                            .spawn();
+                    }
+                    _ => {}
+                }
+                if !want_notifications
+                    && target_tab.is_none()
+                    && target_shell.is_none()
+                    && target_theme.is_none()
+                    && !want_open
+                    && !want_close
+                    && !want_toggle
+                {
+                    return 0.into();
+                }
+            }
+
+            if want_notifications {
+                match config::get().tools.notification_daemon.as_str() {
+                    "native" => notifications::toggle_center(),
+                    "swaync" => {
+                        let _ = std::process::Command::new("swaync-client")
+                            .args(["-t", "-sw"])
+                            .spawn();
+                    }
+                    "dunst" => {
+                        let _ = std::process::Command::new("dunstctl")
+                            .arg("history-pop")
+                            .spawn();
+                    }
+                    "mako" => {
+                        let _ = std::process::Command::new("makoctl")
+                            .arg("restore")
+                            .spawn();
+                    }
+                    _ => {}
+                }
+                return 0.into();
             }
 
             if let Some(shell_id) = target_shell {
@@ -550,8 +651,36 @@ fn init_theme() -> Rc<dyn Fn()> {
                 }
                 format!("rgba(128, 128, 128, {:.2})", alpha)
             };
+            let blend_hex_rgba =
+                |base_hex: &str, tint_hex: &str, tint_weight: f32, alpha: f32| -> String {
+                    let parse_rgb = |h: &str| -> (f32, f32, f32) {
+                        let c = h.trim_start_matches('#');
+                        if c.len() >= 6 {
+                            if let (Ok(r), Ok(g), Ok(b)) = (
+                                u8::from_str_radix(&c[0..2], 16),
+                                u8::from_str_radix(&c[2..4], 16),
+                                u8::from_str_radix(&c[4..6], 16),
+                            ) {
+                                return (r as f32, g as f32, b as f32);
+                            }
+                        }
+                        (28.0, 22.0, 30.0)
+                    };
+                    let (br, bg, bb) = parse_rgb(base_hex);
+                    let (tr, tg, tb) = parse_rgb(tint_hex);
+                    let w = tint_weight.clamp(0.0, 1.0);
+                    let r = (br * (1.0 - w) + tr * w).round().clamp(0.0, 255.0) as u8;
+                    let g = (bg * (1.0 - w) + tg * w).round().clamp(0.0, 255.0) as u8;
+                    let b = (bb * (1.0 - w) + tb * w).round().clamp(0.0, 255.0) as u8;
+                    format!("rgba({}, {}, {}, {:.2})", r, g, b, alpha)
+                };
 
             let glass_a = cfg.hyprland.glass_opacity.clamp(0.30, 1.0) as f32;
+            let sticky_tint_0 = blend_hex_rgba(bg_main, "e975ca", 0.14, glass_a);
+            let sticky_tint_1 = blend_hex_rgba(bg_main, "f9e2af", 0.22, glass_a);
+            let sticky_tint_2 = blend_hex_rgba(bg_main, "89b4fa", 0.22, glass_a);
+            let sticky_tint_3 = blend_hex_rgba(bg_main, "a6e3a1", 0.22, glass_a);
+            let sticky_tint_4 = blend_hex_rgba(bg_main, "cba6f7", 0.22, glass_a);
             let recessed_a = (glass_a + 0.07).min(1.0);
             let bg_main_glass = hex_to_rgba(bg_main, glass_a);
             let bg_recessed_glass = hex_to_rgba(bg_recessed, recessed_a);
@@ -840,6 +969,7 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .sidebar-sep-vertical {{ background-color: {accent1_35}; min-width: 1px; margin: 6px 4px; }}
                 
                 popover.fav-popover > contents {{ background-color: {bg_main_glass}; border: 1px solid {accent1_35}; border-radius: {r_lg}px; padding: 6px; }}
+                popover.fav-popover.floating-surface > contents {{ background-color: {bg_main_glass}; border: 1.5px solid {accent1_55}; border-radius: {r_lg}px; padding: 6px; }}
                 tooltip, tooltip.background {{ background-color: #{bg_pill}; color: #{fg_main}; border: 1px solid {accent1_35}; border-radius: {r_sm}px; padding: 4px 8px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25); }}
                 tooltip label {{ color: #{fg_main}; font-size: {fs_13}px; }}
                 window.trust-dialog-win {{ background-color: #{bg_main}; color: #{fg_main}; border: 1.5px solid #{accent1}; border-radius: {r_lg}px; }}
@@ -881,12 +1011,16 @@ fn init_theme() -> Rc<dyn Fn()> {
                 progressbar.drive-progress > trough {{ background-color: {fg_main_08}; border: none; border-radius: {r_bar}px; min-height: 10px; }}
                 progressbar.drive-progress > trough > progress {{ background-color: #{accent2}; border-radius: {r_bar}px; min-height: 10px; }}
 
+                window.lily-sticky-window {{ background-color: transparent; }}
+                .floating-surface-clip {{ border-radius: {r_outer}px; }}
+                .floating-surface {{ background-color: {bg_main_glass}; border: 2px solid #{accent1}; border-radius: {r_outer}px; color: #{fg_main}; }}
+
                 .sticky-card {{ background-color: {bg_main_glass}; border: 1px solid {accent1_55}; border-radius: {r_lg}px; }}
-                .sticky-tint-0 {{ border-color: rgba(233, 117, 202, 0.55); }}
-                .sticky-tint-1 {{ background-color: rgba(42, 36, 22, 0.72); border-color: rgba(249, 226, 175, 0.55); }}
-                .sticky-tint-2 {{ background-color: rgba(22, 30, 44, 0.72); border-color: rgba(137, 180, 250, 0.55); }}
-                .sticky-tint-3 {{ background-color: rgba(22, 38, 28, 0.72); border-color: rgba(166, 227, 161, 0.55); }}
-                .sticky-tint-4 {{ background-color: rgba(34, 24, 44, 0.72); border-color: rgba(203, 166, 247, 0.55); }}
+                .sticky-tint-0 {{ background-color: {sticky_tint_0}; border-color: rgba(233, 117, 202, 0.55); }}
+                .sticky-tint-1 {{ background-color: {sticky_tint_1}; border-color: rgba(249, 226, 175, 0.55); }}
+                .sticky-tint-2 {{ background-color: {sticky_tint_2}; border-color: rgba(137, 180, 250, 0.55); }}
+                .sticky-tint-3 {{ background-color: {sticky_tint_3}; border-color: rgba(166, 227, 161, 0.55); }}
+                .sticky-tint-4 {{ background-color: {sticky_tint_4}; border-color: rgba(203, 166, 247, 0.55); }}
                 .sticky-header {{ background-color: {bg_recessed_glass}; border-bottom: 1px solid {accent1_35}; border-top-left-radius: {r_lg}px; border-top-right-radius: {r_lg}px; padding: 4px 6px; }}
                 .sticky-mini-btn {{ background-color: {fg_main_08}; border: 1px solid transparent; border-radius: {r_xxs}px; padding: 2px 7px; min-width: 22px; min-height: 22px; color: #{fg_main}; box-shadow: none; transition: background-color 0.15s ease; }}
                 .sticky-mini-btn label {{ font-family: '{mono_font}', '{ui_font}', sans-serif; font-size: {fs_11}px; font-weight: bold; color: #{fg_main}; }}
@@ -919,6 +1053,54 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .polkit-info {{ background-color: {accent1_15}; border: 1px solid {accent1_35}; border-radius: {r_sm}px; padding: 6px 10px; color: #{fg_main}; font-family: '{ui_font}', sans-serif; font-size: {fs_12}px; }}
                 .polkit-error {{ background-color: rgba(243, 139, 168, 0.16); border: 1px solid rgba(243, 139, 168, 0.45); border-radius: {r_sm}px; padding: 6px 10px; color: #f38ba8; font-family: '{ui_font}', sans-serif; font-size: {fs_12}px; font-weight: bold; }}
                 .polkit-entry {{ font-family: '{ui_font}', sans-serif; font-size: {fs_14}px; }}
+
+                window.lily-osd-window {{ background-color: transparent; }}
+                .osd-card, .lily-osd-card {{ background-color: {bg_main_glass}; border: 2px solid #{accent1}; border-radius: {r_outer}px; padding: 12px 16px; }}
+                .lily-osd-title {{ color: #{fg_main}; font-family: '{ui_font}', sans-serif; font-size: {fs_15}px; font-weight: bold; }}
+                .lily-osd-value {{ color: #{fg_main}; font-family: '{mono_font}', monospace; font-size: {fs_14}px; }}
+                progressbar.lily-osd-level > trough {{ background-color: #{bg_recessed}; border: none; border-radius: {r_bar}px; min-height: 8px; }}
+                progressbar.lily-osd-level > trough > progress {{ background-color: #{accent2}; border: none; border-radius: {r_bar}px; min-height: 8px; }}
+
+                window.lily-notifications-window, window.lily-notif-center-window {{ background-color: transparent; }}
+                .notif-toast {{ background-color: {bg_main_glass}; border: 2px solid #{accent1}; border-radius: {r_outer}px; padding: 12px 14px; }}
+                .notif-toast.urgency-low {{ border-color: {accent1_38}; }}
+                .notif-toast.urgency-normal {{ border-color: #{accent1}; }}
+                .notif-toast.urgency-critical {{ border-color: #f38ba8; }}
+                .notif-app-lbl {{ color: #{fg_muted}; font-family: '{ui_font}', sans-serif; font-size: {fs_11}px; font-weight: bold; }}
+                .notif-time-lbl {{ color: #{fg_muted}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; }}
+                .notif-summary {{ color: #{fg_main}; font-family: '{ui_font}', sans-serif; font-size: {fs_14}px; font-weight: bold; }}
+                .notif-body {{ color: #{fg_main}; font-family: '{ui_font}', sans-serif; font-size: {fs_13}px; opacity: 0.90; }}
+                .notif-icon-frame {{ border-radius: {r_sm}px; }}
+                .notif-action-btn {{ background-color: {fg_main_08}; border: 1px solid {accent1_35}; border-radius: {r_sm}px; padding: 4px 10px; color: #{fg_main}; font-family: '{ui_font}', sans-serif; font-size: {fs_12}px; font-weight: bold; }}
+                .notif-action-btn:hover {{ background-color: {accent1_24}; border-color: #{accent2}; }}
+                .notif-otp-btn {{ background-color: {accent1_24}; border: 1px solid #{accent2}; border-radius: {r_sm}px; padding: 4px 10px; color: #{accent2}; font-family: '{mono_font}', monospace; font-size: {fs_12}px; font-weight: bold; }}
+                .notif-otp-btn:hover {{ background-color: {accent1_38}; }}
+                .notif-center-card {{ background-color: {bg_main_glass}; border: 2px solid #{accent1}; border-radius: {r_outer}px; padding: 14px; }}
+                .notif-group-box {{ background-color: {bg_recessed_glass}; border: 1px solid {accent1_35}; border-radius: {r_lg}px; padding: 8px 10px; }}
+                .notif-group-hdr {{ color: #{accent2}; font-family: '{ui_font}', sans-serif; font-size: {fs_12}px; font-weight: bold; }}
+                .notif-history-item {{ background-color: {fg_main_04}; border: 1px solid {accent1_15}; border-radius: {r_md}px; padding: 8px 10px; }}
+                .notif-history-item.urgency-critical {{ border-color: rgba(243, 139, 168, 0.65); }}
+                .notif-empty-lbl {{ color: #{fg_muted}; font-family: '{ui_font}', sans-serif; font-size: {fs_13}px; padding: 28px 12px; }}
+
+                window.lily-switcher-window {{ background-color: transparent; }}
+                .switcher-card {{ background-color: {bg_main_glass}; border: 2px solid #{accent1}; border-radius: {r_outer}px; padding: 14px 16px; }}
+                .switcher-title {{ color: #{fg_main}; font-family: '{ui_font}', sans-serif; font-size: {fs_15}px; font-weight: bold; }}
+                .switcher-count-pill {{ background-color: {fg_main_08}; border-radius: {r_sm}px; padding: 2px 8px; color: #{accent2}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; font-weight: bold; }}
+                .switcher-filter-entry {{ font-family: '{ui_font}', sans-serif; font-size: {fs_13}px; }}
+                .switcher-tile {{ background-color: {bg_recessed_glass}; border: 1px solid {accent1_15}; border-radius: {r_lg}px; padding: 10px 12px; box-shadow: none; transition: background-color 0.12s ease, border-color 0.12s ease; }}
+                .switcher-tile:hover {{ background-color: {fg_main_08}; border-color: {accent1_38}; }}
+                .switcher-tile.selected {{ background-color: {accent1_24}; border: 2px solid #{accent2}; }}
+                .switcher-tile-title {{ color: #{fg_main}; font-family: '{ui_font}', sans-serif; font-size: {fs_13}px; font-weight: bold; }}
+                .switcher-tile-class {{ color: #{fg_muted}; font-family: '{ui_font}', sans-serif; font-size: {fs_11}px; font-weight: bold; }}
+                .switcher-ws-badge {{ background-color: {fg_main_08}; border-radius: {r_xxs}px; padding: 1px 5px; color: #{fg_muted}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; }}
+                .switcher-active-badge {{ background-color: {accent1_24}; border-radius: {r_xxs}px; padding: 1px 5px; color: #{accent2}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; font-weight: bold; }}
+                .switcher-index-badge {{ color: #{accent2}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; font-weight: bold; opacity: 0.85; }}
+                .switcher-icon-fallback {{ color: #{accent2}; font-family: '{mono_font}', sans-serif; font-size: {fs_19}px; }}
+                .switcher-hint-lbl {{ color: #{fg_muted}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; opacity: 0.85; }}
+
+                .eq-band-label {{ color: #{fg_muted}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; font-weight: bold; }}
+                .eq-db-badge {{ color: #{accent2}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; font-weight: bold; }}
+                .audio-route-chip {{ background-color: {fg_main_06}; border: 1px solid {accent1_15}; border-radius: {r_sm}px; padding: 2px 7px; color: #{fg_main}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; }}
                 "#
             );
 

@@ -198,6 +198,7 @@ fn build_sticky_window(
     let win = ApplicationWindow::builder()
         .application(&app)
         .title(format!("Lily Sticky {}", note_id))
+        .css_classes(["lily-sticky-window"])
         .build();
 
     win.init_layer_shell();
@@ -237,6 +238,8 @@ fn build_sticky_window(
         .hexpand(true)
         .vexpand(true)
         .css_classes(vec![
+            "layout-block".to_string(),
+            "floating-surface".to_string(),
             "sticky-card".to_string(),
             format!("sticky-tint-{}", tint_idx.get()),
         ])
@@ -746,7 +749,15 @@ fn build_sticky_window(
         win_overlay.add_overlay(&grip);
     }
 
-    win.set_child(Some(&win_overlay));
+    let surface = crate::shaders::wrap_floating_surface(
+        &win,
+        &win_overlay,
+        crate::shaders::FloatingSurfaceOpts {
+            clip_rounded: true,
+            ..Default::default()
+        },
+    );
+    win.set_child(Some(&surface.widget));
     win.set_visible(visible);
     win
 }

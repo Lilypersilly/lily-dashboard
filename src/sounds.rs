@@ -25,6 +25,9 @@ pub enum SoundEvent {
     PaneClose,
     DestructiveClick,
     VimMode,
+    NotifLow,
+    NotifNormal,
+    NotifCritical,
 }
 
 pub const ALL_EVENTS: &[(SoundEvent, &str, &str)] = &[
@@ -41,6 +44,13 @@ pub const ALL_EVENTS: &[(SoundEvent, &str, &str)] = &[
         "Destructive Click",
     ),
     (SoundEvent::VimMode, "vim_mode", "Vim Mode"),
+    (SoundEvent::NotifLow, "notif_low", "Notification (Low)"),
+    (SoundEvent::NotifNormal, "notif_normal", "Notification (Normal)"),
+    (
+        SoundEvent::NotifCritical,
+        "notif_critical",
+        "Notification (Critical)",
+    ),
 ];
 
 impl SoundEvent {

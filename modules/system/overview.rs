@@ -129,11 +129,19 @@ pub(super) fn fetch_overview_snapshot(prev_cpu: &mut Option<(u64, u64)>) -> Over
         }
     }
 
-    if let Ok(out) = Command::new("swaync-client").arg("-D").output() {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
-            snap.dnd_enabled = Some(txt == "true");
+    match crate::config::get().tools.notification_daemon.as_str() {
+        "native" => {
+            snap.dnd_enabled = Some(crate::notifications::is_dnd());
         }
+        "swaync" => {
+            if let Ok(out) = Command::new("swaync-client").arg("-D").output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+                    snap.dnd_enabled = Some(txt == "true");
+                }
+            }
+        }
+        _ => {}
     }
 
     snap
@@ -443,6 +451,9 @@ pub(super) fn render_overview_page(
     let ref_dnd = refresh_cb.clone();
     dnd_btn.connect_clicked(move |_| {
         match crate::config::get().tools.notification_daemon.as_str() {
+            "native" => {
+                let _ = crate::notifications::toggle_dnd();
+            }
             "swaync" => {
                 let _ = Command::new("swaync-client").arg("-d").status();
             }
@@ -467,6 +478,7 @@ pub(super) fn render_overview_page(
         .build();
     notif_btn.connect_clicked(move |_| {
         match crate::config::get().tools.notification_daemon.as_str() {
+            "native" => crate::notifications::toggle_center(),
             "swaync" => {
                 let _ = Command::new("swaync-client").arg("-t").spawn();
             }

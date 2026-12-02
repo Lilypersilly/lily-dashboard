@@ -251,7 +251,10 @@ fn populate_ws_preview_popover(popover: &Popover, data: WsPreviewData) {
             .css_classes(vec!["plan-subnote".to_string()])
             .build();
         content.append(&empty);
-        popover.set_child(Some(&content));
+        let grade_bin = crate::shaders::ColorGradeBin::new();
+        grade_bin.set_child(Some(&content));
+        crate::shaders::register_aux_grade_bin(&grade_bin);
+        popover.set_child(Some(&grade_bin));
         return;
     }
 
@@ -456,7 +459,10 @@ fn populate_ws_preview_popover(popover: &Popover, data: WsPreviewData) {
     }
 
     content.append(&list_box);
-    popover.set_child(Some(&content));
+    let grade_bin = crate::shaders::ColorGradeBin::new();
+    grade_bin.set_child(Some(&content));
+    crate::shaders::register_aux_grade_bin(&grade_bin);
+    popover.set_child(Some(&grade_bin));
 }
 
 fn fetch_workspaces() -> Vec<WorkspaceItem> {
@@ -552,7 +558,10 @@ pub fn build_workspaces_widget() -> GtkBox {
                             old.unparent();
                         }
                         let pop = Popover::builder()
-                            .css_classes(vec!["fav-popover".to_string()])
+                            .css_classes(vec![
+                                "fav-popover".to_string(),
+                                "floating-surface".to_string(),
+                            ])
                             .autohide(false)
                             .has_arrow(true)
                             .position(PositionType::Bottom)
@@ -864,6 +873,7 @@ pub fn build_status_strip() -> GtkBox {
 
     notif_btn.connect_clicked(move |_| {
         match crate::config::get().tools.notification_daemon.as_str() {
+            "native" => crate::notifications::toggle_center(),
             "swaync" => {
                 let _ = Command::new("swaync-client").args(["-t", "-sw"]).spawn();
             }
@@ -934,6 +944,9 @@ pub fn build_status_strip() -> GtkBox {
     let ref_rc = refresh_non_swaync.clone();
     right_click.connect_pressed(move |_, _, _, _| {
         match crate::config::get().tools.notification_daemon.as_str() {
+            "native" => {
+                let _ = crate::notifications::toggle_dnd();
+            }
             "swaync" => {
                 let _ = Command::new("swaync-client").args(["-d", "-sw"]).spawn();
             }
@@ -989,30 +1002,52 @@ pub fn build_status_strip() -> GtkBox {
         }
     });
 
-    let notif_lbl_r = notif_lbl.clone();
-    let notif_btn_r = notif_btn.clone();
+    let apply_badge_state = {
+        let notif_lbl_u = notif_lbl.clone();
+        let notif_btn_u = notif_btn.clone();
+        Rc::new(move |unread: u32, dnd: bool| {
+            let daemon = crate::config::get().tools.notification_daemon;
+            notif_btn_u.set_visible(daemon != "none");
+            let text = if dnd {
+                if unread > 0 {
+                    format!("󰂛 {}", unread)
+                } else {
+                    "󰂛".to_string()
+                }
+            } else if unread > 0 {
+                format!("󰂚 {}", unread)
+            } else {
+                "󰂚".to_string()
+            };
+            notif_lbl_u.set_label(&text);
+            if unread > 0 {
+                notif_btn_u.add_css_class("notif-unread");
+            } else {
+                notif_btn_u.remove_css_class("notif-unread");
+            }
+        })
+    };
+
+    let apply_native = apply_badge_state.clone();
+    let notif_btn_cb = notif_btn.clone();
+    crate::notifications::register_badge_callback(Rc::new(move |unread, dnd| {
+        if crate::config::get().tools.notification_daemon == "native" {
+            apply_native(unread, dnd);
+        } else {
+            let daemon = crate::config::get().tools.notification_daemon;
+            notif_btn_cb.set_visible(daemon != "none");
+        }
+    }));
+
+    let apply_ext = apply_badge_state;
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let mut latest = None;
         while let Ok(st) = rx_n.try_recv() {
             latest = Some(st);
         }
         if let Some(st) = latest {
-            let text = if st.dnd {
-                if st.unread > 0 {
-                    format!("󰂛 {}", st.unread)
-                } else {
-                    "󰂛".to_string()
-                }
-            } else if st.unread > 0 {
-                format!("󰂚 {}", st.unread)
-            } else {
-                "󰂚".to_string()
-            };
-            notif_lbl_r.set_label(&text);
-            if st.unread > 0 {
-                notif_btn_r.add_css_class("notif-unread");
-            } else {
-                notif_btn_r.remove_css_class("notif-unread");
+            if crate::config::get().tools.notification_daemon != "native" {
+                apply_ext(st.unread, st.dnd);
             }
         }
         glib::ControlFlow::Continue

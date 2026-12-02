@@ -1,5 +1,180 @@
 ================================================================================
                   LILY DASHBOARD — PATCH NOTES
+Version 5 (2026-12-02)
+================================================================================
+
+FEATURE 1: UNIFIED THEME & SHADER INHERITANCE FOR ALL FLOATING WIDGETS
+================================================================================
+
+- **Shared Floating Surface Wrapper (`src/shaders.rs`, `src/module_api.rs`)**:
+  - Generalized `ModuleContext::wrap_with_style_shaders_opts` into core
+    `shaders::wrap_floating_surface(window, content, FloatingSurfaceOpts)` ->
+    `FloatingSurfaceHandle`, sharing one `GtkOverlay` + `ColorGradeBin` +
+    `OverlayShaderHost` (`backdrop.frag`, `overlay.frag`, opt-in `post.frag`)
+    pipeline across all secondary layer-shell windows.
+  - Added `active: bool` gating and `shaders::set_overlay_host_active(host_id,
+    active)` so `OverlayShaderHost`s pause `FrameClock` ticks and hide shader
+    slots cleanly when collapsed without tearing down GL contexts.
+  - Added `.floating-surface` and `.floating-surface-clip` CSS contracts in
+    `src/main.rs` across all floating windows.
+
+- **Unified Standalone Layer-Shell Windows & `0 Hz` Idle**:
+  - `src/osd.rs` (`lily-osd`): Removed hardcoded inline `CssProvider`, moved OSD
+    styles into `src/main.rs` theme CSS, added `.layout-block` /
+    `.floating-surface` / `.osd-card`, and wrapped the card in
+    `wrap_floating_surface`.
+  - `src/polkit.rs` (`lily-polkit`): Migrated from standalone `ColorGradeBin` to
+    `wrap_floating_surface` with `.layout-block` / `.floating-surface` /
+    `.polkit-card`.
+  - `src/stickies.rs` (`lily-sticky`) & `src/main.rs`: Wrapped sticky notes in
+    `wrap_floating_surface` (`.layout-block`, `.floating-surface`,
+    `.sticky-card`), and replaced hardcoded dark `.sticky-tint-1..4` hex
+    backgrounds with palette-blended pastel tints over `@bg_main` at
+    `glass_opacity` so light and dark themes keep contrast.
+  - `src/media_popout.rs` (`lily-media-popout`): Wrapped both `pill_btn` and
+    `card` in `wrap_floating_surface` (`active_while_mapped: false`), driving
+    `set_active` from `sync_reveal` so the collapsed 6px edge sliver drops to
+    `0 Hz` idle GPU usage with zero backdrop bleed.
+  - `src/tray.rs`: Added `.floating-surface` and `ColorGradeBin` inheritance to
+    the workspace hover preview popover.
+
+FEATURE 2: NATIVE NOTIFICATION DAEMON & ACTIONABLE NOTIFICATION CENTER
+================================================================================
+
+- **Built-In Freedesktop Notification Daemon (`src/notifications.rs`)**:
+  - Claims `org.freedesktop.Notifications` (`/org/freedesktop/Notifications`) on
+    the session bus over `zbus` (`RequestNameFlags::DoNotQueue`) when
+    `tools.notification_daemon == "native"`, reporting clean conflict status if
+    an external daemon (`swaync`/`dunst`/`mako`) already owns the name.
+  - Implements `GetCapabilities`, `GetServerInformation`, `Notify`,
+    `CloseNotification`, `NotificationClosed`, and `ActionInvoked`, supporting
+    `replaces_id`, urgency levels (`low`, `normal`, `critical`), HTML/markup
+    sanitization, `image-data`/`icon_data` RGBA conversion, `image-path`,
+    `app_icon`, paired action buttons, and `resident`/`transient`/`suppress-sound`
+    hints.
+
+- **Click-Through Toast Overlay & Urgency Sounds (`lily-notifications`)**:
+  - Corner-anchored `Layer::Overlay` toast stack wrapped in
+    `wrap_floating_surface`, using per-toast `surface.set_input_region()` so
+    gaps between cards remain click-through and unmapping (`0 Hz` idle) when
+    empty.
+  - Supports hover-to-pause timeout, click-to-act/dismiss, urgency sound events
+    (`notif_low`, `notif_normal`, `notif_critical` in `src/sounds.rs`), and 4–8
+    digit 2FA/OTP code detection with one-click `wl-copy`.
+
+- **RAM-Only Actionable Notification Center (`lily-notification-center`)**:
+  - Stores history strictly in a bounded RAM `VecDeque` ring buffer (default 100
+    items, zero disk writes), grouped by `app_name` with per-app mute toggles
+    (`notifications.muted_apps`), Do Not Disturb (`notifications.dnd`), group/all
+    clear, action buttons, and OTP copy buttons.
+
+- **Config, CLI, Tray & System UI (`src/config.rs`, `src/main.rs`, `src/tray.rs`,
+  `modules/system/settings.rs`, `modules/system/overview.rs`,
+  `src/module_loader.rs`)**:
+  - Added `NotificationsConfig` (`corner`, `default_timeout_ms`,
+    `max_visible_toasts`, `max_history`, `dnd`, `muted_apps`, `play_sounds`,
+    `show_otp_copy`) and `"native"` option in `ToolsConfig.notification_daemon`.
+  - Added `--notifications` and `--dnd` CLI flags, zero-polling tray badge
+    push callback + left/right click controls, `System -> Overview` native DND
+    & center hooks, `System -> Settings -> Notification Daemon` controls + test
+    trigger, and updated `OFFICIAL_MODULE_HASHES` for `system/mod.rs`.
+
+FEATURE 3: MUSIC TAB QOL — QUICK LIKE, RUN OMNIBAR SEARCH & LOCAL TOP 100
+================================================================================
+
+- **Quick Like Button (`modules/music.rs`)**:
+  - Added `rate` mode (`cmd_rate`) to `YTM_BRIDGE_PY` calling
+    `yt.rate_song(vid, "LIKE" | "INDIFFERENT")` via the existing `auth.json`
+    session on a background thread (`rate_song_ytm` +
+    `WorkerMsg::RateSongResult`).
+  - Added a monochrome heart button (`󰋕` / `󰋑`) to `player_dock`
+    (`np_header_row`) with optimistic UI state, automatic rollback on error,
+    and local `LM` cache sync when present.
+
+- **Run Omnibar Search Provider (`@dash-hooks: search`, `modules/music.rs`,
+  `src/modules_gen.rs`)**:
+  - Added `pub fn register_search(ctx)` with prefixes `["m", "m:"]` backed by
+    an off-main-thread `MUSIC_SEARCH_INDEX` (`music_stats.json`,
+    `playlists_meta.json`, local Top 100, and cached playlists) without eagerly
+    building the Music widget tree.
+  - Selecting a song or playlist switches to the `music` tab and triggers
+    playback via `EventBus` (`"music:omnibar"`) and `PENDING_OMNIBAR_ACTION`
+    (auto-starting the first song when launching uncached playlists).
+
+- **Local Cache-Only Top 100 Playlist (`modules/music.rs`)**:
+  - Pinned **Top 100 (Local)** (`local://top-100`) at the top of Playlists,
+    persisted strictly in `~/.config/lily-dashboard/music_cache/` with zero
+    remote network sync (`stream_ytm_tracks`, `refresh_tracks_btn`, and
+    `queue_playlist_cb` guarded for local-only access).
+  - Added right-click **Add to Top 100** on song rows (playlists, search,
+    home) and queue rows: prepends/moves entries to `#1` and evicts entry `101`
+    once full; inside Top 100, right-click also provides **Move to Top (#1)**
+    and **Remove from Top 100**.
+
+- **Tests, Hash & Docs (`src/module_loader.rs`, `roadmap.md`, `README.md`)**:
+  - Added unit tests for Top 100 prepend/eviction/deduplication/removal and
+    omnibar query ranking, updated `OFFICIAL_MODULE_HASHES` for `music.rs`,
+    and updated `roadmap.md` and `README.md`.
+
+FEATURE 4: NATIVE ALT+TAB WINDOW SWITCHER / OVERVIEW
+================================================================================
+
+- **Centered `Layer::Overlay` Window Switcher (`src/switcher.rs`, `src/main.rs`)**:
+  - Lazy-initialized `lily-switcher` overlay wrapped in
+    `shaders::wrap_floating_surface` (`clip_rounded: true`, `0 Hz` idle GPU
+    when hidden) with `KeyboardMode::Exclusive` and active-monitor binding.
+  - Queries `hyprctl clients -j`, `hyprctl activewindow -j`, and
+    `hyprctl activeworkspace -j`, filtering mapped windows and ordering by
+    active state and `focusHistoryID`.
+  - Resolves app icons via RAM-cached nullable `gio::AppInfo::commandline()`
+    lookups with monochrome Nerd Font (`󰖯`) fallback.
+  - Supports `--switcher [next|prev|close]` and `--switcher-prev` CLI flags,
+    `Tab`/`Shift+Tab`, 2D Vim `h`/`j`/`k`/`l` & arrow movement, `1`–`9` direct
+    focus, instant type-to-filter (`/` or printable keys + `filter_entry`
+    activation), `All WS` / `Current WS` scope toggle (`Ctrl+A`), `Stay Open`
+    (default) vs `Release Alt` header toggle (`switcher.confirm_on_alt_release`),
+    and `Delete` to close a highlighted window.
+  - Dispatches focus and close via `config::hypr_focus_window` /
+    `config::hypr_close_window` (supporting both Hyprlua `hl.dsp.focus` /
+    `hl.dsp.window.close` and classic Hyprland) after dropping
+    `KeyboardMode::Exclusive` before hiding.
+  - Added quick-bind rows for `Window Switcher` (`ALT+Tab`) and `Switcher Prev`
+    (`ALT+SHIFT+Tab`) in `modules/system/keybinds.rs`, plus `.switcher-*` CSS
+    classes in `src/main.rs`.
+
+FEATURE 5: BUILT-IN AUDIO EQUALIZER & PER-APP SINK ROUTING
+================================================================================
+
+- **PipeWire Filter-Chain 6-Band Equalizer (`src/audio_ctl.rs`,
+  `modules/system/audio.rs`)**:
+  - Added an opt-in PipeWire `libpipewire-module-filter-chain` virtual EQ sink
+    (`lily-eq-sink` → `lily-eq-output`) driven by an ephemeral tmpfs config
+    (`$XDG_RUNTIME_DIR/lily-dashboard-eq.conf`) with self-loop prevention and
+    configurable physical target output.
+  - Supports 6 biquad bands (`60Hz`, `170Hz`, `500Hz`, `1.5kHz`, `4kHz`,
+    `10kHz` in `[-12.0, 12.0]` dB), 6 built-in presets (`Flat`, `Bass Boost`,
+    `Vocal`, `Night Mode`, `Clarity`, `V-Shape`), user-saved custom curves,
+    live zero-dropout `pw-cli set-param <node_id> Props` updates, and
+    coalesced slider/disk writes (`config.json`).
+
+- **Event-Driven Per-App Sink Routing (`src/audio_ctl.rs`,
+  `modules/system/audio.rs`, `src/config.rs`)**:
+  - Added `SwitcherConfig` and `AudioConfig` (`AudioEqConfig` +
+    `AppAudioRoute`) in `src/config.rs`.
+  - Runs an event-driven `pactl subscribe` watcher (active only when at least
+    one enabled `AppAudioRoute` exists, `0%` idle overhead when unused) to move
+    matching `application.process.binary` / `application.name` streams to their
+    configured sink without overriding manual moves on active streams or
+    touching `lily-eq-output`.
+  - Upgraded `System -> Sound` (`modules/system/audio.rs`) with per-stream
+    output sink pickers, one-click `Pin Rule` / `Pinned` toggles, and an
+    `AUTO-ROUTING RULES` manager with `Apply Now` and custom rule creation.
+  - Updated `OFFICIAL_MODULE_HASHES` for `system/mod.rs` in
+    `src/module_loader.rs` and added unit tests in `src/switcher.rs` and
+    `src/audio_ctl.rs`.
+
+================================================================================
+                  LILY DASHBOARD — PATCH NOTES
 Version 4 (2026-12-02)
 ================================================================================
 

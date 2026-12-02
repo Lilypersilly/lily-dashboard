@@ -202,6 +202,7 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
     let card_revealer = Revealer::builder()
         .transition_type(RevealerTransitionType::SlideUp)
         .transition_duration(200)
+        .halign(Align::End)
         .reveal_child(false)
         .build();
 
@@ -211,6 +212,7 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
         .width_request(260)
         .css_classes(vec![
             "layout-block".to_string(),
+            "floating-surface".to_string(),
             "media-popout-card".to_string(),
         ])
         .build();
@@ -301,28 +303,37 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
     card.append(&card_title);
     card.append(&card_artist);
     card.append(&controls_row);
-    card_revealer.set_child(Some(&card));
+    let card_surface = crate::shaders::wrap_floating_surface(
+        &win,
+        &card,
+        crate::shaders::FloatingSurfaceOpts {
+            active_while_mapped: false,
+            clip_rounded: true,
+            ..Default::default()
+        },
+    );
+    card_surface.widget.set_halign(Align::End);
+    card_revealer.set_child(Some(&card_surface.widget));
 
     // --- PILL REVEALER (pops up when dashboard is open or sliver is hovered) ---
     let pill_revealer = Revealer::builder()
         .transition_type(RevealerTransitionType::SlideUp)
         .transition_duration(180)
+        .halign(Align::End)
         .reveal_child(false)
         .build();
 
-    let pill_btn = Button::builder()
-        .halign(Align::End)
-        .margin_bottom(2)
+    let pill_box = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
         .css_classes(vec![
             "layout-block".to_string(),
+            "floating-surface".to_string(),
             "media-popout-pill".to_string(),
         ])
         .tooltip_text("Left-click to expand | Middle-click to Play/Pause")
         .build();
-    let pill_row = Box::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(8)
-        .build();
+    pill_box.set_cursor_from_name(Some("pointer"));
     let pill_icon = Label::builder()
         .label("")
         .css_classes(vec!["power-btn-lbl".to_string()])
@@ -333,10 +344,22 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
         .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(vec!["media-pill-lbl".to_string()])
         .build();
-    pill_row.append(&pill_icon);
-    pill_row.append(&pill_title);
-    pill_btn.set_child(Some(&pill_row));
-    pill_revealer.set_child(Some(&pill_btn));
+    pill_box.append(&pill_icon);
+    pill_box.append(&pill_title);
+    let pill_surface = crate::shaders::wrap_floating_surface(
+        &win,
+        &pill_box,
+        crate::shaders::FloatingSurfaceOpts {
+            active_while_mapped: false,
+            clip_rounded: true,
+            ..Default::default()
+        },
+    );
+    pill_surface.widget.set_halign(Align::End);
+    pill_surface.widget.set_hexpand(false);
+    pill_surface.widget.set_vexpand(false);
+    pill_surface.widget.set_margin_bottom(2);
+    pill_revealer.set_child(Some(&pill_surface.widget));
 
     // --- ULTRA-MINIMAL GAP SLIVER (fits inside the ~8px gap at the bottom edge of the screen!) ---
     let sliver = Box::builder()
@@ -351,10 +374,7 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
     root.append(&card_revealer);
     root.append(&pill_revealer);
     root.append(&sliver);
-    let grade_bin = crate::shaders::ColorGradeBin::new();
-    grade_bin.set_child(Some(&root));
-    crate::shaders::register_aux_grade_bin(&grade_bin);
-    win.set_child(Some(&grade_bin));
+    win.set_child(Some(&root));
 
     let enabled_flag = Arc::new(AtomicBool::new(
         crate::config::get().layout.chrome.show_media_popout,
@@ -370,8 +390,12 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
         let hov = is_hovered.clone();
         let dash = dash_is_open.clone();
         let sliv = sliver.clone();
+        let pill_surf = pill_surface.clone();
+        let card_surf = card_surface.clone();
         Rc::new(move || {
             let show_pill = dash.get() || hov.get() || exp.get();
+            pill_surf.set_active(show_pill);
+            card_surf.set_active(exp.get());
             pill_rev.set_reveal_child(show_pill);
             card_rev.set_reveal_child(exp.get());
             if show_pill {
@@ -408,14 +432,16 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
     }
     win.add_controller(motion);
 
-    // Toggle expanded card on pill click
+    // Toggle expanded card on pill left-click
     {
         let exp_c = is_expanded.clone();
         let sync = sync_reveal.clone();
-        pill_btn.connect_clicked(move |_| {
+        let left_click = GestureClick::builder().button(1).build();
+        left_click.connect_pressed(move |_, _, _, _| {
             exp_c.set(!exp_c.get());
             sync();
         });
+        pill_box.add_controller(left_click);
     }
     {
         let exp_c = is_expanded.clone();
@@ -431,7 +457,7 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
     mid_click.connect_pressed(move |_, _, _, _| {
         let _ = Command::new("playerctl").arg("play-pause").spawn();
     });
-    pill_btn.add_controller(mid_click);
+    pill_box.add_controller(mid_click);
 
     // Media control buttons
     prev_btn.connect_clicked(move |_| {

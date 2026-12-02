@@ -61,7 +61,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "music.rs",
-        "2ec7664f8085a06a7bfb7e8abac0d89d38ed8df30ab77b0c8610128cb2c1e6a1",
+        "420161808ca5926e6b6aa3d7af1e14805016c7dcfd07cd7985b0d259f1d68b2e",
     ),
     (
         "passwords.rs",
@@ -81,7 +81,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "system/mod.rs",
-        "aaa45dff90c9d58192365aeafe52f70da1f0a487f6855a8233198c2ecbe20c40",
+        "11e8957b0bf547fc140dcdb8cf59c55abfd8339d45f4dc57fe6a9852ba9146f1",
     ),
     (
         "tasks.rs",

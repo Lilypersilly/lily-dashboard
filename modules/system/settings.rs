@@ -2959,6 +2959,7 @@ pub(super) fn render_settings_page(
             &apps_card,
             "Notification Daemon",
             &[
+                ("native", "Native"),
                 ("swaync", "swaync"),
                 ("dunst", "dunst"),
                 ("mako", "mako"),
@@ -2967,9 +2968,125 @@ pub(super) fn render_settings_page(
             &cfg.tools.notification_daemon,
             Rc::new(move |val| {
                 crate::config::update(|c| c.tools.notification_daemon = val);
+                crate::notifications::sync_daemon_from_config();
                 render_settings_page(&c_box, &rel_t, &app_t);
             }),
         );
+
+        if cfg.tools.notification_daemon == "native" {
+            let status_lbl = Label::builder()
+                .label(&format!(
+                    "Status: {}",
+                    crate::notifications::status_summary()
+                ))
+                .halign(Align::Start)
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build();
+            apps_card.append(&status_lbl);
+
+            let c_corner = container.clone();
+            let rel_corner = reload_theme.clone();
+            let app_corner = apply_tabs.clone();
+            make_choice_group(
+                &apps_card,
+                "Toast Corner",
+                &[
+                    ("top-right", "Top Right"),
+                    ("top-left", "Top Left"),
+                    ("bottom-right", "Bottom Right"),
+                    ("bottom-left", "Bottom Left"),
+                ],
+                &cfg.notifications.corner,
+                Rc::new(move |val| {
+                    crate::config::update(|c| c.notifications.corner = val);
+                    crate::notifications::sync_daemon_from_config();
+                    render_settings_page(&c_corner, &rel_corner, &app_corner);
+                }),
+            );
+
+            let c_to = container.clone();
+            let rel_to = reload_theme.clone();
+            let app_to = apply_tabs.clone();
+            let cur_to = cfg.notifications.default_timeout_ms.to_string();
+            make_choice_group(
+                &apps_card,
+                "Default Toast Timeout",
+                &[
+                    ("3000", "3s"),
+                    ("5000", "5s"),
+                    ("8000", "8s"),
+                    ("12000", "12s"),
+                ],
+                &cur_to,
+                Rc::new(move |val| {
+                    let ms = val.parse::<u32>().unwrap_or(5000);
+                    crate::config::update(|c| c.notifications.default_timeout_ms = ms);
+                    render_settings_page(&c_to, &rel_to, &app_to);
+                }),
+            );
+
+            let c_snd = container.clone();
+            let rel_snd = reload_theme.clone();
+            let app_snd = apply_tabs.clone();
+            make_choice_group(
+                &apps_card,
+                "Notification Sounds",
+                &[("true", "Enabled"), ("false", "Muted")],
+                if cfg.notifications.play_sounds {
+                    "true"
+                } else {
+                    "false"
+                },
+                Rc::new(move |val| {
+                    let en = val == "true";
+                    crate::config::update(|c| c.notifications.play_sounds = en);
+                    render_settings_page(&c_snd, &rel_snd, &app_snd);
+                }),
+            );
+
+            let c_otp = container.clone();
+            let rel_otp = reload_theme.clone();
+            let app_otp = apply_tabs.clone();
+            make_choice_group(
+                &apps_card,
+                "2FA / OTP One-Click Copy",
+                &[("true", "Enabled"), ("false", "Off")],
+                if cfg.notifications.show_otp_copy {
+                    "true"
+                } else {
+                    "false"
+                },
+                Rc::new(move |val| {
+                    let en = val == "true";
+                    crate::config::update(|c| c.notifications.show_otp_copy = en);
+                    render_settings_page(&c_otp, &rel_otp, &app_otp);
+                }),
+            );
+
+            let action_row = Box::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(8)
+                .build();
+            let test_btn = Button::builder()
+                .label("Send Test Notification")
+                .css_classes(vec!["primary-btn".to_string()])
+                .build();
+            test_btn.connect_clicked(|_| {
+                crate::notifications::send_test_notification();
+            });
+            let open_btn = Button::builder()
+                .label("Toggle Notification Center")
+                .css_classes(vec!["plan-fmt-btn".to_string()])
+                .build();
+            open_btn.connect_clicked(|_| {
+                crate::notifications::toggle_center();
+            });
+            action_row.append(&test_btn);
+            action_row.append(&open_btn);
+            apps_card.append(&action_row);
+        }
     }
 
     // 3e. Clock Click Action

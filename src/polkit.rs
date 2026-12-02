@@ -6,7 +6,7 @@
 //! `gtk4-layer-shell` modal prompt styled with the active Lily Dashboard theme.
 
 use crate::config;
-use crate::shaders::{register_aux_grade_bin, ColorGradeBin};
+use crate::shaders::{wrap_floating_surface, FloatingSurfaceOpts};
 use crate::sounds::{self, SoundEvent};
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -1195,7 +1195,7 @@ fn build_polkit_dialog(app: &Application, req: AuthRequest) -> ActiveDialog {
         .orientation(Orientation::Vertical)
         .spacing(12)
         .width_request(420)
-        .css_classes(["polkit-card", "sys-card"])
+        .css_classes(["layout-block", "floating-surface", "polkit-card", "sys-card"])
         .build();
 
     // Header row
@@ -1416,10 +1416,15 @@ fn build_polkit_dialog(app: &Application, req: AuthRequest) -> ActiveDialog {
         glib::Propagation::Proceed
     });
 
-    let grade_bin = ColorGradeBin::new();
-    grade_bin.set_child(Some(&card));
-    register_aux_grade_bin(&grade_bin);
-    window.set_child(Some(&grade_bin));
+    let surface = wrap_floating_surface(
+        &window,
+        &card,
+        FloatingSurfaceOpts {
+            clip_rounded: true,
+            ..Default::default()
+        },
+    );
+    window.set_child(Some(&surface.widget));
 
     ActiveDialog {
         request: req,

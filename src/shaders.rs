@@ -16,7 +16,10 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use gtk4::{graphene, Box as GtkBox, GLArea, TickCallbackId, Widget, Window};
+use gtk4::{
+    graphene, Box as GtkBox, EventControllerMotion, GLArea, Overflow, Overlay, TickCallbackId,
+    Widget, Window,
+};
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::fs;
@@ -1364,6 +1367,7 @@ struct OverlayShaderHost {
     mouse_override: Rc<Cell<(f32, f32)>>,
     follow_drawer_progress: bool,
     mapped: bool,
+    active: bool,
     tick_id: Option<TickCallbackId>,
     last_render_us: Option<i64>,
     needs_immediate_frame: bool,
@@ -2458,8 +2462,8 @@ fn sync_hosts_locked(r: &mut ShaderRuntime) -> (Vec<GLArea>, Vec<ColorGradeBin>)
     for oh in &mut r.overlay_hosts {
         if let Some(bin) = oh.grade_bin.upgrade() {
             bin.set_grade(grade);
-            bin.set_post_active(post_active);
-            if post_active {
+            bin.set_post_active(post_active && oh.active);
+            if post_active && oh.active {
                 queue_bins.push(bin);
             }
         }
@@ -2473,6 +2477,9 @@ fn sync_hosts_locked(r: &mut ShaderRuntime) -> (Vec<GLArea>, Vec<ColorGradeBin>)
                 oh.follow_drawer_progress,
                 &mut queue_areas,
             );
+            if !oh.active {
+                bd_slot.set_visible(false);
+            }
         }
         if let Some(ov_slot) = oh.overlay_slot.upgrade() {
             sync_overlay_layer(
@@ -2484,6 +2491,9 @@ fn sync_hosts_locked(r: &mut ShaderRuntime) -> (Vec<GLArea>, Vec<ColorGradeBin>)
                 oh.follow_drawer_progress,
                 &mut queue_areas,
             );
+            if !oh.active {
+                ov_slot.set_visible(false);
+            }
         }
     }
 
@@ -2638,7 +2648,7 @@ fn active_main_post_bin_locked(r: &ShaderRuntime) -> Option<ColorGradeBin> {
 }
 
 fn overlay_needs_tick(r: &ShaderRuntime, oh: &OverlayShaderHost) -> bool {
-    if !oh.mapped {
+    if !oh.mapped || !oh.active {
         return false;
     }
     let has_gl = oh.backdrop.is_some() || oh.overlay.is_some();
@@ -3256,6 +3266,7 @@ pub fn register_overlay_host(
             mouse_override,
             follow_drawer_progress,
             mapped,
+            active: true,
             tick_id: None,
             last_render_us: None,
             needs_immediate_frame: true,
@@ -3341,6 +3352,177 @@ pub fn unregister_overlay_host(host_id: u64) {
         }
         maybe_reset_clock_locked(&mut r);
     });
+}
+
+#[allow(dead_code)]
+pub fn set_overlay_host_active(host_id: u64, active: bool) {
+    let mut render_bd: Option<GLArea> = None;
+    let mut render_ov: Option<GLArea> = None;
+    let mut draw_bin: Option<ColorGradeBin> = None;
+    RUNTIME.with(|rt| {
+        let mut r = rt.borrow_mut();
+        let post_active = r.post_source.is_some();
+        if let Some(oh) = r.overlay_hosts.iter_mut().find(|o| o.id == host_id) {
+            if oh.active == active {
+                return;
+            }
+            oh.active = active;
+            if let Some(bd_slot) = oh.backdrop_slot.upgrade() {
+                bd_slot.set_visible(active && oh.backdrop.is_some());
+            }
+            if let Some(ov_slot) = oh.overlay_slot.upgrade() {
+                ov_slot.set_visible(active && oh.overlay.is_some());
+            }
+            if let Some(bin) = oh.grade_bin.upgrade() {
+                bin.set_post_active(post_active && active);
+                if active && post_active && oh.mapped {
+                    draw_bin = Some(bin);
+                }
+            }
+            if active && oh.mapped {
+                oh.needs_immediate_frame = true;
+                render_bd = oh.backdrop.as_ref().map(|l| l.area.clone());
+                render_ov = oh.overlay.as_ref().map(|l| l.area.clone());
+            }
+        }
+        ensure_overlay_ticks_locked(&mut r);
+    });
+    if let Some(a) = render_bd {
+        a.queue_render();
+    }
+    if let Some(a) = render_ov {
+        a.queue_render();
+    }
+    if let Some(b) = draw_bin {
+        b.queue_draw();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FloatingSurfaceOpts {
+    pub follow_drawer_progress: bool,
+    pub allow_post_process: bool,
+    pub track_mouse: bool,
+    pub active_while_mapped: bool,
+    pub clip_rounded: bool,
+}
+
+impl Default for FloatingSurfaceOpts {
+    fn default() -> Self {
+        Self {
+            follow_drawer_progress: false,
+            allow_post_process: true,
+            track_mouse: true,
+            active_while_mapped: true,
+            clip_rounded: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct FloatingSurfaceHandle {
+    pub widget: Widget,
+    pub host_id: u64,
+}
+
+#[allow(dead_code)]
+impl FloatingSurfaceHandle {
+    pub fn set_active(&self, active: bool) {
+        set_overlay_host_active(self.host_id, active);
+    }
+}
+
+pub fn wrap_floating_surface(
+    window: &impl IsA<Window>,
+    content: &impl IsA<Widget>,
+    opts: FloatingSurfaceOpts,
+) -> FloatingSurfaceHandle {
+    let backdrop_slot = GtkBox::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .hexpand(true)
+        .vexpand(true)
+        .can_target(false)
+        .visible(false)
+        .build();
+    let overlay_slot = GtkBox::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .hexpand(true)
+        .vexpand(true)
+        .can_target(false)
+        .visible(false)
+        .build();
+
+    let hx = content.hexpands();
+    let vx = content.vexpands();
+
+    let shader_overlay = Overlay::builder()
+        .hexpand(hx)
+        .vexpand(vx)
+        .build();
+    shader_overlay.set_child(Some(&backdrop_slot));
+    shader_overlay.add_overlay(content);
+    shader_overlay.set_measure_overlay(content, true);
+    shader_overlay.add_overlay(&overlay_slot);
+    shader_overlay.set_measure_overlay(&overlay_slot, false);
+
+    let grade_bin = ColorGradeBin::new();
+    grade_bin.set_hexpand(hx);
+    grade_bin.set_vexpand(vx);
+    grade_bin.set_allow_post_process(opts.allow_post_process);
+    if opts.clip_rounded {
+        grade_bin.set_overflow(Overflow::Hidden);
+        grade_bin.add_css_class("floating-surface-clip");
+    }
+    grade_bin.set_child(Some(&shader_overlay));
+
+    let mouse_override = Rc::new(Cell::new((0.5f32, 0.5f32)));
+    let host_id = register_overlay_host(
+        window,
+        grade_bin.clone(),
+        backdrop_slot,
+        overlay_slot,
+        mouse_override.clone(),
+        opts.follow_drawer_progress,
+    );
+
+    if !opts.active_while_mapped {
+        set_overlay_host_active(host_id, false);
+    }
+
+    if opts.track_mouse {
+        let motion = EventControllerMotion::new();
+        let bin_w = grade_bin.downgrade();
+        let m_ov = mouse_override;
+        motion.connect_motion(move |_, x, y| {
+            let Some(b) = bin_w.upgrade() else {
+                return;
+            };
+            let w = b.width().max(1) as f64;
+            let h = b.height().max(1) as f64;
+            m_ov.set((
+                (x / w).clamp(0.0, 1.0) as f32,
+                (1.0 - (y / h)).clamp(0.0, 1.0) as f32,
+            ));
+            notify_overlay_mouse_moved(host_id);
+        });
+        grade_bin.add_controller(motion);
+    }
+
+    grade_bin.connect_map(move |_| {
+        notify_overlay_host_mapped(host_id, true);
+    });
+    grade_bin.connect_unmap(move |_| {
+        notify_overlay_host_mapped(host_id, false);
+    });
+    grade_bin.connect_destroy(move |_| {
+        unregister_overlay_host(host_id);
+    });
+
+    FloatingSurfaceHandle {
+        widget: grade_bin.upcast(),
+        host_id,
+    }
 }
 
 pub fn register_aux_grade_bin(bin: &ColorGradeBin) {

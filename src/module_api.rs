@@ -563,62 +563,18 @@ impl ModuleContext {
         content: &impl IsA<Widget>,
         follow_drawer_progress: bool,
     ) -> Widget {
-        let backdrop_slot = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Horizontal)
-            .hexpand(true)
-            .vexpand(true)
-            .can_target(false)
-            .visible(false)
-            .build();
-        let overlay_slot = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Horizontal)
-            .hexpand(true)
-            .vexpand(true)
-            .can_target(false)
-            .visible(false)
-            .build();
-        let grade_bin = wrap_shader_stage(&backdrop_slot, &overlay_slot, content);
-
-        let mouse_override = Rc::new(Cell::new((0.5f32, 0.5f32)));
-        let host_id = crate::shaders::register_overlay_host(
+        let w = crate::shaders::wrap_floating_surface(
             window,
-            grade_bin.clone(),
-            backdrop_slot,
-            overlay_slot,
-            mouse_override.clone(),
-            follow_drawer_progress,
-        );
-
-        let motion = gtk4::EventControllerMotion::new();
-        {
-            let bin_w = grade_bin.downgrade();
-            let m_ov = mouse_override;
-            motion.connect_motion(move |_, x, y| {
-                let Some(b) = bin_w.upgrade() else {
-                    return;
-                };
-                let w = b.width().max(1) as f64;
-                let h = b.height().max(1) as f64;
-                m_ov.set((
-                    (x / w).clamp(0.0, 1.0) as f32,
-                    (1.0 - (y / h)).clamp(0.0, 1.0) as f32,
-                ));
-                crate::shaders::notify_overlay_mouse_moved(host_id);
-            });
-        }
-        grade_bin.add_controller(motion);
-
-        grade_bin.connect_map(move |_| {
-            crate::shaders::notify_overlay_host_mapped(host_id, true);
-        });
-        grade_bin.connect_unmap(move |_| {
-            crate::shaders::notify_overlay_host_mapped(host_id, false);
-        });
-        grade_bin.connect_destroy(move |_| {
-            crate::shaders::unregister_overlay_host(host_id);
-        });
-
-        grade_bin.upcast()
+            content,
+            crate::shaders::FloatingSurfaceOpts {
+                follow_drawer_progress,
+                ..Default::default()
+            },
+        )
+        .widget;
+        w.set_hexpand(true);
+        w.set_vexpand(true);
+        w
     }
 }
 
