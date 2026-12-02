@@ -989,20 +989,21 @@ pub(super) fn render_settings_page(
                     .unwrap_or(false)
         };
         let ch = &cfg.layout.chrome;
-        let chrome_defs: &[(&str, &str, bool, crate::layout::SlotId)] = &[
-            ("top_bar", "Top Bar", ch.show_top_bar, crate::layout::SlotId::Workspaces),
-            ("tray", "Tray", ch.show_tray, crate::layout::SlotId::Tray),
-            ("status", "Status", ch.show_status_strip, crate::layout::SlotId::Tray),
-            ("session", "Session", ch.show_session_row, crate::layout::SlotId::PowerRow),
-            ("power", "Power", ch.show_power_row, crate::layout::SlotId::PowerRow),
-            ("weather", "Weather", ch.show_weather, crate::layout::SlotId::Weather),
-            ("clock", "Clock", ch.show_clock, crate::layout::SlotId::Weather),
-            ("reload", "Reload", ch.show_reload_btn, crate::layout::SlotId::ReloadButton),
+        let chrome_defs: &[(&str, &str, bool, Option<crate::layout::SlotId>)] = &[
+            ("top_bar", "Top Bar", ch.show_top_bar, Some(crate::layout::SlotId::Workspaces)),
+            ("tray", "Tray", ch.show_tray, Some(crate::layout::SlotId::Tray)),
+            ("status", "Status", ch.show_status_strip, Some(crate::layout::SlotId::Tray)),
+            ("session", "Session", ch.show_session_row, Some(crate::layout::SlotId::PowerRow)),
+            ("power", "Power", ch.show_power_row, Some(crate::layout::SlotId::PowerRow)),
+            ("weather", "Weather", ch.show_weather, Some(crate::layout::SlotId::Weather)),
+            ("clock", "Clock", ch.show_clock, Some(crate::layout::SlotId::Weather)),
+            ("reload", "Reload", ch.show_reload_btn, Some(crate::layout::SlotId::ReloadButton)),
+            ("media_popout", "Media Popout", ch.show_media_popout, None),
         ];
         let visible_chrome: Vec<_> = chrome_defs
             .iter()
             .copied()
-            .filter(|&(_, _, _, sid)| slot_on(sid))
+            .filter(|&(_, _, _, sid_opt)| sid_opt.map(slot_on).unwrap_or(true))
             .collect();
         if !visible_chrome.is_empty() {
             lay_card.append(
@@ -1047,6 +1048,7 @@ pub(super) fn render_settings_page(
                         "weather" => c.layout.chrome.show_weather = next,
                         "clock" => c.layout.chrome.show_clock = next,
                         "reload" => c.layout.chrome.show_reload_btn = next,
+                        "media_popout" => c.layout.chrome.show_media_popout = next,
                         _ => {}
                     });
                     app_t();

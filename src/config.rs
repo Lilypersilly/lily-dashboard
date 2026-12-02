@@ -445,6 +445,7 @@ pub struct ChromeToggles {
     pub show_weather: bool,
     pub show_clock: bool,
     pub show_reload_btn: bool,
+    pub show_media_popout: bool,
 }
 
 impl Default for ChromeToggles {
@@ -458,6 +459,7 @@ impl Default for ChromeToggles {
             show_weather: true,
             show_clock: true,
             show_reload_btn: true,
+            show_media_popout: true,
         }
     }
 }
@@ -731,6 +733,16 @@ pub struct AppConfig {
     pub layout_unlinked: bool,
     /// Layout preset key used when `layout_unlinked == true` ("classic-sidebar", "top-command-bar", "centered-dossier", "floating-hud", or "style:<key>")
     pub layout_preset: String,
+    /// Master toggle for optional GLSL style shaders (`styles/<stylename>/shaders/*.frag`)
+    pub shaders_enabled: bool,
+    /// Shader frame rate cap: "30", "60", or "monitor"
+    pub shader_fps_cap: String,
+    /// When false, active shader pack follows `button_style`; when true, uses `shader_style`
+    pub shader_unlinked: bool,
+    /// Shader pack key used when `shader_unlinked == true` ("" or "none" for None)
+    pub shader_style: String,
+    /// GSK color-grading preset: "style", "none", "phosphor-green", "amber-crt", "sepia", "high-contrast", "monochrome", "cyber-cool", "warm-film"
+    pub color_grade_preset: String,
 }
 
 impl Default for AppConfig {
@@ -758,6 +770,11 @@ impl Default for AppConfig {
             sounds_enabled: true,
             layout_unlinked: false,
             layout_preset: String::new(),
+            shaders_enabled: true,
+            shader_fps_cap: "60".to_string(),
+            shader_unlinked: false,
+            shader_style: String::new(),
+            color_grade_preset: "style".to_string(),
         }
     }
 }
@@ -2128,6 +2145,8 @@ pub struct StylePackageInfo {
     pub is_stock: bool,
     pub sound_count: usize,
     pub has_layout: bool,
+    pub has_shaders: bool,
+    pub shader_count: usize,
 }
 
 pub fn styles_dir() -> PathBuf {
@@ -2325,6 +2344,47 @@ pub fn style_images_dir(key: &str) -> PathBuf {
     sub
 }
 
+pub fn style_shaders_dir_existing(key: &str) -> Option<PathBuf> {
+    let dir = style_dir(key);
+    resolve_case_insensitive(&dir, "shaders").filter(|p| p.is_dir())
+}
+
+pub fn ensure_style_shaders_dir(key: &str) -> PathBuf {
+    if let Some(found) = style_shaders_dir_existing(key) {
+        return found;
+    }
+    let sub = style_dir(key).join("shaders");
+    let _ = fs::create_dir_all(&sub);
+    sub
+}
+
+pub fn style_backdrop_shader_path(key: &str) -> Option<PathBuf> {
+    let sdir = style_shaders_dir_existing(key)?;
+    resolve_case_insensitive(&sdir, "backdrop.frag").filter(|p| p.is_file())
+}
+
+pub fn style_overlay_shader_path(key: &str) -> Option<PathBuf> {
+    let sdir = style_shaders_dir_existing(key)?;
+    resolve_case_insensitive(&sdir, "overlay.frag").filter(|p| p.is_file())
+}
+
+pub fn style_grade_conf_path(key: &str) -> Option<PathBuf> {
+    let sdir = style_shaders_dir_existing(key)?;
+    resolve_case_insensitive(&sdir, "grade.conf").filter(|p| p.is_file())
+}
+
+pub fn ensure_starter_shader_file(key: &str, filename: &str, template: &str) -> PathBuf {
+    let sdir = ensure_style_shaders_dir(key);
+    if let Some(existing) = resolve_case_insensitive(&sdir, filename).filter(|p| p.is_file()) {
+        return existing;
+    }
+    let path = sdir.join(filename);
+    if !path.exists() {
+        let _ = fs::write(&path, template);
+    }
+    path
+}
+
 pub fn is_supported_audio_file(p: &Path) -> bool {
     matches!(
         p.extension()
@@ -2480,6 +2540,15 @@ pub fn list_styles() -> Vec<StylePackageInfo> {
             let name = format_style_display_name(&key, &css_path);
             let is_stock = stock_order.contains(&key.as_str());
             let sound_count = count_active_sound_bindings(&sounds_path);
+            let shader_count = [
+                style_backdrop_shader_path(&key).is_some(),
+                style_overlay_shader_path(&key).is_some(),
+                style_grade_conf_path(&key).is_some(),
+            ]
+            .into_iter()
+            .filter(|&b| b)
+            .count();
+            let has_shaders = shader_count > 0;
             out.push(StylePackageInfo {
                 key,
                 name,
@@ -2490,6 +2559,8 @@ pub fn list_styles() -> Vec<StylePackageInfo> {
                 is_stock,
                 sound_count,
                 has_layout,
+                has_shaders,
+                shader_count,
             });
         }
     }

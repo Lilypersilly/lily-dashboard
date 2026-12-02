@@ -67,7 +67,7 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
     pack_card.append(
         &Label::builder()
             .label(&format!(
-                "Folder: ~/.config/lily-dashboard/styles/{}/  (assets/sounds/, assets/images/, .css, .sounds, .layout)",
+                "Folder: ~/.config/lily-dashboard/styles/{}/  (assets/sounds/, assets/images/, shaders/, .css, .sounds, .layout)",
                 cfg.button_style
             ))
             .halign(Align::Start)
@@ -96,6 +96,9 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
             if style.has_layout {
                 tags.push_str(" 󰕰");
             }
+            if style.has_shaders {
+                tags.push_str(" ✦");
+            }
             let base_lbl = format!("{}{}", style.name, tags);
             let text = if active {
                 format!("✓ {}", base_lbl)
@@ -120,8 +123,8 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
                 .css_classes(classes)
                 .hexpand(true)
                 .tooltip_text(&format!(
-                    "{}/  ({} bound sound(s))",
-                    style.key, style.sound_count
+                    "{}/  ({} bound sound(s), {} shader file(s))",
+                    style.key, style.sound_count, style.shader_count
                 ))
                 .build();
             let v_str = style.key.clone();
@@ -465,6 +468,11 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
         );
     }
     container.append(&layout_card);
+
+    // ------------------------------------------
+    // CARD 2B: STYLE SHADERS & COLOR GRADING
+    // ------------------------------------------
+    append_shader_card(container, &cfg, &styles, reload_theme);
 
     // ------------------------------------------
     // CARD 3: DASHBOARD SOUNDS & LINKING
@@ -1049,4 +1057,358 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
             });
         }
     }
+}
+
+fn make_shader_starter_button(
+    label: &str,
+    tooltip: &str,
+    style_key: &str,
+    filename: &'static str,
+    template: &'static str,
+    container: &Box,
+    reload_theme: &Rc<dyn Fn()>,
+) -> Button {
+    let btn = Button::builder()
+        .label(label)
+        .css_classes(vec!["fav-item-btn".to_string()])
+        .tooltip_text(tooltip)
+        .build();
+    let sk = style_key.to_string();
+    let c_box = container.clone();
+    let rel_t = reload_theme.clone();
+    btn.connect_clicked(move |_| {
+        let p = crate::config::ensure_starter_shader_file(&sk, filename, template);
+        crate::shaders::force_reload();
+        let _ = Command::new("xdg-open").arg(&p).spawn();
+        render_styling_page(&c_box, &rel_t);
+    });
+    btn
+}
+
+fn append_shader_card(
+    container: &Box,
+    cfg: &crate::config::AppConfig,
+    styles: &[crate::config::StylePackageInfo],
+    reload_theme: &Rc<dyn Fn()>,
+) {
+    container.append(
+        &Label::builder()
+            .label("STYLE SHADERS & COLOR GRADING")
+            .halign(Align::Start)
+            .css_classes(vec!["fav-group-header".to_string()])
+            .margin_top(6)
+            .build(),
+    );
+
+    let shader_card = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .css_classes(vec!["plan-check-row".to_string()])
+        .build();
+
+    let top_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let enable_lbl = Label::builder()
+        .label("Enable Style Shaders")
+        .halign(Align::Start)
+        .hexpand(true)
+        .css_classes(vec!["plan-body".to_string()])
+        .build();
+    let enable_switch = gtk4::Switch::builder()
+        .active(cfg.shaders_enabled)
+        .valign(Align::Center)
+        .tooltip_text("Enable optional GLSL backdrop/overlay shaders (0 GPU surfaces when unused)")
+        .build();
+    {
+        let c_box = container.clone();
+        let rel_t = reload_theme.clone();
+        enable_switch.connect_active_notify(move |sw| {
+            let on = sw.is_active();
+            crate::config::update(|c| c.shaders_enabled = on);
+            crate::shaders::force_reload();
+            render_styling_page(&c_box, &rel_t);
+        });
+    }
+
+    let unlink_btn = Button::builder()
+        .label(if cfg.shader_unlinked {
+            "󰌸 Unlinked"
+        } else {
+            "󰌷 Linked to Style"
+        })
+        .css_classes(if cfg.shader_unlinked {
+            vec!["plan-fmt-btn".to_string()]
+        } else {
+            vec!["plan-fmt-btn".to_string(), "active".to_string()]
+        })
+        .tooltip_text(if cfg.shader_unlinked {
+            "Shaders use an independent style folder. Click to re-link to the active CSS style."
+        } else {
+            "Shaders follow the active CSS style's shaders/ folder. Click to unlink and mix freely."
+        })
+        .build();
+    {
+        let c_box = container.clone();
+        let rel_t = reload_theme.clone();
+        unlink_btn.connect_clicked(move |_| {
+            crate::config::update(|c| {
+                c.shader_unlinked = !c.shader_unlinked;
+                if c.shader_unlinked && c.shader_style.trim().is_empty() {
+                    c.shader_style = c.button_style.clone();
+                }
+            });
+            crate::shaders::force_reload();
+            render_styling_page(&c_box, &rel_t);
+        });
+    }
+    top_row.append(&enable_lbl);
+    top_row.append(&enable_switch);
+    top_row.append(&unlink_btn);
+    shader_card.append(&top_row);
+
+    // FPS cap selector
+    let fps_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    fps_row.append(
+        &Label::builder()
+            .label("Shader FPS Cap")
+            .halign(Align::Start)
+            .hexpand(true)
+            .css_classes(vec!["plan-body".to_string()])
+            .build(),
+    );
+    let cur_fps = cfg.shader_fps_cap.trim().to_ascii_lowercase();
+    for &(fps_key, fps_lbl) in &[
+        ("30", "30 FPS"),
+        ("60", "60 FPS"),
+        ("monitor", "Monitor Refresh"),
+    ] {
+        let sel = cur_fps == fps_key || (fps_key == "60" && cur_fps != "30" && cur_fps != "monitor");
+        let b = Button::builder()
+            .label(if sel {
+                format!("✓ {}", fps_lbl)
+            } else {
+                fps_lbl.to_string()
+            })
+            .css_classes(if sel {
+                vec!["plan-fmt-btn".to_string(), "active".to_string()]
+            } else {
+                vec!["plan-fmt-btn".to_string()]
+            })
+            .build();
+        let fk = fps_key.to_string();
+        let c_box = container.clone();
+        let rel_t = reload_theme.clone();
+        b.connect_clicked(move |_| {
+            crate::config::update(|c| c.shader_fps_cap = fk.clone());
+            render_styling_page(&c_box, &rel_t);
+        });
+        fps_row.append(&b);
+    }
+    shader_card.append(&fps_row);
+
+    let active_shader_key = crate::shaders::active_shader_style_key(cfg);
+    shader_card.append(
+        &Label::builder()
+            .label(&crate::shaders::active_summary(cfg))
+            .halign(Align::Start)
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(vec!["plan-subnote".to_string()])
+            .build(),
+    );
+
+    if cfg.shader_unlinked {
+        shader_card.append(
+            &Label::builder()
+                .label("INDEPENDENT SHADER PACK")
+                .halign(Align::Start)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build(),
+        );
+        let sh_flow = FlowBox::builder()
+            .selection_mode(SelectionMode::None)
+            .homogeneous(true)
+            .min_children_per_line(2)
+            .max_children_per_line(3)
+            .column_spacing(6)
+            .row_spacing(6)
+            .build();
+
+        let is_none = active_shader_key.is_none() && cfg.shaders_enabled;
+        let none_btn = Button::builder()
+            .label(if is_none { "✓ None" } else { "None" })
+            .css_classes(if is_none {
+                vec!["plan-fmt-btn".to_string(), "active".to_string()]
+            } else {
+                vec!["plan-fmt-btn".to_string()]
+            })
+            .hexpand(true)
+            .build();
+        {
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            none_btn.connect_clicked(move |_| {
+                crate::config::update(|c| c.shader_style = "none".to_string());
+                crate::shaders::force_reload();
+                render_styling_page(&c_box, &rel_t);
+            });
+        }
+        sh_flow.insert(&none_btn, -1);
+
+        for style in styles {
+            let is_sel = active_shader_key.as_deref() == Some(style.key.as_str());
+            let base = if style.shader_count > 0 {
+                format!("{} ({})", style.name, style.shader_count)
+            } else {
+                style.name.clone()
+            };
+            let lbl = if is_sel {
+                format!("✓ {}", base)
+            } else {
+                base
+            };
+            let b = Button::builder()
+                .label(&lbl)
+                .css_classes(if is_sel {
+                    vec!["plan-fmt-btn".to_string(), "active".to_string()]
+                } else {
+                    vec!["plan-fmt-btn".to_string()]
+                })
+                .hexpand(true)
+                .build();
+            let k_str = style.key.clone();
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            b.connect_clicked(move |_| {
+                crate::config::update(|c| c.shader_style = k_str.clone());
+                crate::shaders::force_reload();
+                render_styling_page(&c_box, &rel_t);
+            });
+            sh_flow.insert(&b, -1);
+        }
+        shader_card.append(&sh_flow);
+    }
+
+    let diag = crate::shaders::diagnostics();
+    for err in [diag.backdrop_error, diag.overlay_error, diag.grade_error]
+        .into_iter()
+        .flatten()
+    {
+        shader_card.append(
+            &Label::builder()
+                .label(&format!("Shader Error: {}", err))
+                .halign(Align::Start)
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build(),
+        );
+    }
+
+    let edit_target_key = active_shader_key
+        .as_deref()
+        .unwrap_or(cfg.button_style.as_str());
+    let file_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .homogeneous(true)
+        .build();
+    let open_sh_dir = Button::builder()
+        .label("Open shaders/")
+        .css_classes(vec!["fav-item-btn".to_string()])
+        .build();
+    {
+        let sk = edit_target_key.to_string();
+        open_sh_dir.connect_clicked(move |_| {
+            let d = crate::config::ensure_style_shaders_dir(&sk);
+            let _ = Command::new("xdg-open").arg(&d).spawn();
+        });
+    }
+    file_row.append(&open_sh_dir);
+    file_row.append(&make_shader_starter_button(
+        "backdrop.frag",
+        "Create or edit shaders/backdrop.frag",
+        edit_target_key,
+        "backdrop.frag",
+        crate::shaders::STARTER_BACKDROP_FRAG,
+        container,
+        reload_theme,
+    ));
+    file_row.append(&make_shader_starter_button(
+        "overlay.frag",
+        "Create or edit shaders/overlay.frag",
+        edit_target_key,
+        "overlay.frag",
+        crate::shaders::STARTER_OVERLAY_FRAG,
+        container,
+        reload_theme,
+    ));
+    shader_card.append(&file_row);
+
+    // Lightweight GSK Color-Grading section
+    let grade_hdr = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    grade_hdr.append(
+        &Label::builder()
+            .label("GSK COLOR GRADING (VULKAN — ZERO GL)")
+            .halign(Align::Start)
+            .hexpand(true)
+            .css_classes(vec!["plan-subnote".to_string()])
+            .build(),
+    );
+    grade_hdr.append(&make_shader_starter_button(
+        "Edit grade.conf",
+        "Create or edit shaders/grade.conf for Style Default grading",
+        edit_target_key,
+        "grade.conf",
+        crate::shaders::STARTER_GRADE_CONF,
+        container,
+        reload_theme,
+    ));
+    shader_card.append(&grade_hdr);
+
+    let grade_flow = FlowBox::builder()
+        .selection_mode(SelectionMode::None)
+        .homogeneous(true)
+        .min_children_per_line(3)
+        .max_children_per_line(3)
+        .column_spacing(6)
+        .row_spacing(6)
+        .build();
+    let cur_grade = cfg.color_grade_preset.trim().to_ascii_lowercase();
+    for &(gkey, glabel) in crate::shaders::COLOR_GRADE_PRESETS {
+        let sel = cur_grade == gkey || (gkey == "style" && cur_grade.is_empty());
+        let b = Button::builder()
+            .label(if sel {
+                format!("✓ {}", glabel)
+            } else {
+                glabel.to_string()
+            })
+            .css_classes(if sel {
+                vec!["plan-fmt-btn".to_string(), "active".to_string()]
+            } else {
+                vec!["plan-fmt-btn".to_string()]
+            })
+            .hexpand(true)
+            .build();
+        let gk = gkey.to_string();
+        let c_box = container.clone();
+        let rel_t = reload_theme.clone();
+        b.connect_clicked(move |_| {
+            crate::config::update(|c| c.color_grade_preset = gk.clone());
+            crate::shaders::force_reload();
+            render_styling_page(&c_box, &rel_t);
+        });
+        grade_flow.insert(&b, -1);
+    }
+    shader_card.append(&grade_flow);
+
+    container.append(&shader_card);
 }

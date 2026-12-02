@@ -15,17 +15,23 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 #[derive(Clone)]
 pub struct MediaPopoutHandle {
     on_dashboard_open: Rc<dyn Fn(bool)>,
+    on_set_enabled: Rc<dyn Fn(bool)>,
 }
 
 impl MediaPopoutHandle {
     pub fn set_dashboard_open(&self, open: bool) {
         (self.on_dashboard_open)(open);
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        (self.on_set_enabled)(enabled);
     }
 }
 
@@ -203,7 +209,10 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
         .orientation(Orientation::Vertical)
         .spacing(8)
         .width_request(260)
-        .css_classes(vec!["media-popout-card".to_string()])
+        .css_classes(vec![
+            "layout-block".to_string(),
+            "media-popout-card".to_string(),
+        ])
         .build();
 
     let card_hdr = Box::builder()
@@ -304,7 +313,10 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
     let pill_btn = Button::builder()
         .halign(Align::End)
         .margin_bottom(2)
-        .css_classes(vec!["media-popout-pill".to_string()])
+        .css_classes(vec![
+            "layout-block".to_string(),
+            "media-popout-pill".to_string(),
+        ])
         .tooltip_text("Left-click to expand | Middle-click to Play/Pause")
         .build();
     let pill_row = Box::builder()
@@ -339,8 +351,14 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
     root.append(&card_revealer);
     root.append(&pill_revealer);
     root.append(&sliver);
-    win.set_child(Some(&root));
+    let grade_bin = crate::shaders::ColorGradeBin::new();
+    grade_bin.set_child(Some(&root));
+    crate::shaders::register_aux_grade_bin(&grade_bin);
+    win.set_child(Some(&grade_bin));
 
+    let enabled_flag = Arc::new(AtomicBool::new(
+        crate::config::get().layout.chrome.show_media_popout,
+    ));
     let is_expanded = Rc::new(Cell::new(false));
     let is_hovered = Rc::new(Cell::new(false));
     let dash_is_open = Rc::new(Cell::new(false));
@@ -429,10 +447,17 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
     // Background MPRIS poller
     let (tx, rx) = mpsc::channel::<MediaMsg>();
     let tx_bg = tx.clone();
+    let enabled_bg = enabled_flag.clone();
     std::thread::spawn(move || {
         let mut last: Option<MediaInfo> = None;
         let mut last_art_url = String::new();
         loop {
+            if !enabled_bg.load(Ordering::Acquire) {
+                last = None;
+                last_art_url.clear();
+                std::thread::sleep(Duration::from_millis(1200));
+                continue;
+            }
             let cur = query_playerctl();
             if last.as_ref() != Some(&cur) {
                 let art_changed = cur.art_url != last_art_url && !cur.art_url.is_empty();
@@ -456,13 +481,14 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
     let exp_r = is_expanded.clone();
     let sync_r = sync_reveal.clone();
     let sliv_r = sliver.clone();
+    let enabled_ui = enabled_flag.clone();
     let cur_art_url = Rc::new(RefCell::new(String::new()));
 
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 MediaMsg::State(info) => {
-                    if !info.is_active() {
+                    if !enabled_ui.load(Ordering::Acquire) || !info.is_active() {
                         exp_r.set(false);
                         sync_r();
                         win_r.set_visible(false);
@@ -521,8 +547,15 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
         let exp_c = is_expanded.clone();
         let sync_c = sync_reveal.clone();
         let win_c = win.clone();
+        let enabled_d = enabled_flag.clone();
         Rc::new(move |open: bool| {
             dash_c.set(open);
+            if !enabled_d.load(Ordering::Acquire) {
+                exp_c.set(false);
+                win_c.set_visible(false);
+                sync_c();
+                return;
+            }
             if !open {
                 exp_c.set(false);
             } else if win_c.is_visible() {
@@ -532,5 +565,23 @@ pub fn init_media_popout(app: &Application) -> MediaPopoutHandle {
         })
     };
 
-    MediaPopoutHandle { on_dashboard_open }
+    let on_set_enabled: Rc<dyn Fn(bool)> = {
+        let enabled_s = enabled_flag.clone();
+        let exp_s = is_expanded.clone();
+        let sync_s = sync_reveal.clone();
+        let win_s = win.clone();
+        Rc::new(move |enabled: bool| {
+            enabled_s.store(enabled, Ordering::Release);
+            if !enabled {
+                exp_s.set(false);
+                sync_s();
+                win_s.set_visible(false);
+            }
+        })
+    };
+
+    MediaPopoutHandle {
+        on_dashboard_open,
+        on_set_enabled,
+    }
 }

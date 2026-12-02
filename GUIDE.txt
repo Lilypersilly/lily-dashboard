@@ -149,6 +149,72 @@ to `Classic Sidebar` (displaying the fallback reason in `System -> Styling`).
 
 
 --------------------------------------------------------------------------------
+1.8. OPTIONAL GLSL SHADERS & GSK COLOR GRADING (shaders/ DIRECTORY)
+--------------------------------------------------------------------------------
+
+Style packages (`~/.config/lily-dashboard/styles/<stylename>/`) can optionally
+include a `shaders/` directory watched recursively by the live hot-reloader:
+
+  - `shaders/backdrop.frag` : GPU fragment shader (`GtkGLArea`) placed behind
+                              semi-transparent dashboard surfaces via `GtkOverlay`
+                              (ideal for grids, aurora/plasma, starfields, or
+                              pointer-reactive backdrops).
+  - `shaders/overlay.frag`  : Click-through (`can_target(false)`) foreground
+                              shader composited above widgets (scanlines, film
+                              grain, CRT vignettes, HUD brackets, click sweeps).
+  - `shaders/grade.conf`    : Zero-GL native GTK4/Vulkan color-grading preset
+                              (`GskColorMatrixNode`) applied when Color Grading
+                              is set to `Style Default`.
+
+Zero-overhead guarantees:
+  - Styles without `.frag` files (or with **Enable Style Shaders** off) never
+    instantiate any `GtkGLArea` or OpenGL context.
+  - When the drawer finishes closing, the shader `FrameClock` tick callback
+    removes itself completely (`0 Hz` idle GPU usage).
+  - GLSL compile/link errors fall back cleanly to transparent output and show
+    exact line/compiler diagnostics in `System -> Styling`.
+
+Controls in `System -> Styling` -> **STYLE SHADERS & COLOR GRADING**:
+  - **Enable Style Shaders** toggle (`shaders_enabled`)
+  - **Linked to Style** / **Unlinked** toggle (`shader_unlinked`)
+  - **Shader FPS Cap** selector: `30 FPS`, `60 FPS`, or `Monitor Refresh`
+  - Starter file buttons (`Open shaders/`, `backdrop.frag`, `overlay.frag`,
+    `Edit grade.conf`)
+  - **GSK COLOR GRADING** presets (`Style Default`, `Off`, `Phosphor Green`,
+    `Amber CRT`, `Sepia`, `High Contrast`, `Monochrome`, `Cyber Cool`,
+    `Warm Film`)
+
+Writing `.frag` shaders:
+  - Omit `#version` to have Lily Dashboard automatically inject the matching
+    header (`#version 330 core` on Desktop GL, `#version 300 es` + `precision
+    highp float;` on GLES), `in vec2 v_uv;`, `out vec4 fragColor;`, and all 12
+    built-in uniforms (Shadertoy-style `void mainImage(out vec4, in vec2)` is
+    also auto-wrapped when `void main()` is omitted).
+  - Output `fragColor` in **premultiplied alpha**: `vec4(rgb * alpha, alpha)`.
+
+Built-in uniforms:
+  - `u_time` (`float`)            : Elapsed active seconds
+  - `u_resolution` (`vec2`)       : Physical framebuffer size in pixels
+  - `u_scale` (`float`)           : Monitor scale factor (`1.0`, `2.0`, etc.)
+  - `u_mouse` (`vec2`)            : Normalized `[0..1]` pointer position
+                                    (bottom-left origin matching `v_uv`)
+  - `u_bg_main`, `u_bg_pill`, `u_fg_main`, `u_accent`, `u_accent2`,
+    `u_selection` (`vec4`)        : Live active palette colors (`rgba`)
+  - `u_drawer_progress` (`float`) : Eased `0.0 -> 1.0` drawer slide-in/out
+  - `u_event_pulse` (`float`)     : `1.0 -> 0.0` decay on clicks, tab
+                                    switches, drawer open, and `EventBus` events
+
+`shaders/grade.conf` keys:
+  - `preset`        : `none`, `phosphor-green`, `amber-crt`, `sepia`,
+                      `high-contrast`, `monochrome`, `cyber-cool`, `warm-film`
+  - `contrast`      : float (`0.2..2.5`, default `1.0`)
+  - `brightness`    : float (`-0.6..0.6`, default `0.0`)
+  - `saturation`    : float (`0.0..2.5`, default `1.0`)
+  - `tint`          : hex color `#rrggbb`
+  - `tint_strength` : float (`0.0..1.0`, default `0.16` when `tint` is set)
+
+
+--------------------------------------------------------------------------------
 2. HEADER METADATA COMMENTS (TOP 40 LINES OF YOUR .rs FILE)
 --------------------------------------------------------------------------------
 
@@ -456,6 +522,9 @@ Custom CSS Style Packages (`~/.config/lily-dashboard/styles/<stylename>/`):
   plus slot classes (`.slot-tab-list`, `.slot-main-panel`, `.slot-detail-pane`,
   `.slot-workspaces`, `.slot-tray`, `.slot-weather`, `.slot-power-row`,
   `.slot-reload`), or `.sidebar-nav-horizontal` for horizontal tab strips.
+  The standalone Media Popout also carries `.layout-block` and inherits active
+  GSK color grading, and can be customized via `.media-popout-card`,
+  `.media-popout-pill`, `.media-art-box`, and `.media-edge-sliver`.
   For stateful tab pips, style `.sidebar-stateful-pip` (idle/greyed) and
   `.sidebar-stateful-pip.loaded` (active/colored), or target
   `.sidebar-nav-btn.stateful.loaded` / `.sidebar-nav-btn.stateful.unloaded`.
@@ -577,14 +646,20 @@ Each style lives in its own folder under `~/.config/lily-dashboard/styles/`:
     assets/
       sounds/         Audio clips (.wav, .ogg, .flac, .mp3, .opus)
       images/         Local images usable via url("assets/images/file.png")
+    shaders/
+      backdrop.frag   Optional GLSL backdrop fragment shader
+      overlay.frag    Optional click-through GLSL foreground fragment shader
+      grade.conf      Optional zero-GL Vulkan GSK color-grading preset/tweaks
     <stylename>.css   GTK4 CSS rules (supports 17 palette @define-color vars)
+    <stylename>.layout Optional plain-English shell geometry layout
     <stylename>.sounds Event sound map (dash_open, dash_close, button_hover,
                       button_click, tab_switch, pane_open, pane_close,
                       destructive_click, vim_mode)
 
-The entire `styles/` tree is watched recursively so CSS, images, and `.sounds`
-edits hot-reload live. Users can mix CSS and sound packs via Link / Unlink
-and adjust Dashboard Sounds Volume in `System -> Styling`.
+The entire `styles/` tree is watched recursively so CSS, images, `.layout`,
+`shaders/`, and `.sounds` edits hot-reload live. Users can mix CSS, layouts,
+shaders, and sound packs via Link / Unlink and adjust Dashboard Sounds Volume
+or Shader FPS Cap in `System -> Styling`.
 
 Lily Dashboard automatically culls offscreen gradients, shadows, and animations
 outside scroll viewports (`±320px`) and slides the drawer using GTK4's retained

@@ -13,6 +13,7 @@ mod module_loader;
 mod modules_gen;
 mod osd;
 mod session;
+mod shaders;
 mod sounds;
 mod stickies;
 mod themes;
@@ -74,6 +75,7 @@ fn main() {
         config::ensure_builtin_styles();
         sounds::reload_active_pack();
         module_api::register_sound_player(sounds::play_by_name);
+        module_api::register_event_pulse_hook(shaders::trigger_event_pulse);
         let reload_cb = init_theme();
         *reload_theme_startup.borrow_mut() = Some(reload_cb);
     });
@@ -956,6 +958,8 @@ fn init_theme() -> Rc<dyn Fn()> {
             );
             scrollbar_provider.load_from_data(&scrollbar_css);
             sounds::reload_active_pack();
+            shaders::update_palette(bg_main, bg_pill, fg_main, accent1, accent2, selection);
+            shaders::reload_if_changed();
             if layout::reload_if_changed() {
                 let already_rebuilding = IN_LAYOUT_REBUILD.with(|c| c.get());
                 if !already_rebuilding {
@@ -1192,7 +1196,16 @@ fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i3
                     continue;
                 }
                 if is_open || block.always_visible {
-                    let _ = region.union_rectangle(&block.rect.to_cairo());
+                    let mut rect = block.rect;
+                    SLOT_WRAPPERS_GLOBAL.with(|wraps_slot| {
+                        if let Some(wraps) = wraps_slot.borrow().as_ref() {
+                            if let Some(wrap) = wraps.get(&block.slot) {
+                                rect.w = rect.w.max(wrap.width());
+                                rect.h = rect.h.max(wrap.height());
+                            }
+                        }
+                    });
+                    let _ = region.union_rectangle(&rect.to_cairo());
                 }
             }
             Some(region)
@@ -1258,6 +1271,7 @@ thread_local! {
     static LAYOUT_REBUILD_GLOBAL: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     static THEME_RELOAD_GLOBAL: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     static ACTIVE_RESOLVED_LAYOUT: RefCell<Option<layout::ResolvedLayout>> = const { RefCell::new(None) };
+    static SLOT_WRAPPERS_GLOBAL: RefCell<Option<Rc<std::collections::HashMap<layout::SlotId, Box>>>> = const { RefCell::new(None) };
     static TAB_LIST_HORIZONTAL: Cell<bool> = const { Cell::new(false) };
     static IN_LAYOUT_REBUILD: Cell<bool> = const { Cell::new(false) };
 }
@@ -2790,15 +2804,42 @@ fn build_ui(
         .build();
 
     let custom_root = gtk4::Fixed::new();
-    let persistent_stage = gtk4::Fixed::new();
     let drawer_stage = gtk4::Fixed::builder()
         .css_classes(vec!["dash-hibernated".to_string()])
         .build();
+    let custom_backdrop_slot = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .can_target(false)
+        .visible(false)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Start)
+        .build();
+    let custom_overlay_slot = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .can_target(false)
+        .visible(false)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Start)
+        .build();
+    let custom_shader_overlay = gtk4::Overlay::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    custom_shader_overlay.set_child(Some(&custom_backdrop_slot));
+    custom_shader_overlay.add_overlay(&drawer_stage);
+    custom_shader_overlay.set_measure_overlay(&drawer_stage, true);
+    custom_shader_overlay.add_overlay(&custom_overlay_slot);
+    custom_shader_overlay.set_measure_overlay(&custom_overlay_slot, false);
+    let custom_grade_bin = shaders::ColorGradeBin::new();
+    custom_grade_bin.set_hexpand(true);
+    custom_grade_bin.set_vexpand(true);
+    custom_grade_bin.set_child(Some(&custom_shader_overlay));
+
     let drawer_stage_anim = Box::builder()
         .orientation(Orientation::Horizontal)
         .css_classes(vec!["layout-drawer-stage".to_string()])
         .build();
-    drawer_stage_anim.append(&drawer_stage);
+    drawer_stage_anim.append(&custom_grade_bin);
 
     let mut slot_wrappers_map: std::collections::HashMap<layout::SlotId, Box> =
         std::collections::HashMap::new();
@@ -2817,6 +2858,7 @@ fn build_ui(
         slot_wrappers_map.insert(sid, wrap);
     }
     let slot_wrappers = Rc::new(slot_wrappers_map);
+    SLOT_WRAPPERS_GLOBAL.with(|slot| *slot.borrow_mut() = Some(slot_wrappers.clone()));
     let detail_block_allowed = Rc::new(Cell::new(true));
 
     // Add everything to the sidebar column in order (module list scrolls; bottom chrome stays pinned!)
@@ -3430,6 +3472,7 @@ fn build_ui(
         if let Some(active_id) = name {
             build_slot_notify(active_id);
         }
+        shaders::trigger_event_pulse();
         geom_for_mods();
     });
 
@@ -3466,8 +3509,53 @@ fn build_ui(
     main_col.append(&workspaces_widget);
     main_col.append(&body_row);
 
-    dash_box.append(&main_col);
-    dash_box.append(&detail_host);
+    let dash_content_box = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    dash_content_box.append(&main_col);
+    dash_content_box.append(&detail_host);
+
+    let classic_backdrop_slot = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .hexpand(true)
+        .vexpand(true)
+        .can_target(false)
+        .visible(false)
+        .build();
+    let classic_overlay_slot = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .hexpand(true)
+        .vexpand(true)
+        .can_target(false)
+        .visible(false)
+        .build();
+    let classic_shader_overlay = gtk4::Overlay::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    classic_shader_overlay.set_child(Some(&classic_backdrop_slot));
+    classic_shader_overlay.add_overlay(&dash_content_box);
+    classic_shader_overlay.set_measure_overlay(&dash_content_box, true);
+    classic_shader_overlay.add_overlay(&classic_overlay_slot);
+    classic_shader_overlay.set_measure_overlay(&classic_overlay_slot, false);
+
+    let classic_grade_bin = shaders::ColorGradeBin::new();
+    classic_grade_bin.set_hexpand(true);
+    classic_grade_bin.set_vexpand(true);
+    classic_grade_bin.set_child(Some(&classic_shader_overlay));
+    dash_box.append(&classic_grade_bin);
+
+    shaders::attach_hosts(
+        &window,
+        classic_grade_bin,
+        classic_backdrop_slot,
+        classic_overlay_slot,
+        custom_grade_bin,
+        custom_backdrop_slot,
+        custom_overlay_slot,
+    );
 
     let shell_slots = ShellSlots {
         trigger: trigger_wrapper.clone(),
@@ -3503,6 +3591,7 @@ fn build_ui(
         let win_l = window.clone();
         let dc_l = drawer_container.clone();
         let db_l = dash_box.clone();
+        let dcb_l = dash_content_box.clone();
         let mc_l = main_col.clone();
         let br_l = body_row.clone();
         let sb_col_l = sidebar_column.clone();
@@ -3510,9 +3599,9 @@ fn build_ui(
         let fb_l = footer_box.clone();
         let slots_l = shell_slots.clone();
         let cust_root_l = custom_root.clone();
-        let persist_l = persistent_stage.clone();
         let dstage_l = drawer_stage.clone();
         let dstage_anim_l = drawer_stage_anim.clone();
+        let media_l = media_handle.clone();
         let wraps_l = slot_wrappers.clone();
         let d_allow_l = detail_block_allowed.clone();
         let extra_cls_l = applied_extra_classes.clone();
@@ -3560,7 +3649,6 @@ fn build_ui(
                         wrap.remove(&ch);
                     }
                 }
-                clear_fixed(&persist_l);
                 clear_fixed(&dstage_l);
                 clear_fixed(&cust_root_l);
 
@@ -3642,9 +3730,9 @@ fn build_ui(
                 }
                 mc_l.reorder_child_after(&br_l, Some(&slots_l.workspaces));
                 if mc_l.parent().is_none() {
-                    db_l.append(&mc_l);
+                    dcb_l.append(&mc_l);
                 }
-                db_l.append(&slots_l.detail_host);
+                dcb_l.append(&slots_l.detail_host);
                 if db_l.parent().is_none() {
                     dc_l.append(&db_l);
                 }
@@ -3687,11 +3775,11 @@ fn build_ui(
                 if is_right {
                     dc_l.reorder_child_after(&db_l, Some(&slots_l.trigger));
                     br_l.reorder_child_after(&sbc_l, Some(&slots_l.main_panel));
-                    db_l.reorder_child_after(&mc_l, Some(&slots_l.detail_host));
+                    dcb_l.reorder_child_after(&mc_l, Some(&slots_l.detail_host));
                 } else {
                     dc_l.reorder_child_after(&slots_l.trigger, Some(&db_l));
                     br_l.reorder_child_after(&slots_l.main_panel, Some(&sbc_l));
-                    db_l.reorder_child_after(&slots_l.detail_host, Some(&mc_l));
+                    dcb_l.reorder_child_after(&slots_l.detail_host, Some(&mc_l));
                 }
 
                 let valign = match lay.trigger_align.as_str() {
@@ -3755,6 +3843,7 @@ fn build_ui(
                      .drawer-container.open {{ transform: translateX(0px); }}",
                     closed_val
                 ));
+                shaders::set_layout_mode(true, None);
             } else {
                 // Custom `.layout` reparenting mode: live-reparent `ShellSlots` onto `custom_root`
                 for wrap in wraps_l.values() {
@@ -3762,7 +3851,6 @@ fn build_ui(
                         wrap.remove(&ch);
                     }
                 }
-                clear_fixed(&persist_l);
                 clear_fixed(&dstage_l);
                 clear_fixed(&cust_root_l);
 
@@ -3787,10 +3875,9 @@ fn build_ui(
                 win_l.set_size_request(mon_w, mon_h);
 
                 cust_root_l.set_size_request(mon_w, mon_h);
-                persist_l.set_size_request(mon_w, mon_h);
                 dstage_l.set_size_request(mon_w, mon_h);
                 dstage_anim_l.set_size_request(mon_w, mon_h);
-                cust_root_l.put(&persist_l, 0.0, 0.0);
+                dstage_anim_l.set_can_target(open_l.get());
                 cust_root_l.put(&dstage_anim_l, 0.0, 0.0);
 
                 // Configure [Trigger] independently from [Main panel]
@@ -4019,7 +4106,7 @@ fn build_ui(
                     chrome_vis_updates.push((sid, eff_visible));
 
                     if rb.always_visible {
-                        persist_l.put(wrap, rb.rect.x as f64, rb.rect.y as f64);
+                        cust_root_l.put(wrap, rb.rect.x as f64, rb.rect.y as f64);
                     } else {
                         dstage_l.put(wrap, rb.rect.x as f64, rb.rect.y as f64);
                         if eff_visible || sid == layout::SlotId::DetailPane {
@@ -4085,9 +4172,14 @@ fn build_ui(
                 if win_l.child().as_ref() != Some(cust_root_l.upcast_ref()) {
                     win_l.set_child(Some(&cust_root_l));
                 }
+                shaders::set_layout_mode(
+                    false,
+                    Some((min_x, min_y, (max_x - min_x).max(1), (max_y - min_y).max(1))),
+                );
             }
 
             ACTIVE_RESOLVED_LAYOUT.with(|slot| *slot.borrow_mut() = Some(resolved));
+            media_l.set_enabled(lay.chrome.show_media_popout);
             vim_sync_indicator(&win_l, &vb_w, &db_l, &dstage_anim_l);
             move_to_monitor(&win_l, None);
             update_input_region(&win_l, open_l.get(), db_l.width());
@@ -4298,9 +4390,12 @@ fn build_ui(
 
             btn.add_css_class("riding");
             drawer_clone.add_css_class("open");
+            dstage_anim_toggle.set_can_target(true);
             dstage_anim_toggle.add_css_class("open");
 
             let open_ms = config::get().layout.anim_duration_ms.max(16);
+            shaders::set_drawer_transition(true, open_ms);
+            shaders::trigger_event_pulse();
             let gen_chk = slide_gen.clone();
             let open_chk = open_click.clone();
             let db_open_done = dash_box_btn.clone();
@@ -4362,6 +4457,7 @@ fn build_ui(
             }
             window_clone.set_keyboard_mode(KeyboardMode::None);
             drawer_clone.remove_css_class("open");
+            dstage_anim_toggle.set_can_target(false);
             dstage_anim_toggle.remove_css_class("open");
             btn.remove_css_class("peeking");
 
@@ -4372,12 +4468,14 @@ fn build_ui(
             let gen_chk = slide_gen.clone();
 
             let close_ms = config::get().layout.anim_duration_ms.max(16);
+            shaders::set_drawer_transition(false, close_ms);
             glib::timeout_add_local_once(Duration::from_millis(close_ms), move || {
                 if gen_chk.get() == cur_gen {
                     closing_after.set(false);
                     if !open_after.get() {
                         btn_after.remove_css_class("riding");
                         update_input_region(&win_after, false, 0);
+                        shaders::notify_drawer_closed_idle();
                     }
                 }
             });
@@ -4507,6 +4605,21 @@ fn build_ui(
                 if !open_m.get() || hibernated {
                     return;
                 }
+                if is_custom {
+                    shaders::set_mouse_pos(
+                        x,
+                        y,
+                        win_m.width().max(1) as f64,
+                        win_m.height().max(1) as f64,
+                    );
+                } else {
+                    shaders::set_mouse_pos(
+                        x,
+                        y,
+                        db_m.width().max(1) as f64,
+                        db_m.height().max(1) as f64,
+                    );
+                }
                 let hit = find_interactive_widget(win_m.upcast_ref(), x, y);
                 let mut slot = lh_m.borrow_mut();
                 match hit {
@@ -4545,6 +4658,7 @@ fn build_ui(
             if !open_c.get() {
                 return;
             }
+            shaders::trigger_event_pulse();
             let Some(w) = find_interactive_widget(win_c.upcast_ref(), x, y) else {
                 return;
             };
@@ -4568,6 +4682,7 @@ fn build_ui(
 
     window.set_child(Some(&drawer_container));
     apply_layout_and_chrome();
+    shaders::force_reload();
 
     // Event-driven Wayland surface resize hooks (replaces permanent win_tick frame-clock polling!)
     {

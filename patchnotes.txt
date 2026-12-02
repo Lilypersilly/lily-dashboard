@@ -46,9 +46,12 @@ FEATURE 2: LIVE REPARENTING, CLICK-THROUGH REGIONS & ADAPTIVE NAVIGATION
 
 - **Click-Through Input Regions & Decoupled Trigger** (`src/main.rs`):
   - `surface.set_input_region()` builds a multi-rectangle region over visible
-    blocks so empty space between floating cards stays click-through (and the
-    entire screen is click-through when closed with `[Trigger] Visible: false`
-    and no `Always visible` blocks).
+    blocks (expanding to actual rendered block bounds when needed) so empty
+    space between floating cards stays click-through, and persistent
+    `Always visible: true` blocks (such as `[Workspaces]`) sit above the
+    hidden drawer stage and stay clickable whether the drawer is open or closed
+    (while the rest of the screen stays click-through when `[Trigger]
+    Visible: false` and no `Always visible` blocks are shown).
   - `[Trigger]` edge placement, slim `.riding` handle offsets, and pointer
     hit-testing are decoupled from `[Main panel]` anchor/slide direction.
 
@@ -60,16 +63,56 @@ FEATURE 2: LIVE REPARENTING, CLICK-THROUGH REGIONS & ADAPTIVE NAVIGATION
   - Modal Vim navigation (`H`/`L`/`J`/`K` plus `j`/`k` across pane boundaries)
     resolves 2D geometric neighbors dynamically based on rendered pane bounds.
   - Chrome widget toggles (`Top Bar`, `Tray`, `Status`, `Session`, `Power`,
-    `Weather`, `Clock`, `Reload`) apply live across both Classic Sidebar and
-    custom `.layout` blocks, and `System -> Settings -> LAYOUT & BEHAVIOUR`
-    automatically hides Classic-Sidebar-only controls when a custom `.layout`
-    is active.
+    `Weather`, `Clock`, `Reload`, `Media Popout`) apply live across both Classic
+    Sidebar and custom `.layout` blocks (`Media Popout` pauses background
+    `playerctl` polling when off), and `System -> Settings -> LAYOUT &
+    BEHAVIOUR` automatically hides Classic-Sidebar-only controls when a custom
+    `.layout` is active.
+
+FEATURE 3: OPTIONAL GLSL SHADERS & GSK COLOR GRADING FOR STYLE PACKAGES
+================================================================================
+
+- **Drop-In Style Shaders & Zero-Crate OpenGL Loader** (`src/shaders.rs`, `src/config.rs`):
+  - Style packages (`~/.config/lily-dashboard/styles/<stylename>/shaders/`) can
+    now include optional `backdrop.frag` (rendered behind semi-transparent UI
+    surfaces) and `overlay.frag` (click-through foreground layer), watched
+    recursively by the `notify` hot-reloader.
+  - Dynamically resolves OpenGL 3.3 Core / ES 3.0 entry points at runtime via
+    `eglGetProcAddress` / `dlopen` / `dlsym` with zero new Cargo dependencies.
+  - Built-in GLSL preprocessor automatically injects version headers, `v_uv`,
+    `fragColor`, optional Shadertoy-compatible `mainImage(...)` wrapper, and 12
+    live uniforms (`u_time`, `u_resolution`, `u_scale`, `u_mouse`, live palette
+    `u_bg_main`, `u_bg_pill`, `u_fg_main`, `u_accent`, `u_accent2`,
+    `u_selection`, `u_drawer_progress`, and `u_event_pulse`).
+  - Wired `u_event_pulse` to pointer clicks, tab switches, drawer open, and
+    `EventBus::publish` / `publish_custom` (`src/module_api.rs`).
+
+- **Native GTK4/Vulkan GSK Color Grading** (`src/shaders.rs`):
+  - Added `ColorGradeBin` (`GtkWidget` subclass using `BinLayout` and
+    `GskColorMatrixNode`) for zero-GL color grading across 9 presets (`Style
+    Default`, `Off`, `Phosphor Green`, `Amber CRT`, `Sepia`, `High Contrast`,
+    `Monochrome`, `Cyber Cool`, `Warm Film`) plus `shaders/grade.conf` support
+    (`preset`, `contrast`, `brightness`, `saturation`, `tint`, `tint_strength`).
+
+- **Zero-Idle Performance & `System -> Styling` Controls**
+  (`src/main.rs`, `src/media_popout.rs`, `modules/system/styling.rs`):
+  - Integrated `ColorGradeBin` + `GtkOverlay` shader hosts into both Classic
+    Sidebar and Custom `.layout` stages while guaranteeing zero GPU surfaces
+    when unused/disabled and a `0 Hz` idle frame clock when the drawer is closed.
+  - Wired `media_popout.rs` to inherit Style Package `.layout-block` CSS and
+    native Vulkan GSK color grading via `shaders::register_aux_grade_bin()`.
+  - Added **STYLE SHADERS & COLOR GRADING** card in `System -> Styling` with
+    master enable switch, **Linked to Style** / **Unlinked** toggle, FPS cap
+    (`30 FPS`, `60 FPS`, `Monitor Refresh`), unlinked shader pack picker,
+    starter `backdrop.frag`/`overlay.frag`/`grade.conf` generators, color-grading
+    presets, and live compile/parse error diagnostics.
 
 DOCUMENTATION
 ================================================================================
 
 - Updated `README.md` and `GUIDE.txt` with `.layout` syntax, presets, CSS
-  classes, `ShellSlots` / `layout.rs` architecture, and `System -> Styling` /
+  classes, `ShellSlots` / `layout.rs` architecture, optional GLSL shader
+  uniforms/`grade.conf` reference (`src/shaders.rs`), and `System -> Styling` /
   `System -> Settings` behavior.
 
 

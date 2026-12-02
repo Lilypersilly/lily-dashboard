@@ -305,12 +305,14 @@ impl EventBus {
     }
 
     pub fn publish(&self, event: CoreEvent) {
+        emit_event_pulse();
         for callback in self.inner.core_subscribers.borrow().values() {
             callback(&event);
         }
     }
 
     pub fn publish_custom(&self, topic: &str, payload: &str) {
+        emit_event_pulse();
         let matches: Vec<_> = self
             .inner
             .custom_subscribers
@@ -816,6 +818,23 @@ pub fn play_sound(event: &str) {
     let func = lock.lock().ok().and_then(|g| *g);
     if let Some(f) = func {
         f(event);
+    }
+}
+
+static EVENT_PULSE_HOOK: OnceLock<Mutex<Option<fn()>>> = OnceLock::new();
+
+pub fn register_event_pulse_hook(cb: fn()) {
+    let lock = EVENT_PULSE_HOOK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(cb);
+    }
+}
+
+fn emit_event_pulse() {
+    let lock = EVENT_PULSE_HOOK.get_or_init(|| Mutex::new(None));
+    let func = lock.lock().ok().and_then(|g| *g);
+    if let Some(f) = func {
+        f();
     }
 }
 
