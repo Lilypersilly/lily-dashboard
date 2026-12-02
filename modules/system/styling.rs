@@ -467,6 +467,92 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
                 .build(),
         );
     }
+
+    let shell_mods: Vec<_> = crate::modules_gen::all_modules()
+        .into_iter()
+        .filter(|m| m.kind == crate::module_api::ModuleKind::Shell)
+        .collect();
+    if shell_mods.is_empty() {
+        layout_card.append(
+            &Label::builder()
+                .label("Shell Override (@dash-kind: shell): none installed — drop a shell module in modules/ (see modules/example/radial_shell_example.rs) and press Reload Dashboard.")
+                .halign(Align::Start)
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build(),
+        );
+    } else {
+        layout_card.append(
+            &Label::builder()
+                .label("Shell Override (@dash-kind: shell)")
+                .halign(Align::Start)
+                .css_classes(vec!["plan-body".to_string()])
+                .margin_top(4)
+                .build(),
+        );
+        let shell_flow = FlowBox::builder()
+            .selection_mode(SelectionMode::None)
+            .homogeneous(true)
+            .min_children_per_line(2)
+            .max_children_per_line(2)
+            .column_spacing(6)
+            .row_spacing(6)
+            .build();
+        let active_shell = cfg.active_shell.trim().to_string();
+        let std_active = active_shell.is_empty()
+            || !shell_mods.iter().any(|m| m.id == active_shell.as_str());
+        let std_btn = Button::builder()
+            .label(if std_active {
+                "✓ Standard Shell"
+            } else {
+                "Standard Shell"
+            })
+            .css_classes(if std_active {
+                vec!["plan-fmt-btn".to_string(), "active".to_string()]
+            } else {
+                vec!["plan-fmt-btn".to_string()]
+            })
+            .build();
+        {
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            std_btn.connect_clicked(move |_| {
+                crate::config::update(|c| c.active_shell.clear());
+                crate::trigger_layout_rebuild();
+                render_styling_page(&c_box, &rel_t);
+            });
+        }
+        shell_flow.insert(&std_btn, -1);
+
+        for sm in &shell_mods {
+            let selected = active_shell == sm.id;
+            let lbl = if selected {
+                format!("✓ {}", sm.title)
+            } else {
+                sm.title.to_string()
+            };
+            let btn = Button::builder()
+                .label(&lbl)
+                .tooltip_text(&format!("Activate @dash-kind: shell module '{}'", sm.id))
+                .css_classes(if selected {
+                    vec!["plan-fmt-btn".to_string(), "active".to_string()]
+                } else {
+                    vec!["plan-fmt-btn".to_string()]
+                })
+                .build();
+            let sid = sm.id.to_string();
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            btn.connect_clicked(move |_| {
+                crate::config::update(|c| c.active_shell = sid.clone());
+                crate::trigger_layout_rebuild();
+                render_styling_page(&c_box, &rel_t);
+            });
+            shell_flow.insert(&btn, -1);
+        }
+        layout_card.append(&shell_flow);
+    }
     container.append(&layout_card);
 
     // ------------------------------------------
@@ -1341,9 +1427,14 @@ fn append_shader_card(
     }
 
     let diag = crate::shaders::diagnostics();
-    for err in [diag.backdrop_error, diag.overlay_error, diag.grade_error]
-        .into_iter()
-        .flatten()
+    for err in [
+        diag.backdrop_error,
+        diag.overlay_error,
+        diag.post_error,
+        diag.grade_error,
+    ]
+    .into_iter()
+    .flatten()
     {
         shader_card.append(
             &Label::builder()
@@ -1359,14 +1450,18 @@ fn append_shader_card(
     let edit_target_key = active_shader_key
         .as_deref()
         .unwrap_or(cfg.button_style.as_str());
-    let file_row = Box::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(6)
+    let file_flow = FlowBox::builder()
+        .selection_mode(SelectionMode::None)
         .homogeneous(true)
+        .min_children_per_line(2)
+        .max_children_per_line(2)
+        .column_spacing(6)
+        .row_spacing(6)
         .build();
     let open_sh_dir = Button::builder()
         .label("Open shaders/")
         .css_classes(vec!["fav-item-btn".to_string()])
+        .hexpand(true)
         .build();
     {
         let sk = edit_target_key.to_string();
@@ -1375,26 +1470,130 @@ fn append_shader_card(
             let _ = Command::new("xdg-open").arg(&d).spawn();
         });
     }
-    file_row.append(&open_sh_dir);
-    file_row.append(&make_shader_starter_button(
-        "backdrop.frag",
-        "Create or edit shaders/backdrop.frag",
-        edit_target_key,
-        "backdrop.frag",
-        crate::shaders::STARTER_BACKDROP_FRAG,
-        container,
-        reload_theme,
-    ));
-    file_row.append(&make_shader_starter_button(
-        "overlay.frag",
-        "Create or edit shaders/overlay.frag",
-        edit_target_key,
-        "overlay.frag",
-        crate::shaders::STARTER_OVERLAY_FRAG,
-        container,
-        reload_theme,
-    ));
-    shader_card.append(&file_row);
+    file_flow.insert(&open_sh_dir, -1);
+    file_flow.insert(
+        &make_shader_starter_button(
+            "backdrop.frag",
+            "Create or edit shaders/backdrop.frag",
+            edit_target_key,
+            "backdrop.frag",
+            crate::shaders::STARTER_BACKDROP_FRAG,
+            container,
+            reload_theme,
+        ),
+        -1,
+    );
+    file_flow.insert(
+        &make_shader_starter_button(
+            "overlay.frag",
+            "Create or edit shaders/overlay.frag",
+            edit_target_key,
+            "overlay.frag",
+            crate::shaders::STARTER_OVERLAY_FRAG,
+            container,
+            reload_theme,
+        ),
+        -1,
+    );
+    file_flow.insert(
+        &make_shader_starter_button(
+            "post.frag",
+            "Create or edit shaders/post.frag (full-UI post-processing pass)",
+            edit_target_key,
+            "post.frag",
+            crate::shaders::STARTER_POST_FRAG,
+            container,
+            reload_theme,
+        ),
+        -1,
+    );
+    shader_card.append(&file_flow);
+
+    // Strictly opt-in Full-UI GLSL Post-Processing section
+    let post_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    post_row.append(
+        &Label::builder()
+            .label("Full-UI Post-Processing (Opt-in)")
+            .halign(Align::Start)
+            .hexpand(true)
+            .css_classes(vec!["plan-body".to_string()])
+            .build(),
+    );
+    let post_switch = gtk4::Switch::builder()
+        .active(cfg.post_process_enabled)
+        .valign(Align::Center)
+        .tooltip_text("Opt-in offscreen GLSL pass (CRT barrel, chromatic, bloom, glitch, or style post.frag)")
+        .build();
+    {
+        let c_box = container.clone();
+        let rel_t = reload_theme.clone();
+        post_switch.connect_active_notify(move |sw| {
+            let on = sw.is_active();
+            crate::config::update(|c| c.post_process_enabled = on);
+            crate::shaders::force_reload();
+            render_styling_page(&c_box, &rel_t);
+        });
+    }
+    post_row.append(&post_switch);
+    shader_card.append(&post_row);
+
+    let post_note = if !cfg.post_process_enabled {
+        "Off — native GSK retained rendering active (0 offscreen copies).".to_string()
+    } else if !cfg.shaders_enabled {
+        "Enable Style Shaders above to activate full-UI post-processing.".to_string()
+    } else {
+        "Warps & samples the rendered UI via offscreen GLSL (post.frag or preset).".to_string()
+    };
+    shader_card.append(
+        &Label::builder()
+            .label(&post_note)
+            .halign(Align::Start)
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(vec!["plan-subnote".to_string()])
+            .build(),
+    );
+
+    if cfg.post_process_enabled {
+        let post_flow = FlowBox::builder()
+            .selection_mode(SelectionMode::None)
+            .homogeneous(true)
+            .min_children_per_line(3)
+            .max_children_per_line(3)
+            .column_spacing(6)
+            .row_spacing(6)
+            .build();
+        let cur_post = cfg.post_process_preset.trim().to_ascii_lowercase();
+        for &(pkey, plabel) in crate::shaders::POST_PROCESS_PRESETS {
+            let sel = cur_post == pkey || (pkey == "style" && cur_post.is_empty());
+            let b = Button::builder()
+                .label(if sel {
+                    format!("✓ {}", plabel)
+                } else {
+                    plabel.to_string()
+                })
+                .css_classes(if sel {
+                    vec!["plan-fmt-btn".to_string(), "active".to_string()]
+                } else {
+                    vec!["plan-fmt-btn".to_string()]
+                })
+                .hexpand(true)
+                .build();
+            let pk = pkey.to_string();
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            b.connect_clicked(move |_| {
+                crate::config::update(|c| c.post_process_preset = pk.clone());
+                crate::shaders::force_reload();
+                render_styling_page(&c_box, &rel_t);
+            });
+            post_flow.insert(&b, -1);
+        }
+        shader_card.append(&post_flow);
+    }
 
     // Lightweight GSK Color-Grading section
     let grade_hdr = Box::builder()

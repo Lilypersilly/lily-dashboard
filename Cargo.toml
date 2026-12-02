@@ -4,11 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-gtk4 = "0.9"
+gtk4 = { version = "0.9", features = ["v4_14"] }
 gtk4-layer-shell = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+zbus = "3.15"
 
 # --- BEGIN MODULE DEPENDENCIES (managed by lily-dashboard) ---
 aead = { version = "0.5", features = ["stream"] }
@@ -17,5 +18,4 @@ argon2 = "0.5"
 hkdf = "0.12"
 notify = "6.1"
 souvlaki = { version = "0.7", default-features = false, features = ["use_zbus"] }
-zbus = "3.15"
 # --- END MODULE DEPENDENCIES ---

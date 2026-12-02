@@ -1559,6 +1559,15 @@ pub fn last_error() -> Option<String> {
 }
 
 pub fn active_layout_summary(cfg: &AppConfig) -> String {
+    let active_shell = cfg.active_shell.trim();
+    if !active_shell.is_empty() {
+        if let Some(desc) = crate::modules_gen::all_modules()
+            .into_iter()
+            .find(|m| m.kind == crate::module_api::ModuleKind::Shell && m.id == active_shell)
+        {
+            return format!("Shell override: {} (@dash-kind: shell)", desc.title);
+        }
+    }
     let (_, label, _) = resolve_layout_source(cfg);
     if cfg.layout_unlinked {
         format!("Unlinked ({})", label)

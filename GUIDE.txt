@@ -162,6 +162,11 @@ include a `shaders/` directory watched recursively by the live hot-reloader:
   - `shaders/overlay.frag`  : Click-through (`can_target(false)`) foreground
                               shader composited above widgets (scanlines, film
                               grain, CRT vignettes, HUD brackets, click sweeps).
+  - `shaders/post.frag`     : Strictly opt-in whole-UI GLSL post-processing
+                              pass (`u_scene` offscreen texture + `u_texel_size`)
+                              for CRT barrel curvature, chromatic aberration,
+                              bloom, or glitching. Inactive unless **Full-UI
+                              Post-Processing** is enabled in `System -> Styling`.
   - `shaders/grade.conf`    : Zero-GL native GTK4/Vulkan color-grading preset
                               (`GskColorMatrixNode`) applied when Color Grading
                               is set to `Style Default`.
@@ -169,17 +174,24 @@ include a `shaders/` directory watched recursively by the live hot-reloader:
 Zero-overhead guarantees:
   - Styles without `.frag` files (or with **Enable Style Shaders** off) never
     instantiate any `GtkGLArea` or OpenGL context.
-  - When the drawer finishes closing, the shader `FrameClock` tick callback
-    removes itself completely (`0 Hz` idle GPU usage).
-  - GLSL compile/link errors fall back cleanly to transparent output and show
-    exact line/compiler diagnostics in `System -> Styling`.
+  - Default styles with **Full-UI Post-Processing** off stay on GTK4's native
+    retained `GskRenderNode` path with crisp fractional-scaled text and zero
+    offscreen texture copies.
+  - When the drawer finishes closing (or an `@dash-kind: overlay` host is
+    unmapped), the shader `FrameClock` tick callback removes itself (`0 Hz`
+    idle GPU usage).
+  - GLSL compile/link errors fall back cleanly and show exact line/compiler
+    diagnostics in `System -> Styling`.
 
 Controls in `System -> Styling` -> **STYLE SHADERS & COLOR GRADING**:
   - **Enable Style Shaders** toggle (`shaders_enabled`)
   - **Linked to Style** / **Unlinked** toggle (`shader_unlinked`)
   - **Shader FPS Cap** selector: `30 FPS`, `60 FPS`, or `Monitor Refresh`
   - Starter file buttons (`Open shaders/`, `backdrop.frag`, `overlay.frag`,
-    `Edit grade.conf`)
+    `post.frag`, `Edit grade.conf`)
+  - **Full-UI Post-Processing (Opt-in)** toggle (`post_process_enabled`) &
+    presets (`Style Default`, `Off`, `CRT Barrel`, `Chromatic`, `Bloom`,
+    `Glitch`)
   - **GSK COLOR GRADING** presets (`Style Default`, `Off`, `Phosphor Green`,
     `Amber CRT`, `Sepia`, `High Contrast`, `Monochrome`, `Cyber Cool`,
     `Warm Film`)
@@ -189,7 +201,9 @@ Writing `.frag` shaders:
     header (`#version 330 core` on Desktop GL, `#version 300 es` + `precision
     highp float;` on GLES), `in vec2 v_uv;`, `out vec4 fragColor;`, and all 12
     built-in uniforms (Shadertoy-style `void mainImage(out vec4, in vec2)` is
-    also auto-wrapped when `void main()` is omitted).
+    also auto-wrapped when `void main()` is omitted). `post.frag` also
+    receives `uniform sampler2D u_scene;` (bottom-left UV origin) and
+    `uniform vec2 u_texel_size;` (`1.0 / u_resolution`).
   - Output `fragColor` in **premultiplied alpha**: `vec4(rgb * alpha, alpha)`.
 
 Built-in uniforms:
@@ -203,6 +217,8 @@ Built-in uniforms:
   - `u_drawer_progress` (`float`) : Eased `0.0 -> 1.0` drawer slide-in/out
   - `u_event_pulse` (`float`)     : `1.0 -> 0.0` decay on clicks, tab
                                     switches, drawer open, and `EventBus` events
+  - `u_scene` (`sampler2D`)       : Offscreen rendered UI (`post.frag` only)
+  - `u_texel_size` (`vec2`)       : `1.0 / u_resolution` (`post.frag` only)
 
 `shaders/grade.conf` keys:
   - `preset`        : `none`, `phosphor-green`, `amber-crt`, `sepia`,
@@ -265,6 +281,10 @@ but declaring them explicitly is recommended:
         - `overlay`  : Runs as background service/popout, hidden from sidebar.
                        Useful for floating widgets, background services, or
                        popouts that respond to drawer state.
+        - `shell`    : Opt-in escape-hatch module (`build_shell`) that overrides
+                       the dashboard window/layer-shell geometry while retaining
+                       all built-in tabs, live CSS theming, `EventBus`,
+                       `ModuleStorage`, `SearchRegistry`, and sound packs.
 
   // @dash-headless
       Shorthand for `@dash-kind: overlay`. Module runs without a sidebar tab.
@@ -314,8 +334,20 @@ What `ModuleContext` gives you:
         Persistent JSON state storage for all modules (see ModuleStorage section).
   - `ctx.play_sound: Rc<dyn Fn(&str)>` (NEW)
         Play a sound effect by ID (e.g., "beep", "click", "success").
-  - `ctx.monitor_info: MonitorInfo` (NEW)
-        Current monitor dimensions, scale factor, and refresh rate..
+  - `ctx.monitor_info()` / `ctx.monitor: Rc<RefCell<MonitorInfo>>`
+        Current monitor dimensions, scale factor, and connector.
+  - `ctx.palette() -> ThemePalette`
+        Live active theme colors + `.rgba()` / `.accent1_rgba(a)` helpers.
+  - `ctx.register_grade_bin(&ColorGradeBin)`
+        Subscribe an auxiliary `ColorGradeBin` to active GSK color grading.
+  - `ctx.wrap_with_style_shaders(&win, &content) -> Widget`
+        Wraps a `@dash-kind: overlay` window's content in active Style Package
+        GLSL shaders (`backdrop.frag`, `overlay.frag`, opt-in `post.frag`) and
+        `ColorGradeBin` (`u_drawer_progress = 1.0` while mapped; `0 Hz` idle
+        when unmapped).
+  - `ctx.wrap_with_style_shaders_opts(&win, &content, follow_drawer) -> Widget`
+        Same as `wrap_with_style_shaders`, letting you track the dashboard
+        drawer's `u_drawer_progress` (`true`) or hold it at `1.0` (`false`).
 
 Search providers are registered without constructing their module's GTK widget
 tree. They may optionally declare prefixes (for example `"p"` for Plans); a
@@ -376,32 +408,34 @@ Usage (simplified):
 
   use crate::module_api::CoreEvent;
   
-  let storage_guard = ctx.events.subscribe_typed::<CoreEvent>(Box::new(|event| {
+  let sub_guard = ctx.events.subscribe(|event| {
       match event {
           CoreEvent::DrawerToggled(open) => {
-              if open { println!("Drawer opened!"); }
+              if *open { println!("Drawer opened!"); }
               else { println!("Drawer closed!"); }
           },
           CoreEvent::ThemeChanged => println!("Theme changed"),
           _ => {}
       }
-  }));
-  // Automatically unsubscribes when `storage_guard` is dropped
+  });
+  // Automatically unsubscribes when `sub_guard` is dropped
 
 Custom topics (for module-to-module messages):
 
-  ctx.events.publish("my_custom_topic", "some_data");
-  ctx.events.subscribe("my_custom_topic", Box::new(|data| {
+  ctx.events.publish_custom("my_custom_topic", "some_data");
+  let _custom_guard = ctx.events.subscribe_custom("my_custom_topic", |_topic, data| {
       println!("Received: {}", data);
-  }));
+  });
 
 Available `CoreEvent` variants:
-  - `ThemeChanged`     — Fired when System -> Theme selection changes
-  - `WallpaperChanged` — Fired when wallpaper is updated
-  - `MonitorChanged`   — Fired on monitor add/remove/hotplug
-  - `LockerLocked`     — Fired when Locker module locks/unlocks vault
-  - `DrawerToggled(bool)` — Fired on drawer open/close (bool = open?)
-  - `StyleReloaded`    — Fired when custom CSS reloads
+  - `ThemeChanged`                  — Fired when System -> Theme selection changes
+  - `WallpaperChanged`              — Fired when wallpaper is updated
+  - `MonitorChanged`                — Fired on monitor add/remove/hotplug
+  - `LockerLocked`                  — Fired when Locker module locks/unlocks vault
+  - `DrawerToggled(bool)`           — Fired on drawer open/close (bool = open?)
+  - `StyleReloaded`                 — Fired when custom CSS reloads
+  - `TabChanged(String)`            — Fired when the active tab switches
+  - `SidebarBadgeChanged { tab_id, badge }` — Fired when a tab badge updates
 
 
 --------------------------------------------------------------------------------
@@ -462,16 +496,21 @@ Setup:
       // Start hidden
       popout_window.hide();
       
-      // Subscribe to drawer state via EventBus
-      ctx.events.subscribe_typed::<CoreEvent>(Box::new({
+      // Wrap content to share active Style Package shaders (`backdrop.frag`,
+      // `overlay.frag`, `post.frag`) and GSK `ColorGradeBin` (0 Hz when unmapped):
+      // let shaded = ctx.wrap_with_style_shaders(&popout_window, &content);
+      // popout_window.set_child(Some(&shaded));
+
+      // Subscribe to drawer state via EventBus (store guard until window closes)
+      let _guard = ctx.events.subscribe({
           let win = popout_window.clone();
           move |event| {
               if let CoreEvent::DrawerToggled(open) = event {
-                  if open { win.show(); }
-                  else { win.hide(); }
+                  if *open { win.present(); }
+                  else { win.set_visible(false); }
               }
           }
-      }));
+      });
       
       // Return dummy widget (not shown in sidebar)
       ModuleHandle::simple(gtk4::Box::new(gtk4::Orientation::Vertical, 0))
@@ -487,6 +526,13 @@ Overlay modules:
   - Don't participate in `Ctrl+1..9` tab navigation
   - Still receive all lifecycle callbacks (init, shutdown, visibility)
   - Receive `CoreEvent::DrawerToggled` for show/hide coordination
+  - Can share Style Package shaders & `ColorGradeBin` via:
+      - `ctx.wrap_with_style_shaders(&win, &content) -> Widget` (keeps
+        `u_drawer_progress = 1.0` while mapped for persistent bars/HUDs)
+      - `ctx.wrap_with_style_shaders_opts(&win, &content, follow_drawer) -> Widget`
+      - `ctx.register_grade_bin(&bin)` (GSK color grading only)
+      - `ctx.palette() -> ThemePalette`
+  - See `modules/example/overlay_shader_example.rs` for a runnable example
   - Useful for: media popovers, floating widgets, background services, system overlays
 
 
@@ -649,6 +695,7 @@ Each style lives in its own folder under `~/.config/lily-dashboard/styles/`:
     shaders/
       backdrop.frag   Optional GLSL backdrop fragment shader
       overlay.frag    Optional click-through GLSL foreground fragment shader
+      post.frag       Optional opt-in full-UI GLSL post-processing shader
       grade.conf      Optional zero-GL Vulkan GSK color-grading preset/tweaks
     <stylename>.css   GTK4 CSS rules (supports 17 palette @define-color vars)
     <stylename>.layout Optional plain-English shell geometry layout
@@ -679,3 +726,86 @@ keep these three GTK4 GSK renderer tips in mind for maximum FPS on onscreen rows
      `.pinned`, `.active`, or `.selected`. Because `.fav-item-btn` appears 20+
      times simultaneously in visible list viewports, keeping its idle state lean
      reduces onscreen GPU render nodes ~5x with nearly identical visuals.
+
+
+--------------------------------------------------------------------------------
+12. `@dash-kind: shell` ESCAPE-HATCH MODULES (ARBITRARY GTK4 / LAYER-SHELL)
+--------------------------------------------------------------------------------
+
+If `.layout` is not expressive enough (for example, an arching/radial Cairo tab
+bar, custom non-rectangular `Region` hitboxes, or separate floating
+`gtk4-layer-shell` windows per tab), you can write a `@dash-kind: shell`
+module in Rust (`modules/<name>.rs`) and compile it via **Reload Dashboard**.
+
+Header & Entry Point:
+
+  // @dash-id: my_shell
+  // @dash-title: My Custom Shell
+  // @dash-kind: shell
+
+  pub fn build_shell(ctx: &crate::module_api::ShellContext) -> crate::module_api::ShellHandle
+
+What `ShellContext` provides:
+  - `ctx.app` / `ctx.module_ctx`
+        Full access to `EventBus` (`CoreEvent::ThemeChanged`, `StyleReloaded`,
+        `MonitorChanged`, `DrawerToggled`, `TabChanged`, `SidebarBadgeChanged`),
+        `ModuleStorage`, `SearchRegistry`, and `play_sound`.
+  - `ctx.slots: ShellSlotWidgets`
+        Pre-detached built-in widgets (`trigger`, `tab_list`, `main_panel`,
+        `stack`, `detail_host`, `workspaces`, `tray`, `weather`, `power_row`,
+        `reload_btn`) plus `ctx.slots.detach_all()` and `module_api::detach_widget`.
+  - `ctx.tabs()` / `ctx.active_tab()` / `ctx.switch_tab(id)` / `ctx.kill_tab(id, reopen)`
+        Inspect and control built-in and custom `ModuleKind::Tab` modules.
+  - `ctx.mount_tab_standalone(tab_id) -> Option<MountedTab>`
+        Construct a fresh standalone tab instance (including its optional
+        `detail_pane`, `on_show`, and `on_hide`) to host inside an independent
+        floating `gtk4-layer-shell` window per tab.
+  - `ctx.is_open()` / `ctx.set_open(bool)` / `ctx.toggle()`
+  - `ctx.monitor_info()` / `ctx.active_gdk_monitor()` / `ctx.bind_window_to_active_monitor(&win)`
+  - `ctx.attach_standard_sound_hooks(&win)` / `ctx.attach_standard_keybinds(&win)`
+  - `ctx.palette() -> ThemePalette`
+        Live active palette hex strings + `.rgba()` / `.accent1_rgba(a)` helpers
+        for custom Cairo `DrawingArea` geometry.
+  - `ctx.register_grade_bin(&ColorGradeBin)`
+  - `ctx.wrap_with_style_shaders(&win, &content, bounds) -> Widget`
+        Wraps your shell stage inside the active Style Package's `backdrop.frag`,
+        `overlay.frag`, and opt-in `post.frag` / post-process GLSL layers plus
+        native GSK `ColorGradeBin`, syncing with `u_drawer_progress`,
+        `u_event_pulse`, and `u_mouse`.
+  - `ctx.update_shader_bounds((x, y, w, h))`
+        Keeps the shader canvas bounds matched to your live card/panel allocation.
+  - `ctx.fallback_to_standard_shell()`
+        One-call escape hatch back to Classic Sidebar / `.layout`.
+
+`ShellHandle` Lifecycle Hooks:
+  - `ShellHandle::new(windows)` -> register every `gtk4::Window` owned by your
+    shell so core hides/closes them cleanly on switch or shutdown.
+  - `.with_open_changed(|open| ...)`
+  - `.with_switch_tab(|tab_id| ...)` (return `true` if handled exclusively)
+  - `.with_layout_refresh(|| ...)`
+  - `.with_monitor_changed(|info| ...)`
+  - `.with_teardown(|| ...)` (drop `SubscriptionGuard`s, flush storage, close popouts)
+
+Shell Implementation Best Practices:
+  - Wayland Hitboxes: For fullscreen transparent shells, compute
+    `surface.set_input_region(&region)` from actual allocated widget bounds via
+    `widget.compute_bounds(&window)` inside a short 5–6 frame self-terminating
+    `add_tick_callback` burst (rests at `0 Hz` when idle) so wide dynamic panes
+    (like `System -> Styling`) never clip pointer hitboxes.
+  - Animations & Performance: Toggle `.dash-hibernated` on inner content while
+    animating an outer wrapper (`transform` / `opacity`), add `.open` on a
+    `glib::idle_add_local_once` tick when showing from hidden, and call
+    `module_api::popdown_all_popovers(...)` before removing tab buttons.
+  - Stateful Pips & Context Menus: Render `.sidebar-stateful-pip` (`.loaded` /
+    `.unloaded`) from `TabInfo::is_loaded`, attach a right-click `GestureClick`
+    popover wired to `ctx.module_ctx.popover_guard`, and call
+    `ctx.kill_tab(id, false)` / `ctx.kill_tab(id, true)` for Kill/Restart.
+
+Activation & Recovery:
+  - Shell modules stay strictly opt-in: compile via **Reload Dashboard**, then
+    activate in `System -> Styling` under **Shell Override (`@dash-kind: shell`)**.
+  - CLI recovery / automation:
+      lily-dashboard --shell <id>
+      lily-dashboard --shell default
+  - Full working starter: `modules/example/radial_shell_example.rs`.
+

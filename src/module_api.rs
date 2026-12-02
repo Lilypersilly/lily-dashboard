@@ -39,6 +39,7 @@ pub enum ModuleLifecycle {
 pub enum ModuleKind {
     Tab,
     Overlay,
+    Shell,
 }
 
 impl Default for ModuleKind {
@@ -55,6 +56,11 @@ pub enum CoreEvent {
     LockerLocked,
     DrawerToggled(bool),
     StyleReloaded,
+    TabChanged(String),
+    SidebarBadgeChanged {
+        tab_id: String,
+        badge: Option<String>,
+    },
 }
 
 pub type SubscriptionId = u64;
@@ -347,6 +353,7 @@ pub struct MonitorInfo {
     pub logical_width: i32,
     pub logical_height: i32,
     pub scale_factor: f64,
+    pub connector: String,
 }
 
 impl Default for MonitorInfo {
@@ -355,6 +362,7 @@ impl Default for MonitorInfo {
             logical_width: 0,
             logical_height: 0,
             scale_factor: 1.0,
+            connector: String::new(),
         }
     }
 }
@@ -508,6 +516,119 @@ impl ModuleContext {
             storage.flush();
         }
     }
+
+    #[allow(dead_code)]
+    pub fn palette(&self) -> ThemePalette {
+        current_theme_palette()
+    }
+
+    #[allow(dead_code)]
+    pub fn register_grade_bin(&self, bin: &crate::shaders::ColorGradeBin) {
+        crate::shaders::register_aux_grade_bin(bin);
+    }
+
+    /// Wraps `content` inside the active Style Package's GLSL backdrop/overlay/post shaders
+    /// and native GSK color grading (`ColorGradeBin`), bound to `window`.
+    /// Defaults `follow_drawer_progress` to `false` (`u_drawer_progress = 1.0` while mapped)
+    /// so persistent `@dash-kind: overlay` bars and HUDs remain visible when the drawer is closed.
+    #[allow(dead_code)]
+    pub fn wrap_with_style_shaders(
+        &self,
+        window: &impl IsA<gtk4::Window>,
+        content: &impl IsA<Widget>,
+    ) -> Widget {
+        self.wrap_with_style_shaders_opts(window, content, false)
+    }
+
+    /// Like `wrap_with_style_shaders`, allowing overlay modules to choose whether
+    /// `u_drawer_progress` tracks the main dashboard drawer slide (`true`) or stays at `1.0` (`false`).
+    #[allow(dead_code)]
+    pub fn wrap_with_style_shaders_opts(
+        &self,
+        window: &impl IsA<gtk4::Window>,
+        content: &impl IsA<Widget>,
+        follow_drawer_progress: bool,
+    ) -> Widget {
+        let backdrop_slot = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .hexpand(true)
+            .vexpand(true)
+            .can_target(false)
+            .visible(false)
+            .build();
+        let overlay_slot = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .hexpand(true)
+            .vexpand(true)
+            .can_target(false)
+            .visible(false)
+            .build();
+        let grade_bin = wrap_shader_stage(&backdrop_slot, &overlay_slot, content);
+
+        let mouse_override = Rc::new(Cell::new((0.5f32, 0.5f32)));
+        let host_id = crate::shaders::register_overlay_host(
+            window,
+            grade_bin.clone(),
+            backdrop_slot,
+            overlay_slot,
+            mouse_override.clone(),
+            follow_drawer_progress,
+        );
+
+        let motion = gtk4::EventControllerMotion::new();
+        {
+            let bin_w = grade_bin.downgrade();
+            let m_ov = mouse_override;
+            motion.connect_motion(move |_, x, y| {
+                let Some(b) = bin_w.upgrade() else {
+                    return;
+                };
+                let w = b.width().max(1) as f64;
+                let h = b.height().max(1) as f64;
+                m_ov.set((
+                    (x / w).clamp(0.0, 1.0) as f32,
+                    (1.0 - (y / h)).clamp(0.0, 1.0) as f32,
+                ));
+                crate::shaders::notify_overlay_mouse_moved(host_id);
+            });
+        }
+        grade_bin.add_controller(motion);
+
+        grade_bin.connect_map(move |_| {
+            crate::shaders::notify_overlay_host_mapped(host_id, true);
+        });
+        grade_bin.connect_unmap(move |_| {
+            crate::shaders::notify_overlay_host_mapped(host_id, false);
+        });
+        grade_bin.connect_destroy(move |_| {
+            crate::shaders::unregister_overlay_host(host_id);
+        });
+
+        grade_bin.upcast()
+    }
+}
+
+fn wrap_shader_stage(
+    backdrop_slot: &gtk4::Box,
+    overlay_slot: &gtk4::Box,
+    content: &impl IsA<Widget>,
+) -> crate::shaders::ColorGradeBin {
+    let shader_overlay = gtk4::Overlay::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    shader_overlay.set_child(Some(backdrop_slot));
+    shader_overlay.add_overlay(content);
+    shader_overlay.set_measure_overlay(content, true);
+    shader_overlay.add_overlay(overlay_slot);
+    shader_overlay.set_measure_overlay(overlay_slot, false);
+
+    let grade_bin = crate::shaders::ColorGradeBin::new();
+    grade_bin.set_hexpand(true);
+    grade_bin.set_vexpand(true);
+    grade_bin.set_allow_post_process(true);
+    grade_bin.set_child(Some(&shader_overlay));
+    grade_bin
 }
 
 pub struct ModuleHandle {
@@ -538,6 +659,7 @@ pub struct ModuleDescriptor {
     pub lifecycle: ModuleLifecycle,
     pub kind: ModuleKind,
     pub build: fn(&ModuleContext) -> ModuleHandle,
+    pub build_shell: Option<fn(&ShellContext) -> ShellHandle>,
     pub build_system_tab: Option<fn(&ModuleContext) -> Widget>,
     pub system_tab_title: Option<&'static str>,
     pub init: Option<fn()>,
@@ -555,6 +677,7 @@ impl Default for ModuleDescriptor {
             lifecycle: ModuleLifecycle::Stateless,
             kind: ModuleKind::Tab,
             build: |_| ModuleHandle::simple(gtk4::Label::new(Some("Error"))),
+            build_shell: None,
             build_system_tab: None,
             system_tab_title: None,
             init: None,
@@ -563,6 +686,456 @@ impl Default for ModuleDescriptor {
             on_visibility: None,
             on_drawer_state: None,
         }
+    }
+}
+
+#[allow(dead_code)]
+pub fn shell_placeholder_build(_: &ModuleContext) -> ModuleHandle {
+    ModuleHandle::simple(gtk4::Box::new(gtk4::Orientation::Vertical, 0))
+}
+
+// ==========================================
+// LIVE THEME PALETTE FOR CUSTOM CAIRO / SHELLS
+// ==========================================
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub bg_main: String,
+    pub bg_pill: String,
+    pub fg_main: String,
+    pub accent1: String,
+    pub accent2: String,
+    pub selection: String,
+}
+
+impl Default for ThemePalette {
+    fn default() -> Self {
+        Self {
+            bg_main: "#1c161e".to_string(),
+            bg_pill: "#2a202d".to_string(),
+            fg_main: "#fee4ff".to_string(),
+            accent1: "#e975ca".to_string(),
+            accent2: "#ffc2ff".to_string(),
+            selection: "#bf40a1".to_string(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl ThemePalette {
+    /// Parses a `#RRGGBB` or `RRGGBB` hex color into normalized `(r, g, b, a)` floats for Cairo.
+    pub fn rgba(hex: &str, alpha: f64) -> (f64, f64, f64, f64) {
+        let clean = hex.trim().trim_start_matches('#');
+        if clean.len() >= 6 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&clean[0..2], 16),
+                u8::from_str_radix(&clean[2..4], 16),
+                u8::from_str_radix(&clean[4..6], 16),
+            ) {
+                return (
+                    r as f64 / 255.0,
+                    g as f64 / 255.0,
+                    b as f64 / 255.0,
+                    alpha.clamp(0.0, 1.0),
+                );
+            }
+        }
+        (0.5, 0.5, 0.5, alpha.clamp(0.0, 1.0))
+    }
+
+    pub fn bg_main_rgba(&self, alpha: f64) -> (f64, f64, f64, f64) {
+        Self::rgba(&self.bg_main, alpha)
+    }
+
+    pub fn bg_pill_rgba(&self, alpha: f64) -> (f64, f64, f64, f64) {
+        Self::rgba(&self.bg_pill, alpha)
+    }
+
+    pub fn fg_main_rgba(&self, alpha: f64) -> (f64, f64, f64, f64) {
+        Self::rgba(&self.fg_main, alpha)
+    }
+
+    pub fn accent1_rgba(&self, alpha: f64) -> (f64, f64, f64, f64) {
+        Self::rgba(&self.accent1, alpha)
+    }
+
+    pub fn accent2_rgba(&self, alpha: f64) -> (f64, f64, f64, f64) {
+        Self::rgba(&self.accent2, alpha)
+    }
+
+    pub fn selection_rgba(&self, alpha: f64) -> (f64, f64, f64, f64) {
+        Self::rgba(&self.selection, alpha)
+    }
+}
+
+static THEME_PALETTE: OnceLock<Mutex<ThemePalette>> = OnceLock::new();
+
+fn ensure_hash_hex(hex: &str) -> String {
+    let trimmed = hex.trim();
+    if trimmed.starts_with('#') {
+        trimmed.to_string()
+    } else {
+        format!("#{}", trimmed)
+    }
+}
+
+pub fn update_theme_palette(
+    bg_main: &str,
+    bg_pill: &str,
+    fg_main: &str,
+    accent1: &str,
+    accent2: &str,
+    selection: &str,
+) {
+    let lock = THEME_PALETTE.get_or_init(|| Mutex::new(ThemePalette::default()));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = ThemePalette {
+            bg_main: ensure_hash_hex(bg_main),
+            bg_pill: ensure_hash_hex(bg_pill),
+            fg_main: ensure_hash_hex(fg_main),
+            accent1: ensure_hash_hex(accent1),
+            accent2: ensure_hash_hex(accent2),
+            selection: ensure_hash_hex(selection),
+        };
+    }
+}
+
+#[allow(dead_code)]
+pub fn current_theme_palette() -> ThemePalette {
+    THEME_PALETTE
+        .get_or_init(|| Mutex::new(ThemePalette::default()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+// ==========================================
+// CONTAINER-SAFE WIDGET DETACH & POPOVER HELPERS
+// ==========================================
+
+/// Recursively pops down every visible `gtk4::Popover` in the widget tree so
+/// closing, tearing down, or reparenting widgets never leaves an orphaned Wayland popup grab.
+pub fn popdown_all_popovers(widget: &Widget) {
+    if let Ok(pop) = widget.clone().downcast::<gtk4::Popover>() {
+        if pop.is_visible() {
+            pop.popdown();
+        }
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        let next = c.next_sibling();
+        popdown_all_popovers(&c);
+        child = next;
+    }
+}
+
+/// Detaches a widget cleanly from any common GTK4 container (or `ColorGradeBin`)
+/// so custom shells can freely reparent built-in `ShellSlotWidgets` or tabs.
+pub fn detach_widget(w: &Widget) {
+    let Some(parent) = w.parent() else {
+        return;
+    };
+    if let Ok(bx) = parent.clone().downcast::<gtk4::Box>() {
+        bx.remove(w);
+    } else if let Ok(fx) = parent.clone().downcast::<gtk4::Fixed>() {
+        fx.remove(w);
+    } else if let Ok(gr) = parent.clone().downcast::<gtk4::Grid>() {
+        gr.remove(w);
+    } else if let Ok(ov) = parent.clone().downcast::<gtk4::Overlay>() {
+        if ov.child().as_ref() == Some(w) {
+            ov.set_child(None::<&Widget>);
+        } else {
+            ov.remove_overlay(w);
+        }
+    } else if let Ok(win) = parent.clone().downcast::<gtk4::Window>() {
+        if win.child().as_ref() == Some(w) {
+            win.set_child(None::<&Widget>);
+        }
+    } else if let Ok(sw) = parent.clone().downcast::<gtk4::ScrolledWindow>() {
+        if sw.child().as_ref() == Some(w) {
+            sw.set_child(None::<&Widget>);
+        }
+    } else if let Ok(vp) = parent.clone().downcast::<gtk4::Viewport>() {
+        if vp.child().as_ref() == Some(w) {
+            vp.set_child(None::<&Widget>);
+        }
+    } else if let Ok(fr) = parent.clone().downcast::<gtk4::Frame>() {
+        if fr.child().as_ref() == Some(w) {
+            fr.set_child(None::<&Widget>);
+        }
+    } else if let Ok(rev) = parent.clone().downcast::<gtk4::Revealer>() {
+        if rev.child().as_ref() == Some(w) {
+            rev.set_child(None::<&Widget>);
+        }
+    } else if let Ok(pan) = parent.clone().downcast::<gtk4::Paned>() {
+        if pan.start_child().as_ref() == Some(w) {
+            pan.set_start_child(None::<&Widget>);
+        } else if pan.end_child().as_ref() == Some(w) {
+            pan.set_end_child(None::<&Widget>);
+        }
+    } else if let Ok(cb) = parent.clone().downcast::<gtk4::CenterBox>() {
+        if cb.start_widget().as_ref() == Some(w) {
+            cb.set_start_widget(None::<&Widget>);
+        } else if cb.center_widget().as_ref() == Some(w) {
+            cb.set_center_widget(None::<&Widget>);
+        } else if cb.end_widget().as_ref() == Some(w) {
+            cb.set_end_widget(None::<&Widget>);
+        }
+    } else if let Ok(stk) = parent.clone().downcast::<gtk4::Stack>() {
+        stk.remove(w);
+    } else if let Ok(fb) = parent.clone().downcast::<gtk4::FlowBox>() {
+        fb.remove(w);
+    } else if let Ok(lb) = parent.clone().downcast::<gtk4::ListBox>() {
+        lb.remove(w);
+    } else if let Ok(bin) = parent.clone().downcast::<crate::shaders::ColorGradeBin>() {
+        bin.set_child(None::<&Widget>);
+    } else {
+        w.unparent();
+    }
+}
+
+// ==========================================
+// `@dash-kind: shell` ESCAPE-HATCH API
+// ==========================================
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct ShellSlotWidgets {
+    pub trigger: Widget,
+    pub tab_list: Widget,
+    pub main_panel: Widget,
+    pub stack: gtk4::Stack,
+    pub detail_host: Widget,
+    pub workspaces: Widget,
+    pub tray: Widget,
+    pub weather: Widget,
+    pub power_row: Widget,
+    pub reload_btn: Widget,
+}
+
+#[allow(dead_code)]
+impl ShellSlotWidgets {
+    /// Detaches all nine outer built-in slot widgets from their current parents.
+    pub fn detach_all(&self) {
+        detach_widget(&self.trigger);
+        detach_widget(&self.tab_list);
+        detach_widget(&self.main_panel);
+        detach_widget(&self.detail_host);
+        detach_widget(&self.workspaces);
+        detach_widget(&self.tray);
+        detach_widget(&self.weather);
+        detach_widget(&self.power_row);
+        detach_widget(&self.reload_btn);
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct TabInfo {
+    pub id: String,
+    pub title: String,
+    pub lifecycle: ModuleLifecycle,
+    pub in_sidebar: bool,
+    pub is_loaded: bool,
+    pub badge: Option<String>,
+}
+
+#[allow(dead_code)]
+pub struct MountedTab {
+    pub id: String,
+    pub title: String,
+    pub widget: Widget,
+    pub detail_pane: Option<Widget>,
+    pub on_show: Option<Rc<dyn Fn()>>,
+    pub on_hide: Option<Rc<dyn Fn()>>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct ShellContext {
+    pub app: gtk4::Application,
+    pub module_ctx: ModuleContext,
+    pub slots: ShellSlotWidgets,
+    pub(crate) tabs_fn: Rc<dyn Fn() -> Vec<TabInfo>>,
+    pub(crate) active_tab_fn: Rc<dyn Fn() -> Option<String>>,
+    pub(crate) switch_tab_fn: Rc<dyn Fn(&str)>,
+    pub(crate) ensure_tab_loaded_fn: Rc<dyn Fn(&str)>,
+    pub(crate) kill_tab_fn: Rc<dyn Fn(&str, bool)>,
+    pub(crate) mount_tab_standalone_fn: Rc<dyn Fn(&str) -> Option<MountedTab>>,
+    pub(crate) is_open_fn: Rc<dyn Fn() -> bool>,
+    pub(crate) set_open_fn: Rc<dyn Fn(bool)>,
+    pub(crate) toggle_fn: Rc<dyn Fn()>,
+    pub(crate) active_gdk_monitor_fn: Rc<dyn Fn() -> Option<gtk4::gdk::Monitor>>,
+    pub(crate) bind_window_monitor_fn: Rc<dyn Fn(&gtk4::ApplicationWindow)>,
+    pub(crate) attach_sound_hooks_fn: Rc<dyn Fn(&gtk4::ApplicationWindow)>,
+    pub(crate) attach_keybinds_fn: Rc<dyn Fn(&gtk4::ApplicationWindow)>,
+    pub(crate) sidebar_badge_fn: Rc<dyn Fn(&str) -> Option<String>>,
+    pub(crate) fallback_fn: Rc<dyn Fn()>,
+}
+
+#[allow(dead_code)]
+impl ShellContext {
+    pub fn tabs(&self) -> Vec<TabInfo> {
+        (self.tabs_fn)()
+    }
+
+    pub fn active_tab(&self) -> Option<String> {
+        (self.active_tab_fn)()
+    }
+
+    pub fn switch_tab(&self, tab_id: &str) {
+        (self.switch_tab_fn)(tab_id);
+    }
+
+    pub fn ensure_tab_loaded(&self, tab_id: &str) {
+        (self.ensure_tab_loaded_fn)(tab_id);
+    }
+
+    pub fn kill_tab(&self, tab_id: &str, reopen: bool) {
+        (self.kill_tab_fn)(tab_id, reopen);
+    }
+
+    /// Builds a fresh standalone instance of a `ModuleKind::Tab` module for hosting
+    /// inside an independent floating layer-shell window or custom container.
+    pub fn mount_tab_standalone(&self, tab_id: &str) -> Option<MountedTab> {
+        (self.mount_tab_standalone_fn)(tab_id)
+    }
+
+    pub fn is_open(&self) -> bool {
+        (self.is_open_fn)()
+    }
+
+    pub fn set_open(&self, open: bool) {
+        (self.set_open_fn)(open);
+    }
+
+    pub fn toggle(&self) {
+        (self.toggle_fn)();
+    }
+
+    pub fn monitor_info(&self) -> MonitorInfo {
+        self.module_ctx.monitor_info()
+    }
+
+    pub fn active_gdk_monitor(&self) -> Option<gtk4::gdk::Monitor> {
+        (self.active_gdk_monitor_fn)()
+    }
+
+    pub fn bind_window_to_active_monitor(&self, win: &gtk4::ApplicationWindow) {
+        (self.bind_window_monitor_fn)(win);
+    }
+
+    pub fn attach_standard_sound_hooks(&self, win: &gtk4::ApplicationWindow) {
+        (self.attach_sound_hooks_fn)(win);
+    }
+
+    pub fn attach_standard_keybinds(&self, win: &gtk4::ApplicationWindow) {
+        (self.attach_keybinds_fn)(win);
+    }
+
+    pub fn palette(&self) -> ThemePalette {
+        current_theme_palette()
+    }
+
+    pub fn sidebar_badge(&self, tab_id: &str) -> Option<String> {
+        (self.sidebar_badge_fn)(tab_id)
+    }
+
+    pub fn register_grade_bin(&self, bin: &crate::shaders::ColorGradeBin) {
+        crate::shaders::register_aux_grade_bin(bin);
+    }
+
+    /// Wraps `content` inside the active Style Package's GLSL backdrop/overlay shaders and
+    /// native GSK color grading (`ColorGradeBin`), bound to `window` and sized to `bounds` `(x, y, w, h)`.
+    pub fn wrap_with_style_shaders(
+        &self,
+        window: &gtk4::ApplicationWindow,
+        content: &impl IsA<Widget>,
+        bounds: (i32, i32, i32, i32),
+    ) -> Widget {
+        let backdrop_slot = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .can_target(false)
+            .visible(false)
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::Start)
+            .build();
+        let overlay_slot = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .can_target(false)
+            .visible(false)
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::Start)
+            .build();
+        let grade_bin = wrap_shader_stage(&backdrop_slot, &overlay_slot, content);
+
+        crate::shaders::set_shell_host(
+            window,
+            grade_bin.clone(),
+            backdrop_slot,
+            overlay_slot,
+            bounds,
+        );
+        grade_bin.upcast()
+    }
+
+    /// Updates the `(x, y, w, h)` bounding box used by the active shell's GLSL shader layers.
+    pub fn update_shader_bounds(&self, bounds: (i32, i32, i32, i32)) {
+        crate::shaders::update_shell_host_bounds(bounds);
+    }
+
+    pub fn fallback_to_standard_shell(&self) {
+        (self.fallback_fn)();
+    }
+}
+
+#[allow(dead_code)]
+pub struct ShellHandle {
+    pub windows: Vec<gtk4::Window>,
+    pub on_open_changed: Option<Rc<dyn Fn(bool)>>,
+    pub on_switch_tab: Option<Rc<dyn Fn(&str) -> bool>>,
+    pub on_layout_refresh: Option<Rc<dyn Fn()>>,
+    pub on_monitor_changed: Option<Rc<dyn Fn(&MonitorInfo)>>,
+    pub on_teardown: Option<Rc<dyn Fn()>>,
+}
+
+#[allow(dead_code)]
+impl ShellHandle {
+    pub fn new(windows: Vec<gtk4::Window>) -> Self {
+        Self {
+            windows,
+            on_open_changed: None,
+            on_switch_tab: None,
+            on_layout_refresh: None,
+            on_monitor_changed: None,
+            on_teardown: None,
+        }
+    }
+
+    pub fn with_open_changed<F: Fn(bool) + 'static>(mut self, cb: F) -> Self {
+        self.on_open_changed = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn with_switch_tab<F: Fn(&str) -> bool + 'static>(mut self, cb: F) -> Self {
+        self.on_switch_tab = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn with_layout_refresh<F: Fn() + 'static>(mut self, cb: F) -> Self {
+        self.on_layout_refresh = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn with_monitor_changed<F: Fn(&MonitorInfo) + 'static>(mut self, cb: F) -> Self {
+        self.on_monitor_changed = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn with_teardown<F: Fn() + 'static>(mut self, cb: F) -> Self {
+        self.on_teardown = Some(Rc::new(cb));
+        self
     }
 }
 
@@ -945,6 +1518,44 @@ mod search_tests {
 
         assert!(registry.query("secret").results.is_empty());
         assert_eq!(registry.query("c secret").results.len(), 1);
+    }
+
+    #[test]
+    fn theme_palette_rgba_parses_hex_and_clamps_alpha() {
+        let (r, g, b, a) = ThemePalette::rgba("#ff8000", 0.5);
+        assert!((r - 1.0).abs() < 1e-6);
+        assert!((g - (128.0 / 255.0)).abs() < 1e-6);
+        assert!((b - 0.0).abs() < 1e-6);
+        assert!((a - 0.5).abs() < 1e-6);
+
+        let (fr, fg, fb, fa) = ThemePalette::rgba("invalid", 2.0);
+        assert!((fr - 0.5).abs() < 1e-6);
+        assert!((fg - 0.5).abs() < 1e-6);
+        assert!((fb - 0.5).abs() < 1e-6);
+        assert!((fa - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shell_handle_builders_attach_callbacks() {
+        let called = Rc::new(Cell::new(false));
+        let c1 = called.clone();
+        let handle = ShellHandle::new(Vec::new())
+            .with_open_changed(move |open| {
+                c1.set(open);
+            })
+            .with_switch_tab(|id| id == "custom")
+            .with_layout_refresh(|| {})
+            .with_monitor_changed(|_| {})
+            .with_teardown(|| {});
+
+        assert!(handle.windows.is_empty());
+        assert!(handle.on_layout_refresh.is_some());
+        assert!(handle.on_monitor_changed.is_some());
+        assert!(handle.on_teardown.is_some());
+        (handle.on_open_changed.as_ref().unwrap())(true);
+        assert!(called.get());
+        assert!((handle.on_switch_tab.as_ref().unwrap())("custom"));
+        assert!(!(handle.on_switch_tab.as_ref().unwrap())("run"));
     }
 }
 

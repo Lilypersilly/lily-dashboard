@@ -1,5 +1,176 @@
 ================================================================================
                   LILY DASHBOARD — PATCH NOTES
+Version 4 (2026-12-02)
+================================================================================
+
+FEATURE 1: `@dash-kind: shell` ESCAPE-HATCH MODULES
+================================================================================
+
+- **Opt-In Raw GTK4 / `gtk4-layer-shell` Shell Overrides** (`src/module_api.rs`,
+  `src/module_loader.rs`, `src/main.rs`, `src/config.rs`):
+  - Added `@dash-kind: shell` metadata support (`ModuleKind::Shell`) in the
+    existing **Reload Dashboard** SHA-256 trust pipeline, generating
+    `build_shell: Some(<mod>::build_shell)` descriptors in `src/modules_gen.rs`.
+  - Added `AppConfig.active_shell` (empty by default so existing installs keep
+    their current shell) plus `--shell <id|default>` CLI support and unified
+    `DashHandle` routing for `--toggle`, `--open`, `--close`, and `--tab`.
+  - Added `ShellContext`, `ShellHandle`, `ShellSlotWidgets`, `TabInfo`,
+    `MountedTab`, `ThemePalette` (live hex + normalized RGBA Cairo helpers),
+    `CoreEvent::TabChanged` / `CoreEvent::SidebarBadgeChanged`, `MonitorInfo`
+    connector tracking, and container-safe `module_api::detach_widget` /
+    `popdown_all_popovers` helpers.
+  - Custom shells can reparent all 9 built-in `ShellSlotWidgets`, inspect or
+    kill/restart tabs (`tabs()`, `switch_tab()`, `kill_tab()`), spawn
+    independent floating `gtk4-layer-shell` windows per tab via
+    `mount_tab_standalone()`, reuse standard sound and keybind controllers, and
+    restore the built-in shell at any time via `fallback_to_standard_shell()`.
+  - Hardened live shell switching and tab switching: hibernates the standard
+    layer-shell window cleanly without exiting `gtk4::Application`, resets
+    stale `.layout` slot expand/align/margin flags during handoff, restores
+    `stack` into `main_panel` on teardown, and drops `loaded_handles` borrows
+    before mutating `detail_pane` visibility or firing `on_hide`.
+
+FEATURE 2: STYLE SHADERS & COLOR GRADING FOR CUSTOM SHELLS
+================================================================================
+
+- **`ShellShaderHost` & `ShellContext` Shader API** (`src/shaders.rs`,
+  `src/module_api.rs`, `src/main.rs`):
+  - Added `ShellShaderHost`, `shaders::set_shell_host()`,
+    `shaders::update_shell_host_bounds()`, and `shaders::clear_shell_host()`
+    with `GLArea` unrealize dirty-flag reset so switching between standard
+    shells and `@dash-kind: shell` windows cleanly recompiles `backdrop.frag` /
+    `overlay.frag` onto the active GL context.
+  - Exposed `ctx.wrap_with_style_shaders(win, content, bounds)` and
+    `ctx.update_shader_bounds(bounds)` so custom shells inherit Style Package
+    GLSL shaders, native GSK `ColorGradeBin`, `u_drawer_progress`,
+    `u_event_pulse`, and `u_mouse` with `0 Hz` closed-idle overhead.
+
+FEATURE 3: SYSTEM UI INTEGRATION & RADIAL ORBITAL SHELL EXAMPLE
+================================================================================
+
+- **`System` UI & Tab Filtering** (`modules/system/styling.rs`,
+  `modules/system/settings.rs`, `modules/system/keybinds.rs`, `src/layout.rs`):
+  - Added **Shell Override (`@dash-kind: shell`)** selector inside `System ->
+    Styling` when shell modules are compiled (and a setup hint when none are
+    installed), plus `active_layout_summary` and `System -> Settings` shell
+    override indicators.
+  - Filtered sidebar tab lists, `Default Startup Tab`, `Run` tab search, and
+    `System -> Keybinds` to `ModuleKind::Tab` so `@dash-kind: shell` and
+    `@dash-kind: overlay` modules never clutter tab rails.
+
+- **Starter Example: Radial Orbital Shell**
+  (`modules/example/radial_shell_example.rs`):
+  - Added a complete `@dash-kind: shell` starter implementing a fullscreen
+    transparent `gtk4-layer-shell` window with exact allocated-bounds Cairo
+    `Region` input masking (`compute_bounds(&window)` in a 6-frame `0 Hz`-idle
+    burst), a circular crescent-arc Cairo orbital tab ring colored via
+    `ctx.palette()`, stateful `.sidebar-stateful-pip` indicators and right-click
+    **Kill Tab** / **Restart Tab** / **Open Tab** popovers, staggered
+    multi-window **Pop Out Tab** floating windows via `mount_tab_standalone`,
+    smooth `.dash-hibernated` open/close animations, Style Package shader
+    wrapping, `EventBus` & `ModuleStorage` persistence, and a **Standard Shell**
+    escape button.
+
+FEATURE 4: BUILT-IN POLKIT AUTHENTICATION AGENT (`lily-polkit`)
+================================================================================
+
+- **Native Freedesktop PolicyKit Agent** (`src/polkit.rs`, `src/main.rs`,
+  `src/config.rs`, `Cargo.toml`, `src/module_loader.rs`):
+  - Promoted `zbus = "3.15"` to a core dependency in `Cargo.toml` and added
+    `"zbus"` to `CORE_CRATES` in `src/module_loader.rs`.
+  - Added `ToolsConfig.polkit_agent` (defaults to `true`) and registered
+    `org.freedesktop.PolicyKit1.AuthenticationAgent` at
+    `/com/lily/dashboard/PolkitAgent` with `org.freedesktop.PolicyKit1.Authority`
+    using the active `logind` session subject (or `unix-process` fallback),
+    blocking on a channel with `0 Hz` idle CPU and using a `Waker`-backed
+    `OneshotHandle` so concurrent `BeginAuthentication` and
+    `CancelAuthentication` D-Bus calls never block the executor.
+  - Supports both modern systemd socket-activated
+    `/run/polkit/agent-helper.socket` and classic setuid `polkit-agent-helper-1`
+    fallback, immediately zeroizing password byte buffers after writing.
+  - Renders a centered `gtk4-layer-shell` overlay modal (`lily-polkit`,
+    `Layer::Overlay`, `KeyboardMode::Exclusive`) bound to the active monitor
+    and `ColorGradeBin`, styled with live theme palette variables, monochrome
+    icons, expandable request details, multi-identity `DropDown` selector,
+    echo-off/echo-on PAM prompt switching, inline retry on failure, `Escape`
+    cancellation, and UI sound hooks (closing cleanly outside `UI_STATE`
+    `RefCell` borrows).
+
+- **Settings UI Controls** (`modules/system/settings.rs`,
+  `src/module_loader.rs`):
+  - Added **Built-in Polkit Agent** (`Enabled` / `Disabled`), live
+    registration status summary, and **Retry Registration** (on conflict or
+    error) under `System -> Settings -> APPS & BACKENDS`, and updated the
+    `system/mod.rs` SHA-256 safe-list hash.
+
+FEATURE 5: FULL-UI GLSL POST-PROCESSING & OVERLAY MODULE SHADER SHARING
+================================================================================
+
+- **Strictly Opt-In Full-UI GLSL Post-Processing** (`Cargo.toml`,
+  `src/config.rs`, `src/shaders.rs`, `src/main.rs`):
+  - Enabled `gtk4` `v4_14` features in `Cargo.toml` (with zero new crates) to
+    use GTK4's modern `gdk::Surface::scale()`, `gdk::TextureDownloader`, and
+    `gdk::GLTextureBuilder` pipeline instead of deprecated `GskGLShader` or
+    legacy GL.
+  - Added `AppConfig.post_process_enabled` (defaults to `false`) and
+    `AppConfig.post_process_preset` (defaults to `"style"`), plus
+    `style_post_shader_path()` (`shaders/post.frag`) and `shader_count`
+    detection in `config::list_styles()`.
+  - Built `PostGlState` in `src/shaders.rs` using a shared `gdk::GLContext`
+    (preserving/restoring the active GTK GL context on every draw), FBO +
+    output texture pooling, `glFenceSync` synchronization, and
+    `R8g8b8a8Premultiplied` texture transfers.
+  - Added `POST_PROCESS_PRESETS` (`Style Default`, `Off`, `CRT Barrel`,
+    `Chromatic`, `Bloom`, `Glitch`), `STARTER_POST_FRAG`,
+    `preprocess_post_fragment_source()` (auto-injecting `u_scene` and
+    `u_texel_size` alongside all 12 built-in uniforms), and
+    `shader_uses_time` / `shader_uses_mouse` detection so static shaders stop
+    animating at `0 Hz` once idle.
+  - Extended `ColorGradeBin` with opt-in offscreen capture (`set_allow_post_process(true)`
+    on `classic_grade_bin`, `custom_grade_bin`, `ShellContext::wrap_with_style_shaders`,
+    and `ModuleContext::wrap_with_style_shaders_opts`; kept off on `polkit.rs`
+    and `media_popout.rs`). Default configurations remain on GTK4's native
+    retained `GskRenderNode` path with crisp fractional-scaled text and zero
+    offscreen copies; GL/compile errors record `diagnostics.post_error` and
+    fall back cleanly to the un-post-processed UI.
+
+- **Shared Shader Pipeline for `@dash-kind: overlay` Modules**
+  (`src/shaders.rs`, `src/module_api.rs`, `src/main.rs`):
+  - Added `OverlayShaderHost` support (`register_overlay_host`,
+    `notify_overlay_host_mapped`, `notify_overlay_mouse_moved`,
+    `unregister_overlay_host`) and a shared monotonic clock
+    (`advance_runtime_clock_locked`) so independent overlay windows receive
+    Style Package `backdrop.frag` / `overlay.frag` / `post.frag` shaders,
+    `ColorGradeBin` grading, and per-overlay `u_mouse` UVs with `0 Hz` idle
+    overhead whenever unmapped.
+  - Added `ModuleContext::wrap_with_style_shaders`,
+    `ModuleContext::wrap_with_style_shaders_opts`,
+    `ModuleContext::register_grade_bin`, and `ModuleContext::palette`.
+  - Mounted compiled `ModuleKind::Overlay` modules at startup into
+    `OVERLAY_HANDLES_GLOBAL` (clearing on shutdown) and added a runnable starter
+    at `modules/example/overlay_shader_example.rs`.
+
+- **`System -> Styling` Controls & Hash Update** (`modules/system/styling.rs`,
+  `src/module_loader.rs`):
+  - Added the opt-in **Full-UI Post-Processing (Opt-in)** switch, preset grid,
+    2-column shader starter button grid including `post.frag`, and live
+    `post_error` diagnostics in `System -> Styling`, and updated the
+    `system/mod.rs` SHA-256 hash in `OFFICIAL_MODULE_HASHES`.
+
+DOCUMENTATION
+================================================================================
+
+- Updated `GUIDE.txt`, `README.md`, `roadmap.md`, and `patchnotes.txt` with
+  `@dash-kind: shell` authoring docs, `ShellContext` / `ShellHandle` / shader
+  helpers, Wayland hitbox and animation best practices, `--shell <id|default>`
+  CLI usage, `modules/example/radial_shell_example.rs` reference, built-in
+  Polkit agent (`lily-polkit`) documentation, opt-in `post.frag` / full-UI
+  post-processing presets, `ModuleContext::wrap_with_style_shaders` overlay
+  sharing docs, and `modules/example/overlay_shader_example.rs`.
+
+
+================================================================================
+                  LILY DASHBOARD — PATCH NOTES
 Version 3 (2026-12-02)
 ================================================================================
 

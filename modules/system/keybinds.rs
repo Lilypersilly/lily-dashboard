@@ -903,7 +903,10 @@ pub(super) fn render_dashboard_binds_tab(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "lily-dashboard".to_string());
 
-    for m in crate::modules_gen::all_modules() {
+    for m in crate::modules_gen::all_modules()
+        .into_iter()
+        .filter(|m| m.kind == crate::module_api::ModuleKind::Tab)
+    {
         let title = m.title;
         let flag = format!("--tab {}", m.id);
         let default_key: String = match m.id {

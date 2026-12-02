@@ -67,6 +67,8 @@ pub struct ToolsConfig {
     pub clock_click_cmd: String,
     /// "auto", "hyprlua", or "classic"
     pub hypr_dispatch_mode: String,
+    /// Enable built-in Freedesktop Polkit Authentication Agent (`lily-polkit`)
+    pub polkit_agent: bool,
 }
 
 impl Default for ToolsConfig {
@@ -137,6 +139,7 @@ impl Default for ToolsConfig {
             clock_click_mode,
             clock_click_cmd,
             hypr_dispatch_mode: "auto".to_string(),
+            polkit_agent: true,
         }
     }
 }
@@ -743,6 +746,13 @@ pub struct AppConfig {
     pub shader_style: String,
     /// GSK color-grading preset: "style", "none", "phosphor-green", "amber-crt", "sepia", "high-contrast", "monochrome", "cyber-cool", "warm-film"
     pub color_grade_preset: String,
+    /// Strictly opt-in full-UI GLSL post-processing pass (`shaders/post.frag` or preset)
+    pub post_process_enabled: bool,
+    /// Post-processing preset: "style", "off", "crt", "chromatic", "bloom", "glitch"
+    pub post_process_preset: String,
+    /// Opt-in `@dash-kind: shell` module ID overriding the dashboard shell geometry.
+    /// Empty string = standard Lily Dashboard shell (Classic Sidebar or `.layout`).
+    pub active_shell: String,
 }
 
 impl Default for AppConfig {
@@ -775,6 +785,9 @@ impl Default for AppConfig {
             shader_unlinked: false,
             shader_style: String::new(),
             color_grade_preset: "style".to_string(),
+            post_process_enabled: false,
+            post_process_preset: "style".to_string(),
+            active_shell: String::new(),
         }
     }
 }
@@ -2373,6 +2386,11 @@ pub fn style_grade_conf_path(key: &str) -> Option<PathBuf> {
     resolve_case_insensitive(&sdir, "grade.conf").filter(|p| p.is_file())
 }
 
+pub fn style_post_shader_path(key: &str) -> Option<PathBuf> {
+    let sdir = style_shaders_dir_existing(key)?;
+    resolve_case_insensitive(&sdir, "post.frag").filter(|p| p.is_file())
+}
+
 pub fn ensure_starter_shader_file(key: &str, filename: &str, template: &str) -> PathBuf {
     let sdir = ensure_style_shaders_dir(key);
     if let Some(existing) = resolve_case_insensitive(&sdir, filename).filter(|p| p.is_file()) {
@@ -2544,6 +2562,7 @@ pub fn list_styles() -> Vec<StylePackageInfo> {
                 style_backdrop_shader_path(&key).is_some(),
                 style_overlay_shader_path(&key).is_some(),
                 style_grade_conf_path(&key).is_some(),
+                style_post_shader_path(&key).is_some(),
             ]
             .into_iter()
             .filter(|&b| b)

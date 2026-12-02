@@ -23,7 +23,14 @@ const DEP_START: &str = "# --- BEGIN MODULE DEPENDENCIES (managed by lily-dashbo
 const DEP_END: &str = "# --- END MODULE DEPENDENCIES ---";
 
 /// Core dependencies already present in Cargo.toml that modules must not duplicate.
-const CORE_CRATES: &[&str] = &["gtk4", "gtk4-layer-shell", "serde", "serde_json", "sha2"];
+const CORE_CRATES: &[&str] = &[
+    "gtk4",
+    "gtk4-layer-shell",
+    "serde",
+    "serde_json",
+    "sha2",
+    "zbus",
+];
 
 /// Built-in SHA-256 safe list for official authored modules shipped with lily-dashboard.
 /// Populated for each release; any third-party or modified module triggers the trust gate.
@@ -74,7 +81,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "system/mod.rs",
-        "50f6f94214ff9ce5ef34745ff7708dc486e069d4ff489bfb319463a00cdacb9d",
+        "7308db4898718865cf708b82d6e5da3a54b241adfb74e5d3842dc0d811a23ff1",
     ),
     (
         "tasks.rs",
@@ -366,8 +373,8 @@ pub fn scan_modules(repo_path: &Path) -> ModuleScanResult {
                 }
             } else if let Some(v) = c.strip_prefix("@dash-kind:") {
                 let s = v.trim().to_lowercase();
-                if s == "overlay" {
-                    kind = "overlay".to_string();
+                if matches!(s.as_str(), "overlay" | "shell") {
+                    kind = s;
                 }
             } else if let Some(v) = c.strip_prefix("@dash-headless:") {
                 if matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "yes") {
@@ -655,10 +662,20 @@ pub fn sync_modules_to_repo(
         } else {
             "None".to_string()
         };
-        let kind_expr = if m.kind == "overlay" {
-            "ModuleKind::Overlay".to_string()
+        let kind_expr = match m.kind.as_str() {
+            "overlay" => "ModuleKind::Overlay",
+            "shell" => "ModuleKind::Shell",
+            _ => "ModuleKind::Tab",
+        };
+        let build_expr = if m.kind == "shell" {
+            "crate::module_api::shell_placeholder_build".to_string()
         } else {
-            "ModuleKind::Tab".to_string()
+            format!("{}::build", m.mod_ident)
+        };
+        let build_shell_expr = if m.kind == "shell" {
+            format!("Some({}::build_shell)", m.mod_ident)
+        } else {
+            "None".to_string()
         };
         let system_expr = if m.has_system_tab {
             format!("Some({}::build_system_tab)", m.mod_ident)
@@ -688,7 +705,8 @@ pub fn sync_modules_to_repo(
              \x20           kind: {},\n\
              \x20           build_system_tab: {},\n\
              \x20           system_tab_title: {},\n\
-             \x20           build: {}::build,\n\
+             \x20           build: {},\n\
+             \x20           build_shell: {},\n\
              \x20           init: {},\n\
              \x20           search: {},\n\
              \x20           shutdown: {},\n\
@@ -701,7 +719,8 @@ pub fn sync_modules_to_repo(
             kind_expr,
             system_expr,
             system_title_expr,
-            m.mod_ident,
+            build_expr,
+            build_shell_expr,
             init_expr,
             search_expr,
             shut_expr,
@@ -806,5 +825,48 @@ mod tests {
             sys.sha256
         );
         assert!(sys.is_trusted, "official system module should be trusted");
+    }
+
+    #[test]
+    fn shell_kind_module_scans_and_generates_descriptor() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lily_shell_loader_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("modules")).unwrap();
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("modules/orbital_shell.rs"),
+            "// @dash-id: orbital_shell\n\
+             // @dash-title: Orbital Shell\n\
+             // @dash-kind: shell\n\
+             pub fn build_shell(_ctx: &crate::module_api::ShellContext) -> crate::module_api::ShellHandle {\n\
+                 crate::module_api::ShellHandle::new(Vec::new())\n\
+             }\n",
+        )
+        .unwrap();
+
+        let res = scan_modules(&tmp);
+        let shell_mod = res
+            .modules
+            .iter()
+            .find(|m| m.id == "orbital_shell")
+            .expect("shell module should be scanned");
+        assert_eq!(shell_mod.kind, "shell");
+        assert!(!shell_mod.is_official);
+
+        let _backup = sync_modules_to_repo(&tmp, &res.modules).expect("sync should succeed");
+        let generated = fs::read_to_string(tmp.join("src/modules_gen.rs")).unwrap();
+        assert!(generated.contains("kind: ModuleKind::Shell,"));
+        assert!(generated.contains("build: crate::module_api::shell_placeholder_build,"));
+        assert!(generated.contains("build_shell: Some(orbital_shell::build_shell),"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

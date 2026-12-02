@@ -747,6 +747,17 @@ pub(super) fn render_settings_page(
     // ------------------------------------------
     let active_layout = crate::layout::current_spec();
     let is_classic_layout = active_layout.is_classic_sidebar;
+    let active_shell_title: Option<String> = {
+        let sid = cfg.active_shell.trim();
+        if sid.is_empty() {
+            None
+        } else {
+            crate::modules_gen::all_modules()
+                .into_iter()
+                .find(|m| m.kind == crate::module_api::ModuleKind::Shell && m.id == sid)
+                .map(|m| m.title.to_string())
+        }
+    };
     let trigger_visible = is_classic_layout
         || active_layout
             .blocks
@@ -760,7 +771,20 @@ pub(super) fn render_settings_page(
         .css_classes(vec!["plan-check-row".to_string()])
         .build();
 
-    if !is_classic_layout {
+    if let Some(ref shell_title) = active_shell_title {
+        lay_card.append(
+            &Label::builder()
+                .label(&format!(
+                    "Shell override active ('{}' via @dash-kind: shell): window geometry and layout are controlled by that module. Switch back in System -> Styling or via `lily-dashboard --shell default`.",
+                    shell_title
+                ))
+                .halign(Align::Start)
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build(),
+        );
+    } else if !is_classic_layout {
         lay_card.append(
             &Label::builder()
                 .label(&format!(
@@ -964,6 +988,7 @@ pub(super) fn render_settings_page(
         let app_t = apply_tabs.clone();
         let dyn_tab_opts: Vec<(&'static str, &'static str)> = crate::modules_gen::all_modules()
             .into_iter()
+            .filter(|m| m.kind == crate::module_api::ModuleKind::Tab)
             .map(|m| (m.id, m.title))
             .collect();
         make_choice_group(
@@ -1213,7 +1238,10 @@ pub(super) fn render_settings_page(
         .orientation(Orientation::Vertical)
         .spacing(3)
         .build();
-    let compiled_mods = crate::modules_gen::all_modules();
+    let compiled_mods: Vec<_> = crate::modules_gen::all_modules()
+        .into_iter()
+        .filter(|m| m.kind == crate::module_api::ModuleKind::Tab)
+        .collect();
     let mut unloaded_count = 0usize;
     for m in &compiled_mods {
         let tab_id = m.id;
@@ -3024,6 +3052,95 @@ pub(super) fn render_settings_page(
                 render_settings_page(&c_box, &rel_t, &app_t);
             }),
         );
+    }
+
+    // 3g. Built-in Polkit Agent
+    {
+        let c_box = container.clone();
+        let rel_t = reload_theme.clone();
+        let app_t = apply_tabs.clone();
+        let cur_polkit = if cfg.tools.polkit_agent {
+            "true"
+        } else {
+            "false"
+        };
+        make_choice_group(
+            &apps_card,
+            "Built-in Polkit Agent",
+            &[("true", "Enabled"), ("false", "Disabled")],
+            cur_polkit,
+            Rc::new(move |val| {
+                let enabled = val == "true";
+                crate::config::update(|c| c.tools.polkit_agent = enabled);
+                crate::polkit::set_enabled(enabled);
+                render_settings_page(&c_box, &rel_t, &app_t);
+            }),
+        );
+
+        let cur_status = crate::polkit::status();
+        let status_lbl = Label::builder()
+            .label(&format!("Status: {}", crate::polkit::status_summary()))
+            .halign(Align::Start)
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(vec!["plan-subnote".to_string()])
+            .build();
+        apps_card.append(&status_lbl);
+
+        let needs_retry = matches!(
+            cur_status,
+            crate::polkit::PolkitStatus::Conflict(_) | crate::polkit::PolkitStatus::Error(_)
+        );
+        let retry_btn = Button::builder()
+            .label("Retry Registration")
+            .halign(Align::Start)
+            .visible(needs_retry)
+            .css_classes(vec!["plan-fmt-btn".to_string()])
+            .build();
+        {
+            let lbl_w = status_lbl.downgrade();
+            let btn_w = retry_btn.downgrade();
+            retry_btn.connect_clicked(move |_| {
+                crate::polkit::retry_registration();
+                if let Some(l) = lbl_w.upgrade() {
+                    l.set_label(&format!("Status: {}", crate::polkit::status_summary()));
+                }
+                let lbl_w2 = lbl_w.clone();
+                let btn_w2 = btn_w.clone();
+                glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                    if let Some(l) = lbl_w2.upgrade() {
+                        l.set_label(&format!("Status: {}", crate::polkit::status_summary()));
+                    }
+                    if let Some(b) = btn_w2.upgrade() {
+                        let st = crate::polkit::status();
+                        b.set_visible(matches!(
+                            st,
+                            crate::polkit::PolkitStatus::Conflict(_)
+                                | crate::polkit::PolkitStatus::Error(_)
+                        ));
+                    }
+                });
+            });
+        }
+        apps_card.append(&retry_btn);
+
+        if matches!(cur_status, crate::polkit::PolkitStatus::Starting) {
+            let lbl_w = status_lbl.downgrade();
+            let btn_w = retry_btn.downgrade();
+            glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                if let Some(l) = lbl_w.upgrade() {
+                    l.set_label(&format!("Status: {}", crate::polkit::status_summary()));
+                }
+                if let Some(b) = btn_w.upgrade() {
+                    let st = crate::polkit::status();
+                    b.set_visible(matches!(
+                        st,
+                        crate::polkit::PolkitStatus::Conflict(_)
+                            | crate::polkit::PolkitStatus::Error(_)
+                    ));
+                }
+            });
+        }
     }
 
     append_collapsible_section(
