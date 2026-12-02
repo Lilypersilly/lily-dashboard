@@ -15,7 +15,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
-use super::clear_box;
+use super::{clear_box, disable_scale_scroll};
 
 #[derive(Clone, Debug)]
 pub(super) struct AudioDevice {
@@ -217,11 +217,20 @@ pub(super) fn fetch_audio_snapshot() -> AudioSnapshot {
 
 fn format_db(db: f64) -> String {
     if db.abs() < 0.05 {
-        "0.0 dB".to_string()
+        "0.0".to_string()
     } else if db > 0.0 {
-        format!("+{:.1} dB", db)
+        format!("+{:.1}", db)
     } else {
-        format!("{:.1} dB", db)
+        format!("{:.1}", db)
+    }
+}
+
+fn update_eq_db_label(lbl: &Label, db: f64) {
+    lbl.set_label(&format_db(db));
+    if db.abs() >= 0.05 {
+        lbl.add_css_class("active");
+    } else {
+        lbl.remove_css_class("active");
     }
 }
 
@@ -317,6 +326,7 @@ pub(super) fn render_sound_page(
         slider.set_value(def_sink.volume_pct.clamp(0.0, 150.0));
         slider.set_draw_value(false);
         slider.add_css_class("music-seek");
+        disable_scale_scroll(&slider);
 
         let sink_name_s = def_sink.name.clone();
         let pct_s = pct_lbl.clone();
@@ -492,6 +502,7 @@ pub(super) fn render_sound_page(
             slider.set_value(stream.volume_pct.clamp(0.0, 150.0));
             slider.set_draw_value(false);
             slider.add_css_class("music-seek");
+            disable_scale_scroll(&slider);
 
             let idx_str = stream.index.to_string();
             let pct_s = pct_lbl.clone();
@@ -654,6 +665,7 @@ pub(super) fn render_sound_page(
         slider.set_value(def_src.volume_pct.clamp(0.0, 100.0));
         slider.set_draw_value(false);
         slider.add_css_class("music-seek");
+        disable_scale_scroll(&slider);
 
         let src_name_s = def_src.name.clone();
         let pct_s = pct_lbl.clone();
@@ -851,7 +863,7 @@ fn render_equalizer_section(
             for (idx, (sc, lbl)) in sliders_r.borrow().iter().enumerate() {
                 let g = gains[idx].clamp(-12.0, 12.0);
                 sc.set_value(g);
-                lbl.set_label(&format_db(g));
+                update_eq_db_label(lbl, g);
             }
             sup.set(false);
 
@@ -958,29 +970,116 @@ fn render_equalizer_section(
 
     eq_card.append(&preset_flow);
 
-    // 6-Band EQ Sliders
+    // 6-Band Vertical EQ Faders
+    let eq_rack = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(4)
+        .css_classes(vec!["eq-rack".to_string()])
+        .build();
+
+    let ruler_col = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .css_classes(vec!["eq-ruler-col".to_string()])
+        .build();
+    let ruler_top = Label::builder()
+        .label("dB")
+        .halign(Align::End)
+        .css_classes(vec!["eq-ruler-unit".to_string()])
+        .build();
+    let ruler_ticks = Box::builder()
+        .orientation(Orientation::Vertical)
+        .height_request(136)
+        .margin_top(2)
+        .margin_bottom(2)
+        .build();
+    let tick_pos = Label::builder()
+        .label("+12")
+        .halign(Align::End)
+        .valign(Align::Start)
+        .css_classes(vec!["eq-ruler-tick".to_string()])
+        .build();
+    let tick_zero = Label::builder()
+        .label("0")
+        .halign(Align::End)
+        .vexpand(true)
+        .valign(Align::Center)
+        .css_classes(vec!["eq-ruler-tick".to_string(), "eq-ruler-zero".to_string()])
+        .build();
+    let tick_neg = Label::builder()
+        .label("-12")
+        .halign(Align::End)
+        .valign(Align::End)
+        .css_classes(vec!["eq-ruler-tick".to_string()])
+        .build();
+    ruler_ticks.append(&tick_pos);
+    ruler_ticks.append(&tick_zero);
+    ruler_ticks.append(&tick_neg);
+    let ruler_bot = Label::builder()
+        .label("Hz")
+        .halign(Align::End)
+        .css_classes(vec!["eq-ruler-unit".to_string()])
+        .build();
+    ruler_col.append(&ruler_top);
+    ruler_col.append(&ruler_ticks);
+    ruler_col.append(&ruler_bot);
+
+    let bands_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(2)
+        .homogeneous(true)
+        .hexpand(true)
+        .build();
+
     for idx in 0..6 {
-        let row = Box::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(8)
+        let col = Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(4)
+            .hexpand(true)
+            .css_classes(vec!["eq-band-col".to_string()])
             .build();
+
+        let init_gain = eq_cfg.gains_db[idx].clamp(-12.0, 12.0);
+        let db_lbl = Label::builder()
+            .halign(Align::Center)
+            .width_chars(5)
+            .css_classes(vec!["eq-db-badge".to_string()])
+            .build();
+        update_eq_db_label(&db_lbl, init_gain);
+
+        let slider = Scale::with_range(Orientation::Vertical, -12.0, 12.0, 0.5);
+        slider.set_inverted(true);
+        slider.set_value(init_gain);
+        slider.set_draw_value(false);
+        slider.set_size_request(-1, 136);
+        slider.set_halign(Align::Center);
+        slider.add_css_class("eq-fader");
+        slider.add_mark(0.0, gtk4::PositionType::Left, None);
+        slider.add_mark(0.0, gtk4::PositionType::Right, None);
+        slider.set_tooltip_text(Some(&format!(
+            "{} band (-12 to +12 dB, double-click to reset)",
+            EQ_BAND_LABELS[idx]
+        )));
+        disable_scale_scroll(&slider);
+
+        {
+            let dbl = gtk4::GestureClick::new();
+            dbl.set_button(1);
+            dbl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let sc_r = slider.clone();
+            dbl.connect_pressed(move |gesture, n_press, _, _| {
+                if n_press == 2 {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    sc_r.set_value(0.0);
+                }
+            });
+            slider.add_controller(dbl);
+        }
+
         let freq_lbl = Label::builder()
             .label(EQ_BAND_LABELS[idx])
-            .width_chars(6)
-            .halign(Align::Start)
+            .halign(Align::Center)
             .css_classes(vec!["eq-band-label".to_string()])
-            .build();
-        let slider = Scale::with_range(Orientation::Horizontal, -12.0, 12.0, 0.5);
-        slider.set_value(eq_cfg.gains_db[idx].clamp(-12.0, 12.0));
-        slider.set_draw_value(false);
-        slider.set_hexpand(true);
-        slider.add_css_class("music-seek");
-
-        let db_lbl = Label::builder()
-            .label(&format_db(eq_cfg.gains_db[idx]))
-            .width_chars(8)
-            .halign(Align::End)
-            .css_classes(vec!["eq-db-badge".to_string()])
             .build();
 
         {
@@ -994,7 +1093,7 @@ fn render_equalizer_section(
                     return;
                 }
                 let val = (sc.value() * 2.0).round() / 2.0;
-                db_c.set_label(&format_db(val));
+                update_eq_db_label(&db_c, val);
 
                 for (_, b) in pbtns_r.borrow().iter() {
                     b.remove_css_class("active");
@@ -1037,11 +1136,15 @@ fn render_equalizer_section(
         band_sliders
             .borrow_mut()
             .push((slider.clone(), db_lbl.clone()));
-        row.append(&freq_lbl);
-        row.append(&slider);
-        row.append(&db_lbl);
-        eq_card.append(&row);
+        col.append(&db_lbl);
+        col.append(&slider);
+        col.append(&freq_lbl);
+        bands_row.append(&col);
     }
+
+    eq_rack.append(&ruler_col);
+    eq_rack.append(&bands_row);
+    eq_card.append(&eq_rack);
 
     // Save custom preset row
     let save_row = Box::builder()

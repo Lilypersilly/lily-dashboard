@@ -318,7 +318,7 @@ but declaring them explicitly is recommended:
         - Shorthand:   `// Dashpendencies: rand 0.8`
 
       Already included in core (no need to list in Dashpendencies):
-        `gtk4`, `gtk4-layer-shell`, `serde`, `serde_json`, `sha2`
+        `gtk4`, `gtk4-layer-shell`, `serde`, `serde_json`, `sha2`, `zbus`
 
 
 --------------------------------------------------------------------------------
@@ -343,10 +343,11 @@ What `ModuleContext` gives you:
   - `ctx.search: SearchRegistry`
         Shared cross-module search registry used by Run. Register a provider
         from `register_search`; use a stable provider ID and unique action IDs.
-  - `ctx.events: Rc<EventBus>` (NEW)
+  - `ctx.events: EventBus`
         Pub/sub system for typed events (see EventBus section below).
-  - `ctx.storages: Rc<DashMap<String, Rc<ModuleStorage>>>` (NEW)
-        Persistent JSON state storage for all modules (see ModuleStorage section).
+  - `ctx.storage(module_id)` / `ctx.sensitive_storage(module_id) -> ModuleStorage`
+        Persistent JSON state storage per module (backed by `ctx.storages:
+        Rc<RefCell<HashMap<String, ModuleStorage>>>`; see ModuleStorage section).
   - `ctx.play_sound: Rc<dyn Fn(&str)>` (NEW)
         Play a sound effect by ID (e.g., "beep", "click", "success").
   - `ctx.monitor_info()` / `ctx.monitor: Rc<RefCell<MonitorInfo>>`
@@ -457,29 +458,26 @@ Available `CoreEvent` variants:
 5. MODULESTORAGE: PERSISTENT MODULE STATE
 --------------------------------------------------------------------------------
 
-Each module gets a unique `ModuleStorage` for lightweight JSON state persistence.
+Each module gets a `ModuleStorage` for lightweight serde JSON state persistence.
 Perfect for saving user preferences, search history, session data, etc.
 
 Usage:
 
-  // Get your module's storage
-  let storage = ctx.storages.get("my_module").unwrap();
-  
-  // Simple key-value API (JSON serialization)
-  storage.set("setting_name", "value");
-  if let Some(value) = storage.get("setting_name") {
-      println!("Loaded: {}", value);
+  #[derive(serde::Serialize, serde::Deserialize, Default)]
+  struct MyState {
+      last_query: String,
   }
-  
-  // List all keys
-  for key in storage.keys() {
-      println!("Key: {}", key);
-  }
-  
-  // Remove a key
-  storage.remove("obsolete_key");
-  
-  // Force immediate flush to disk (normally happens auto on 900ms debounce)
+
+  // Standard storage, or ctx.sensitive_storage("my_module") for 0600 permissions
+  let storage = ctx.storage("my_module");
+
+  let mut state: MyState = storage.load().unwrap_or_default();
+  state.last_query = "hello".to_string();
+
+  // Debounced atomic write (900ms default; customize via storage.debounce(ms))
+  storage.save(&state);
+
+  // Optional immediate flush (also runs automatically on shutdown)
   storage.flush();
 
 Storage location: `~/.config/lily-dashboard/modules/<your-module-id>.json`
@@ -487,9 +485,9 @@ Storage location: `~/.config/lily-dashboard/modules/<your-module-id>.json`
 Features:
   - Writes are debounced to 900ms, coalescing rapid saves for SSD wear reduction
   - Atomic writes: tmp file + rename prevents corruption on power loss
-  - Optional Unix 0600 permissions for sensitive data (enable via feature flag)
+  - Optional Unix 0600 permissions for sensitive data via `ctx.sensitive_storage("id")`
   - Automatic flush-on-shutdown guarantee
-  - Thread-safe & cloneable (backed by `Rc<RefCell<>>`)
+  - Cloneable handle for main-thread GTK callbacks (backed by `Rc<RefCell<...>>`)
 
 
 --------------------------------------------------------------------------------
@@ -604,7 +602,9 @@ Custom CSS Style Packages (`~/.config/lily-dashboard/styles/<stylename>/`):
       `.switcher-active-badge`, `.switcher-index-badge`,
       `.switcher-icon-fallback`, `.switcher-hint-lbl`
     - Audio EQ & Routing (`System -> Sound`):
-      `.eq-band-label`, `.eq-db-badge`, `.audio-route-chip`
+      `.eq-rack`, `.eq-ruler-col`, `.eq-ruler-unit`, `.eq-ruler-tick`,
+      `.eq-ruler-zero`, `.eq-band-col`, `.eq-band-label`, `.eq-db-badge`
+      (`.active`), `scale.eq-fader`, `.audio-route-chip`
     - Workspace Hover Popover: `popover.fav-popover.floating-surface`
   For stateful tab pips, style `.sidebar-stateful-pip` (idle/greyed) and
   `.sidebar-stateful-pip.loaded` (active/colored), or target
@@ -704,7 +704,7 @@ pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modul
 
 When sharing a module online, ALWAYS include a plain-text companion manifest
 named `<name>.txt` alongside your `<name>.rs` file (see
-`modules/example/example.txt`).
+`modules/example/example_module.txt` and `modules/example/example_module.rs`).
 
 Your `<name>.txt` MUST clearly list:
   1. Summary: What the module does in plain English.
@@ -843,5 +843,6 @@ Activation & Recovery:
   - CLI recovery / automation:
       lily-dashboard --shell <id>
       lily-dashboard --shell default
-  - Full working starter: `modules/example/radial_shell_example.rs`.
+  - Full working starters: `modules/example/radial_shell_example.rs` and
+    `modules/example/example_shell.rs`.
 

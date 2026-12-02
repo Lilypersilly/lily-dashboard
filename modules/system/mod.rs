@@ -1598,6 +1598,30 @@ pub(super) fn attach_apply_on_release(scale: &Scale, on_commit: Rc<dyn Fn()>) {
     });
 }
 
+/// Disables mouse-wheel / touchpad scroll handling on a `gtk4::Scale` so
+/// scroll events bubble cleanly to enclosing `ScrolledWindow` containers
+/// instead of accidentally modifying slider values while scrolling.
+pub(super) fn disable_scale_scroll(scale: &Scale) {
+    fn strip_scroll(widget: &Widget) {
+        let controllers = widget.observe_controllers();
+        let count = controllers.n_items();
+        for i in 0..count {
+            if let Some(obj) = controllers.item(i) {
+                if let Ok(scroll_ctrl) = obj.downcast::<gtk4::EventControllerScroll>() {
+                    scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::None);
+                }
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            let next = c.next_sibling();
+            strip_scroll(&c);
+            child = next;
+        }
+    }
+    strip_scroll(scale.upcast_ref());
+}
+
 pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::ModuleHandle {
     let ui = std::rc::Rc::new(build_system_ui(
         ctx.close_drawer.clone(),

@@ -97,7 +97,7 @@ Upgrades `System -> Sound` (`modules/system/audio.rs`) and adds `src/audio_ctl.r
 
 * **PipeWire Filter-Chain EQ (`src/audio_ctl.rs`, `modules/system/audio.rs`)**:
   * Spawns an opt-in PipeWire `libpipewire-module-filter-chain` virtual sink (`lily-eq-sink` -> `lily-eq-output`) from an ephemeral tmpfs config (`$XDG_RUNTIME_DIR/lily-dashboard-eq.conf`) with self-loop prevention and configurable physical target output.
-  * Adjusts all 6 biquad band gains (`60Hz`–`10kHz`, `-12` to `+12` dB) live via `pw-cli set-param <id> Props` with coalesced slider updates and disk writes (`config.json`).
+  * Adjusts all 6 biquad band gains (`60Hz`–`10kHz`, `-12` to `+12` dB) live via `pw-cli set-param <id> Props` using a recessed vertical fader rack (`+12` / `0` / `-12` dB ruler, `0` dB detent ticks, active-highlighting dB badges, double-click reset to `0.0` dB) with coalesced slider updates and disk writes (`config.json`). All sliders across `System` tabs disable wheel-scroll adjustment so scrolling through settings never changes values accidentally.
 * **Automatic Stream Routing (`src/audio_ctl.rs`, `modules/system/audio.rs`)**:
   * Runs an event-driven `pactl subscribe` watcher (active only when at least one enabled `AppAudioRoute` exists) that detects `sink-input` events and moves matching `application.process.binary` / `application.name` streams to their pinned sink without overriding manual moves on active streams.
   * Adds per-stream output sink pickers, one-click `Pin Rule` / `Pinned` toggles, and an `AUTO-ROUTING RULES` manager with `Apply Now` and custom rule creation.

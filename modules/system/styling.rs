@@ -677,6 +677,7 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
     vol_scale.set_hexpand(true);
     vol_scale.set_value(init_vol_pct.clamp(0.0, 100.0));
     vol_scale.set_css_classes(&["music-seek"]);
+    super::disable_scale_scroll(&vol_scale);
 
     let pending_vol = Rc::new(Cell::new(init_vol_pct));
     {

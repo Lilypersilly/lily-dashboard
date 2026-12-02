@@ -291,6 +291,7 @@ pub(super) fn render_settings_page(
         scale.set_hexpand(true);
         scale.set_value(initial.clamp(min, max));
         scale.set_css_classes(&["music-seek"]);
+        super::disable_scale_scroll(&scale);
 
         wrap.append(&hdr);
         wrap.append(&scale);

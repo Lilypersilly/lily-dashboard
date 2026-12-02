@@ -173,6 +173,36 @@ FEATURE 5: BUILT-IN AUDIO EQUALIZER & PER-APP SINK ROUTING
     `src/module_loader.rs` and added unit tests in `src/switcher.rs` and
     `src/audio_ctl.rs`.
 
+UI & UX POLISH (VERTICAL EQ FADERS, SCROLL-SAFE SLIDERS & DOCS SYNC)
+================================================================================
+
+- **Vertical Graphic EQ Faders & Dedicated Mixer Styling
+  (`modules/system/audio.rs`, `src/main.rs`)**:
+  - Converted the 6-band PipeWire EQ from horizontal rows to a recessed
+    vertical `.eq-rack` with a `+12` / `0` / `-12` dB reference ruler, inverted
+    vertical `scale.eq-fader` sliders (gradient highlight, rectangular fader
+    cap, `0` dB left/right marks), compact active-highlighting dB readouts,
+    and left double-click reset to `0.0` dB.
+
+- **Scroll-Safe Settings & System Sliders (`modules/system/mod.rs`,
+  `modules/system/settings.rs`, `modules/system/displays.rs`,
+  `modules/system/styling.rs`, `modules/system/audio.rs`)**:
+  - Added `disable_scale_scroll` (setting `EventControllerScroll` propagation
+    phase to `None` on each `Scale` and its child widgets) across all `System`
+    tabs so wheel/touchpad scroll events pass cleanly to parent
+    `ScrolledWindow`s without accidentally changing slider values.
+  - Updated `OFFICIAL_MODULE_HASHES` for `system/mod.rs` in
+    `src/module_loader.rs`.
+
+- **Documentation Sync (`Documentation/README.md`, `Documentation/GUIDE.txt`,
+  `Documentation/roadmap.md`, `Documentation/patchnotes.txt`,
+  `modules/example/example_module.rs`)**:
+  - Fixed relative paths after moving docs into `Documentation/` and renaming
+    `example_module.*`, synced `ModuleStorage` / `ModuleContext` /
+    `CORE_CRATES` docs with `src/module_api.rs` and `src/module_loader.rs`,
+    updated `Code layout` table with `src/` and `modules/` paths, and added
+    `.eq-*` / `scale.eq-fader` CSS classes.
+
 ================================================================================
                   LILY DASHBOARD — PATCH NOTES
 Version 4 (2026-12-02)

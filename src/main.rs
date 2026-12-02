@@ -1098,8 +1098,22 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .switcher-icon-fallback {{ color: #{accent2}; font-family: '{mono_font}', sans-serif; font-size: {fs_19}px; }}
                 .switcher-hint-lbl {{ color: #{fg_muted}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; opacity: 0.85; }}
 
+                .eq-rack {{ background-color: {bg_recessed_glass}; border: 1px solid {accent1_24}; border-radius: {r_md}px; padding: 10px 8px 8px 6px; }}
+                .eq-ruler-col {{ padding-right: 5px; border-right: 1px solid {fg_main_06}; }}
+                .eq-ruler-unit {{ color: #{fg_muted}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; opacity: 0.65; }}
+                .eq-ruler-tick {{ color: #{fg_muted}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; opacity: 0.55; }}
+                .eq-ruler-tick.eq-ruler-zero {{ color: #{accent2}; opacity: 0.85; font-weight: bold; }}
+                .eq-band-col {{ border-radius: {r_xs}px; padding: 2px 1px; transition: background-color 0.14s ease; }}
+                .eq-band-col:hover {{ background-color: {fg_main_04}; }}
                 .eq-band-label {{ color: #{fg_muted}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; font-weight: bold; }}
-                .eq-db-badge {{ color: #{accent2}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; font-weight: bold; }}
+                .eq-db-badge {{ color: #{fg_muted}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; font-weight: bold; background-color: {fg_main_04}; border-radius: {r_sliv}px; padding: 1px 4px; }}
+                .eq-db-badge.active {{ color: #{accent2}; background-color: {accent1_15}; }}
+                scale.eq-fader {{ padding: 6px 8px; }}
+                scale.eq-fader > trough {{ background-color: {bg_main_glass}; border: 1px solid {accent1_24}; border-radius: {r_sliv}px; min-width: 8px; min-height: 124px; }}
+                scale.eq-fader > trough > highlight {{ background-image: linear-gradient(to top, {accent1_55}, #{accent2}); border-radius: {r_sliv}px; min-width: 6px; }}
+                scale.eq-fader > trough > slider {{ background-color: #{bg_pill}; border: 2px solid #{accent2}; border-radius: {r_sliv}px; min-width: 20px; min-height: 10px; margin: 0px -7px; box-shadow: none; transition: background-color 0.12s ease, border-color 0.12s ease; }}
+                scale.eq-fader:hover > trough > slider {{ background-color: #{accent2}; border-color: #{fg_main}; }}
+                scale.eq-fader > marks > mark > indicator {{ background-color: {accent1_38}; min-width: 5px; min-height: 1px; }}
                 .audio-route-chip {{ background-color: {fg_main_06}; border: 1px solid {accent1_15}; border-radius: {r_sm}px; padding: 2px 7px; color: #{fg_main}; font-family: '{mono_font}', monospace; font-size: {fs_11}px; }}
                 "#
             );

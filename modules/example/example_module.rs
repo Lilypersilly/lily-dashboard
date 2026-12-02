@@ -13,7 +13,7 @@
 //! Need external crates? Add them to the `// Dashpendencies:` header above, e.g.:
 //!   // Dashpendencies: rand = "0.8", chrono = "0.4"
 //!
-//! See `GUIDE.txt` in the repo root for the full ModuleContext & CSS reference.
+//! See `Documentation/GUIDE.txt` for the full ModuleContext & CSS reference.
 
 use gtk4::prelude::*;
 use gtk4::{Align, Box, Button, Entry, Label, Orientation};

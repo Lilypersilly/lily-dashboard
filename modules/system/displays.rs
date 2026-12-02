@@ -179,6 +179,7 @@ pub(super) fn render_displays_page(
             scale_slider.set_hexpand(true);
             scale_slider.set_value(m.scale.clamp(0.75, 2.50));
             scale_slider.set_css_classes(&["music-seek"]);
+            super::disable_scale_scroll(&scale_slider);
             {
                 let vl = scale_val_lbl.clone();
                 scale_slider.connect_value_changed(move |sc| {
