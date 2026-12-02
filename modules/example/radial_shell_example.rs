@@ -180,7 +180,7 @@ pub fn build_shell(ctx: &ShellContext) -> ShellHandle {
         let prov = anim_provider.clone();
         Rc::new(move || {
             let anim_ms = crate::config::get().layout.anim_duration_ms.max(16);
-            prov.load_from_data(&format!(
+            prov.load_from_string(&format!(
                 ".radial-shell-stage {{ \
                     transform: translateX(-84px) scale(0.96); \
                     opacity: 0.0; \

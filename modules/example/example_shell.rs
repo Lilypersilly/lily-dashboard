@@ -410,7 +410,7 @@ pub fn build_shell(ctx: &ShellContext) -> ShellHandle {
         let prov = anim_provider.clone();
         Rc::new(move || {
             let anim_ms = crate::config::get().layout.anim_duration_ms.max(16);
-            prov.load_from_data(&format!(
+            prov.load_from_string(&format!(
                 ".aegis-shell-stage {{ \
                     transform: translateY(-28px) scale(0.955); \
                     opacity: 0.0; \

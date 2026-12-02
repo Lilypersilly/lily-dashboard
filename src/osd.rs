@@ -210,7 +210,7 @@ fn build_window(app: &Application) -> OsdHandle {
     window.set_child(Some(&card));
 
     let css = CssProvider::new();
-    css.load_from_data(
+    css.load_from_string(
         "window.lily-osd-window { background-color: transparent; }\
          .lily-osd-card { background-color: @bg_main; border: 2px solid @accent; border-radius: 12px; padding: 12px 16px; }\
          .lily-osd-title { color: @fg_main; font-size: 15px; font-weight: bold; }\

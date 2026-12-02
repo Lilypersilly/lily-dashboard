@@ -48,6 +48,7 @@ impl Default for ModuleKind {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum CoreEvent {
     ThemeChanged,
@@ -92,6 +93,7 @@ impl SearchResult {
         self
     }
 
+    #[allow(dead_code)]
     pub fn icon(mut self, icon: impl Into<String>) -> Self {
         self.icon = Some(icon.into());
         self
@@ -294,6 +296,7 @@ impl EventBus {
         }
     }
 
+    #[allow(dead_code)]
     pub fn subscribe_custom<F>(&self, topic: impl Into<String>, callback: F) -> SubscriptionGuard
     where
         F: Fn(&str, &str) + 'static,
@@ -324,6 +327,7 @@ impl EventBus {
         }
     }
 
+    #[allow(dead_code)]
     pub fn publish_custom(&self, topic: &str, payload: &str) {
         emit_event_pulse();
         let matches: Vec<_> = self
@@ -407,6 +411,7 @@ impl ModuleStorage {
         }
     }
 
+    #[allow(dead_code)]
     pub fn debounce(self, milliseconds: u64) -> Self {
         self.inner.borrow_mut().debounce_ms = milliseconds;
         self
@@ -503,6 +508,7 @@ impl ModuleContext {
         storage
     }
 
+    #[allow(dead_code)]
     pub fn sensitive_storage(&self, module_id: &str) -> ModuleStorage {
         if let Some(existing) = self.storages.borrow().get(module_id) {
             return existing.clone();
@@ -518,6 +524,7 @@ impl ModuleContext {
         self.monitor.borrow().clone()
     }
 
+    #[allow(dead_code)]
     pub fn flush_storage(&self, module_id: &str) {
         if let Some(storage) = self.storages.borrow().get(module_id) {
             storage.flush();

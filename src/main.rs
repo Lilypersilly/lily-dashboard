@@ -5,6 +5,8 @@
 //! lazy/stateless tab lifecycle management, sidebar footer widgets, and top-bar
 //! quick capture/color-picker actions.
 
+#![allow(deprecated)]
+
 mod config;
 mod layout;
 mod media_popout;
@@ -462,7 +464,7 @@ fn init_theme() -> Rc<dyn Fn()> {
     // 3. Strips offscreen gradients/shadows/animations on `.lily-offscreen` rows (>320px outside
     //    scroll viewports) without changing widget dimensions or scroll height.
     let perf_guard_provider = CssProvider::new();
-    perf_guard_provider.load_from_data(
+    perf_guard_provider.load_from_string(
         r#"
         scrolledwindow.internal-layout-clamp,
         scrolledwindow.internal-layout-clamp > viewport {
@@ -993,7 +995,7 @@ fn init_theme() -> Rc<dyn Fn()> {
             }
 
             let full_css = format!("{}\n{}\n{}", palette_vars_css, css, preview_css);
-            provider.load_from_data(&full_css);
+            provider.load_from_string(&full_css);
 
             // Load active CSS style theme file from `~/.config/lily-dashboard/themes/css/<name>.css`
             // plus scoped live self-previews for homemade themes at the same USER+2 priority
@@ -1007,7 +1009,7 @@ fn init_theme() -> Rc<dyn Fn()> {
                 "{}\n{}\n{}\n{}",
                 palette_vars_css, raw_style, settled_guard, custom_previews
             );
-            user_css_provider.load_from_data(&user_style_css);
+            user_css_provider.load_from_string(&user_style_css);
 
             // Force every toplevel layer-shell window (dashboard, media popout, stickies)
             // to repaint immediately on Wayland even when not hovered/clicked.
@@ -1043,7 +1045,7 @@ fn init_theme() -> Rc<dyn Fn()> {
                 scrollbar.horizontal > range > trough > slider:active {{ min-height: 4px; background-color: {accent2_70}; }}
                 "#
             );
-            scrollbar_provider.load_from_data(&scrollbar_css);
+            scrollbar_provider.load_from_string(&scrollbar_css);
             sounds::reload_active_pack();
             module_api::update_theme_palette(bg_main, bg_pill, fg_main, accent1, accent2, selection);
             shaders::update_palette(bg_main, bg_pill, fg_main, accent1, accent2, selection);
@@ -3984,7 +3986,7 @@ fn build_ui(
                     } else {
                         format!("-{}px", push_back)
                     };
-                    dp.load_from_data(&format!(
+                    dp.load_from_string(&format!(
                         ".drawer-container {{ transform: translateX({}); }}
                          .drawer-container.open {{ transform: translateX(0px); }}",
                         closed_val
@@ -5259,7 +5261,7 @@ fn build_ui(
                 } else {
                     format!("-{}px", push_back)
                 };
-                dyn_prov_l.load_from_data(&format!(
+                dyn_prov_l.load_from_string(&format!(
                     ".drawer-container {{ transform: translateX({}); }}
                      .drawer-container.open {{ transform: translateX(0px); }}",
                     closed_val
@@ -5587,7 +5589,7 @@ fn build_ui(
                             .to_string()
                     }
                 };
-                dyn_prov_l.load_from_data(&stage_css);
+                dyn_prov_l.load_from_string(&stage_css);
 
                 if open_l.get() {
                     dstage_anim_l.add_css_class("open");

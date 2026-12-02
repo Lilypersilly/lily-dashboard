@@ -28,13 +28,3 @@ Replace external notification daemons (`swaync`, `dunst`, `mako`) with a built-i
   * Detect common 4–8 digit 2FA/OTP codes in incoming notification bodies to surface a one-click **Copy Code** button (`wl-copy`) directly on the toast and history card.
 
 ---
-
-# Completed
-
-| Feature | Shipped | Summary |
-| :--- | :--- | :--- |
-| Hyprland 0.57+ Lua Controls | Version 2 | Live blur sliders and per-pointer sensitivity, acceleration profile, natural scroll, and touchpad toggles in `System -> Settings` for both Hyprlua and classic Hyprland. |
-| Optional GLSL Shader Support & GSK Color Grading | Version 3 | Drop-in `shaders/backdrop.frag`, `overlay.frag`, and `grade.conf` (`ColorGradeBin`) with 12 live uniforms, `0 Hz` closed-idle overhead, and `System -> Styling` controls. |
-| `@dash-kind: shell` Escape-Hatch Modules | Version 4 | Opt-in Rust shell overrides (`ShellContext` / `ShellHandle`, `mount_tab_standalone`, `ThemePalette`, `wrap_with_style_shaders`, `--shell`), `System -> Styling` selector, and `modules/example/radial_shell_example.rs`. |
-| Built-in Polkit Agent | Version 4 | Native `org.freedesktop.PolicyKit1.AuthenticationAgent` (`lily-polkit` overlay modal, `/run/polkit/agent-helper.socket` + `polkit-agent-helper-1` fallback, `System -> Settings` toggle & live registration status). |
-| Full-UI Shader Post-Processing & Overlay Module Sharing | Version 4 | Opt-in offscreen GLSL post-processing (`post.frag`, `CRT Barrel`, `Chromatic`, `Bloom`, `Glitch`) via GTK4 `render_texture` + `GLTextureBuilder`, `System -> Styling` controls, `ModuleContext::wrap_with_style_shaders` for `@dash-kind: overlay` modules, and `modules/example/overlay_shader_example.rs`. |

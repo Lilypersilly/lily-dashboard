@@ -131,7 +131,7 @@ fn extract_time(datetime: &str) -> &str {
 // Injects the custom selected/hover states into the GTK stylesheet
 fn init_weather_css() {
     let provider = gtk4::CssProvider::new();
-    provider.load_from_data(
+    provider.load_from_string(
         ".weather-row { transition: all 0.15s ease; cursor: pointer; }
          .weather-row:hover { background-color: rgba(255, 255, 255, 0.05); }
          .weather-row.selected {
