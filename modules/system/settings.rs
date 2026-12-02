@@ -745,66 +745,92 @@ pub(super) fn render_settings_page(
     // ------------------------------------------
     // 1d. LAYOUT & BEHAVIOUR (COLLAPSIBLE, LIVE)
     // ------------------------------------------
+    let active_layout = crate::layout::current_spec();
+    let is_classic_layout = active_layout.is_classic_sidebar;
+    let trigger_visible = is_classic_layout
+        || active_layout
+            .blocks
+            .get(&crate::layout::SlotId::Trigger)
+            .map(|b| b.visible)
+            .unwrap_or(true);
+
     let lay_card = Box::builder()
         .orientation(Orientation::Vertical)
         .spacing(10)
         .css_classes(vec!["plan-check-row".to_string()])
         .build();
 
-    // Side anchor (Left vs Right)
-    {
-        let c_box = container.clone();
-        let rel_t = reload_theme.clone();
-        let app_t = apply_tabs.clone();
-        make_choice_group(
-            &lay_card,
-            "Sidebar Anchor Edge",
-            &[("left", "Left Edge"), ("right", "Right Edge")],
-            &cfg.layout.side,
-            Rc::new(move |val| {
-                crate::config::update(|c| c.layout.side = val);
-                rel_t();
-                app_t();
-                render_settings_page(&c_box, &rel_t, &app_t);
-            }),
+    if !is_classic_layout {
+        lay_card.append(
+            &Label::builder()
+                .label(&format!(
+                    "Custom layout active ('{}'): anchor edge, trigger geometry, and panel width are defined by the .layout file (switch layouts in System -> Styling).",
+                    active_layout.name
+                ))
+                .halign(Align::Start)
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build(),
         );
     }
 
-    // Edge trigger alignment, size, hover-to-open
-    {
-        let c_box = container.clone();
-        let rel_t = reload_theme.clone();
-        let app_t = apply_tabs.clone();
-        make_choice_group(
-            &lay_card,
-            "Edge Trigger Position",
-            &[("top", "Top"), ("center", "Center"), ("bottom", "Bottom")],
-            &cfg.layout.trigger_align,
-            Rc::new(move |val| {
-                crate::config::update(|c| c.layout.trigger_align = val);
-                app_t();
-                render_settings_page(&c_box, &rel_t, &app_t);
-            }),
-        );
+    // Classic-only: Side anchor (Left vs Right) & Edge trigger position/size
+    if is_classic_layout {
+        {
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            let app_t = apply_tabs.clone();
+            make_choice_group(
+                &lay_card,
+                "Sidebar Anchor Edge",
+                &[("left", "Left Edge"), ("right", "Right Edge")],
+                &cfg.layout.side,
+                Rc::new(move |val| {
+                    crate::config::update(|c| c.layout.side = val);
+                    rel_t();
+                    app_t();
+                    render_settings_page(&c_box, &rel_t, &app_t);
+                }),
+            );
+        }
+
+        {
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            let app_t = apply_tabs.clone();
+            make_choice_group(
+                &lay_card,
+                "Edge Trigger Position",
+                &[("top", "Top"), ("center", "Center"), ("bottom", "Bottom")],
+                &cfg.layout.trigger_align,
+                Rc::new(move |val| {
+                    crate::config::update(|c| c.layout.trigger_align = val);
+                    app_t();
+                    render_settings_page(&c_box, &rel_t, &app_t);
+                }),
+            );
+        }
+        {
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            let app_t = apply_tabs.clone();
+            make_choice_group(
+                &lay_card,
+                "Edge Trigger Size",
+                &[("small", "Small"), ("medium", "Medium"), ("large", "Large")],
+                &cfg.layout.trigger_size,
+                Rc::new(move |val| {
+                    crate::config::update(|c| c.layout.trigger_size = val);
+                    rel_t();
+                    app_t();
+                    render_settings_page(&c_box, &rel_t, &app_t);
+                }),
+            );
+        }
     }
-    {
-        let c_box = container.clone();
-        let rel_t = reload_theme.clone();
-        let app_t = apply_tabs.clone();
-        make_choice_group(
-            &lay_card,
-            "Edge Trigger Size",
-            &[("small", "Small"), ("medium", "Medium"), ("large", "Large")],
-            &cfg.layout.trigger_size,
-            Rc::new(move |val| {
-                crate::config::update(|c| c.layout.trigger_size = val);
-                rel_t();
-                app_t();
-                render_settings_page(&c_box, &rel_t, &app_t);
-            }),
-        );
-    }
-    {
+
+    if trigger_visible {
         let c_box = container.clone();
         let rel_t = reload_theme.clone();
         let app_t = apply_tabs.clone();
@@ -868,41 +894,43 @@ pub(super) fn render_settings_page(
         lay_card.append(&mon_flow);
     }
 
-    // Panel width slider (apply-on-release!)
-    let init_pw = cfg.layout.panel_width.clamp(340, 560) as f64;
-    let (pw_row, pw_slider, pw_lbl) = make_slider_row(
-        "Panel Width (applies on release)",
-        340.0,
-        560.0,
-        4.0,
-        init_pw,
-        format!("{}px", init_pw as i32),
-    );
-    let pending_pw = Rc::new(Cell::new(init_pw as i32));
-    {
-        let lbl = pw_lbl.clone();
-        let ppw = pending_pw.clone();
-        pw_slider.connect_value_changed(move |sc| {
-            let v = sc.value().round().clamp(340.0, 560.0) as i32;
-            ppw.set(v);
-            lbl.set_label(&format!("{}px", v));
-        });
+    // Classic-only: Panel width slider (apply-on-release!)
+    if is_classic_layout {
+        let init_pw = cfg.layout.panel_width.clamp(340, 560) as f64;
+        let (pw_row, pw_slider, pw_lbl) = make_slider_row(
+            "Panel Width (applies on release)",
+            340.0,
+            560.0,
+            4.0,
+            init_pw,
+            format!("{}px", init_pw as i32),
+        );
+        let pending_pw = Rc::new(Cell::new(init_pw as i32));
+        {
+            let lbl = pw_lbl.clone();
+            let ppw = pending_pw.clone();
+            pw_slider.connect_value_changed(move |sc| {
+                let v = sc.value().round().clamp(340.0, 560.0) as i32;
+                ppw.set(v);
+                lbl.set_label(&format!("{}px", v));
+            });
+        }
+        {
+            let ppw = pending_pw.clone();
+            let rel_t = reload_theme.clone();
+            let app_t = apply_tabs.clone();
+            let flush = schedule_flush.clone();
+            let commit_pw: Rc<dyn Fn()> = Rc::new(move || {
+                let v = ppw.get();
+                crate::config::update_in_memory(|c| c.layout.panel_width = v);
+                rel_t();
+                app_t();
+                flush();
+            });
+            attach_apply_on_release(&pw_slider, commit_pw);
+        }
+        lay_card.append(&pw_row);
     }
-    {
-        let ppw = pending_pw.clone();
-        let rel_t = reload_theme.clone();
-        let app_t = apply_tabs.clone();
-        let flush = schedule_flush.clone();
-        let commit_pw: Rc<dyn Fn()> = Rc::new(move || {
-            let v = ppw.get();
-            crate::config::update_in_memory(|c| c.layout.panel_width = v);
-            rel_t();
-            app_t();
-            flush();
-        });
-        attach_apply_on_release(&pw_slider, commit_pw);
-    }
-    lay_card.append(&pw_row);
 
     // Animation speed
     {
@@ -950,75 +978,95 @@ pub(super) fn render_settings_page(
         );
     }
 
-    // Chrome visibility toggles
+    // Chrome visibility toggles (filtered to slots present & visible in active layout)
     {
-        lay_card.append(
-            &Label::builder()
-                .label("Chrome Widgets (Show / Hide)")
-                .halign(Align::Start)
-                .css_classes(vec!["plan-subnote".to_string()])
-                .build(),
-        );
-        let ch_flow = FlowBox::builder()
-            .selection_mode(SelectionMode::None)
-            .column_spacing(5)
-            .row_spacing(5)
-            .max_children_per_line(4)
-            .build();
+        let slot_on = |sid: crate::layout::SlotId| -> bool {
+            is_classic_layout
+                || active_layout
+                    .blocks
+                    .get(&sid)
+                    .map(|b| b.visible)
+                    .unwrap_or(false)
+        };
         let ch = &cfg.layout.chrome;
-        let chrome_defs: &[(&str, &str, bool)] = &[
-            ("top_bar", "Top Bar", ch.show_top_bar),
-            ("tray", "Tray", ch.show_tray),
-            ("status", "Status", ch.show_status_strip),
-            ("session", "Session", ch.show_session_row),
-            ("power", "Power", ch.show_power_row),
-            ("weather", "Weather", ch.show_weather),
-            ("clock", "Clock", ch.show_clock),
-            ("reload", "Reload", ch.show_reload_btn),
+        let chrome_defs: &[(&str, &str, bool, crate::layout::SlotId)] = &[
+            ("top_bar", "Top Bar", ch.show_top_bar, crate::layout::SlotId::Workspaces),
+            ("tray", "Tray", ch.show_tray, crate::layout::SlotId::Tray),
+            ("status", "Status", ch.show_status_strip, crate::layout::SlotId::Tray),
+            ("session", "Session", ch.show_session_row, crate::layout::SlotId::PowerRow),
+            ("power", "Power", ch.show_power_row, crate::layout::SlotId::PowerRow),
+            ("weather", "Weather", ch.show_weather, crate::layout::SlotId::Weather),
+            ("clock", "Clock", ch.show_clock, crate::layout::SlotId::Weather),
+            ("reload", "Reload", ch.show_reload_btn, crate::layout::SlotId::ReloadButton),
         ];
-        for &(ckey, clbl, initial) in chrome_defs {
-            let on = Rc::new(Cell::new(initial));
-            let b = Button::builder()
-                .label(clbl)
-                .css_classes(if initial {
-                    vec!["plan-fmt-btn".to_string(), "active".to_string()]
-                } else {
-                    vec!["plan-fmt-btn".to_string()]
-                })
+        let visible_chrome: Vec<_> = chrome_defs
+            .iter()
+            .copied()
+            .filter(|&(_, _, _, sid)| slot_on(sid))
+            .collect();
+        if !visible_chrome.is_empty() {
+            lay_card.append(
+                &Label::builder()
+                    .label("Chrome Widgets (Show / Hide)")
+                    .halign(Align::Start)
+                    .css_classes(vec!["plan-subnote".to_string()])
+                    .build(),
+            );
+            let ch_flow = FlowBox::builder()
+                .selection_mode(SelectionMode::None)
+                .column_spacing(5)
+                .row_spacing(5)
+                .max_children_per_line(4)
                 .build();
-            let on_c = on.clone();
-            let app_t = apply_tabs.clone();
-            b.connect_clicked(move |btn| {
-                let next = !on_c.get();
-                on_c.set(next);
-                if next {
-                    btn.add_css_class("active");
-                } else {
-                    btn.remove_css_class("active");
-                }
-                crate::config::update(|c| match ckey {
-                    "top_bar" => c.layout.chrome.show_top_bar = next,
-                    "tray" => c.layout.chrome.show_tray = next,
-                    "status" => c.layout.chrome.show_status_strip = next,
-                    "session" => c.layout.chrome.show_session_row = next,
-                    "power" => c.layout.chrome.show_power_row = next,
-                    "weather" => c.layout.chrome.show_weather = next,
-                    "clock" => c.layout.chrome.show_clock = next,
-                    "reload" => c.layout.chrome.show_reload_btn = next,
-                    _ => {}
+            for (ckey, clbl, initial, _) in visible_chrome {
+                let on = Rc::new(Cell::new(initial));
+                let b = Button::builder()
+                    .label(clbl)
+                    .css_classes(if initial {
+                        vec!["plan-fmt-btn".to_string(), "active".to_string()]
+                    } else {
+                        vec!["plan-fmt-btn".to_string()]
+                    })
+                    .build();
+                let on_c = on.clone();
+                let app_t = apply_tabs.clone();
+                b.connect_clicked(move |btn| {
+                    let next = !on_c.get();
+                    on_c.set(next);
+                    if next {
+                        btn.add_css_class("active");
+                    } else {
+                        btn.remove_css_class("active");
+                    }
+                    crate::config::update(|c| match ckey {
+                        "top_bar" => c.layout.chrome.show_top_bar = next,
+                        "tray" => c.layout.chrome.show_tray = next,
+                        "status" => c.layout.chrome.show_status_strip = next,
+                        "session" => c.layout.chrome.show_session_row = next,
+                        "power" => c.layout.chrome.show_power_row = next,
+                        "weather" => c.layout.chrome.show_weather = next,
+                        "clock" => c.layout.chrome.show_clock = next,
+                        "reload" => c.layout.chrome.show_reload_btn = next,
+                        _ => {}
+                    });
+                    app_t();
                 });
-                app_t();
-            });
-            ch_flow.insert(&b, -1);
+                ch_flow.insert(&b, -1);
+            }
+            lay_card.append(&ch_flow);
         }
-        lay_card.append(&ch_flow);
     }
 
+    let layout_summary = if is_classic_layout {
+        format!("{} · {}px", cfg.layout.side, cfg.layout.panel_width)
+    } else {
+        active_layout.name.clone()
+    };
     append_collapsible_section(
         container,
         "layout",
         "LAYOUT & BEHAVIOUR",
-        &format!("{} · {}px", cfg.layout.side, cfg.layout.panel_width),
+        &layout_summary,
         &lay_card,
     );
 

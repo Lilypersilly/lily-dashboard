@@ -727,6 +727,10 @@ pub struct AppConfig {
     pub sound_volume: f64,
     /// Master toggle for dashboard UI sound effects
     pub sounds_enabled: bool,
+    /// When false, active dashboard layout follows `button_style`'s optional `.layout`; when true, uses `layout_preset`
+    pub layout_unlinked: bool,
+    /// Layout preset key used when `layout_unlinked == true` ("classic-sidebar", "top-command-bar", "centered-dossier", "floating-hud", or "style:<key>")
+    pub layout_preset: String,
 }
 
 impl Default for AppConfig {
@@ -752,6 +756,8 @@ impl Default for AppConfig {
             sound_style: String::new(),
             sound_volume: 0.70,
             sounds_enabled: true,
+            layout_unlinked: false,
+            layout_preset: String::new(),
         }
     }
 }
@@ -2118,8 +2124,10 @@ pub struct StylePackageInfo {
     pub dir: PathBuf,
     pub css_path: PathBuf,
     pub sounds_path: PathBuf,
+    pub layout_path: PathBuf,
     pub is_stock: bool,
     pub sound_count: usize,
+    pub has_layout: bool,
 }
 
 pub fn styles_dir() -> PathBuf {
@@ -2140,6 +2148,7 @@ pub fn sanitize_style_key(raw: &str) -> String {
         .trim()
         .trim_end_matches(".css")
         .trim_end_matches(".sounds")
+        .trim_end_matches(".layout")
         .chars()
         .filter(|c| !matches!(c, '/' | '\\' | '\0'))
         .collect();
@@ -2249,6 +2258,46 @@ pub fn style_sounds_path(key: &str) -> PathBuf {
         }
     }
     named
+}
+
+pub fn style_layout_path(key: &str) -> PathBuf {
+    let clean = sanitize_style_key(key);
+    let dir = style_dir(&clean);
+    let named = dir.join(format!("{}.layout", clean));
+    if named.is_file() {
+        return named;
+    }
+    let generic = dir.join("style.layout");
+    if generic.is_file() {
+        return generic;
+    }
+    if let Ok(rd) = fs::read_dir(&dir) {
+        let mut candidates: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("layout"))
+            .collect();
+        candidates.sort();
+        if let Some(first) = candidates.into_iter().next() {
+            return first;
+        }
+    }
+    named
+}
+
+pub fn style_has_layout(key: &str) -> bool {
+    style_layout_path(key).is_file()
+}
+
+pub fn ensure_starter_layout_file(key: &str, template: &str) -> PathBuf {
+    let clean = sanitize_style_key(key);
+    let dir = style_dir(&clean);
+    let _ = fs::create_dir_all(&dir);
+    let p = style_layout_path(&clean);
+    if !p.exists() {
+        let _ = fs::write(&p, template);
+    }
+    p
 }
 
 pub fn style_sounds_dir(key: &str) -> PathBuf {
@@ -2426,6 +2475,8 @@ pub fn list_styles() -> Vec<StylePackageInfo> {
                 continue;
             }
             let sounds_path = style_sounds_path(&key);
+            let layout_path = style_layout_path(&key);
+            let has_layout = layout_path.is_file();
             let name = format_style_display_name(&key, &css_path);
             let is_stock = stock_order.contains(&key.as_str());
             let sound_count = count_active_sound_bindings(&sounds_path);
@@ -2435,8 +2486,10 @@ pub fn list_styles() -> Vec<StylePackageInfo> {
                 dir: p,
                 css_path,
                 sounds_path,
+                layout_path,
                 is_stock,
                 sound_count,
+                has_layout,
             });
         }
     }

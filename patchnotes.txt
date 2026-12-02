@@ -1,5 +1,80 @@
 ================================================================================
                   LILY DASHBOARD — PATCH NOTES
+Version 3 (2026-12-02)
+================================================================================
+
+FEATURE 1: CUSTOMIZABLE DASHBOARD LAYOUTS (.layout FILES)
+================================================================================
+
+- **Style Package `.layout` Support** (`src/config.rs`, `src/layout.rs`):
+  - Style packages (`~/.config/lily-dashboard/styles/<stylename>/`) can now
+    include an optional `<stylename>.layout` file watched by the existing
+    recursive `notify` hot-reloader.
+  - Added a **DASHBOARD LAYOUT & LINKING** card and `Edit .layout` button in
+    `System -> Styling` with a **Linked to Style** / **Unlinked** toggle so any
+    CSS theme can mix and match with built-in presets (**Classic Sidebar**,
+    **Top Command Bar**, **Centered Dossier**, **Floating HUD**) or another
+    style's `.layout`.
+
+- **Plain-English `.layout` Syntax & 2D Constraint Solver** (`src/layout.rs`):
+  - Uses `[Layout]` / `[Block]` headers and `Key: value` lines (no semicolons).
+  - Addressable slots: `Trigger`, `Tab list`, `Main panel`, `Detail pane`,
+    `Workspaces`, `Tray`, `Weather`, `Power row`, and `Reload button` (plus
+    aliases such as `Footer`).
+  - Supports relative anchoring (`below`, `above`, `left of`, `right of`, `Gap:`),
+    detached floating cards (`floating, bottom left, 24px 24px`, `center`, or
+    shorthand corner anchors), docked edges (`docked left|right|top|bottom`),
+    responsive units (`px`, `%`, `auto`, `fill`) for monitor hotplugs and
+    fractional scaling, `Visible: false` on `[Trigger]` for keybind-only use,
+    `Always visible: true` (`Persistent:`) for always-on HUD widgets, and
+    `Slide: left|right|top|bottom|fade|none`.
+  - Validates anchor cycles and required slots (`Tab list`, `Main panel`),
+    logging errors and falling back cleanly to Classic Sidebar on parse or
+    validation failure.
+
+FEATURE 2: LIVE REPARENTING, CLICK-THROUGH REGIONS & ADAPTIVE NAVIGATION
+================================================================================
+
+- **`ShellSlots` & Stateful Tab Preservation** (`src/main.rs`):
+  - Decoupled core shell widgets into `ShellSlots` and a shared `detail_host`
+    container so switching presets or hot-reloading `.layout` files reparents
+    live widgets instead of rebuilding tabs — keeping `Music`, `Timers`, `Drive`,
+    and `Locker` state intact.
+  - Separated `drawer_stage_anim` (slide/fade transition target) from the inner
+    `drawer_stage` (`.dash-hibernated` child freeze) to preserve smooth `O(1)`
+    retained `GskRenderNode` transitions across custom layouts.
+
+- **Click-Through Input Regions & Decoupled Trigger** (`src/main.rs`):
+  - `surface.set_input_region()` builds a multi-rectangle region over visible
+    blocks so empty space between floating cards stays click-through (and the
+    entire screen is click-through when closed with `[Trigger] Visible: false`
+    and no `Always visible` blocks).
+  - `[Trigger]` edge placement, slim `.riding` handle offsets, and pointer
+    hit-testing are decoupled from `[Main panel]` anchor/slide direction.
+
+- **Horizontal `Tab list`, 2D Vim Navigation & Settings Filtering**
+  (`src/main.rs`, `src/module_api.rs`, `modules/system/settings.rs`):
+  - Horizontal `Tab list` renders full tab labels with horizontal scrolling,
+    vertical separators, `Popover` folder dropdowns, and horizontal viewport
+    culling in `attach_viewport_culler`.
+  - Modal Vim navigation (`H`/`L`/`J`/`K` plus `j`/`k` across pane boundaries)
+    resolves 2D geometric neighbors dynamically based on rendered pane bounds.
+  - Chrome widget toggles (`Top Bar`, `Tray`, `Status`, `Session`, `Power`,
+    `Weather`, `Clock`, `Reload`) apply live across both Classic Sidebar and
+    custom `.layout` blocks, and `System -> Settings -> LAYOUT & BEHAVIOUR`
+    automatically hides Classic-Sidebar-only controls when a custom `.layout`
+    is active.
+
+DOCUMENTATION
+================================================================================
+
+- Updated `README.md` and `GUIDE.txt` with `.layout` syntax, presets, CSS
+  classes, `ShellSlots` / `layout.rs` architecture, and `System -> Styling` /
+  `System -> Settings` behavior.
+
+
+================================================================================
+                  LILY DASHBOARD — PATCH NOTES
 Version 2 (2026-12-01)
 ================================================================================
 

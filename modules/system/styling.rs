@@ -67,7 +67,7 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
     pack_card.append(
         &Label::builder()
             .label(&format!(
-                "Folder: ~/.config/lily-dashboard/styles/{}/  (assets/sounds/, assets/images/, .css, .sounds)",
+                "Folder: ~/.config/lily-dashboard/styles/{}/  (assets/sounds/, assets/images/, .css, .sounds, .layout)",
                 cfg.button_style
             ))
             .halign(Align::Start)
@@ -89,11 +89,14 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
 
         for style in &styles {
             let active = cfg.button_style == style.key;
-            let base_lbl = if style.sound_count > 0 {
-                format!("{} 󰝚", style.name)
-            } else {
-                style.name.clone()
-            };
+            let mut tags = String::new();
+            if style.sound_count > 0 {
+                tags.push_str(" 󰝚");
+            }
+            if style.has_layout {
+                tags.push_str(" 󰕰");
+            }
+            let base_lbl = format!("{}{}", style.name, tags);
             let text = if active {
                 format!("✓ {}", base_lbl)
             } else {
@@ -209,8 +212,25 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
             let _ = Command::new("xdg-open").arg(&p).spawn();
         });
     }
+    let edit_layout_btn = Button::builder()
+        .label("Edit .layout")
+        .css_classes(vec!["fav-item-btn".to_string()])
+        .tooltip_text("Create or open <stylename>.layout for this style package")
+        .build();
+    {
+        let cur_key = cfg.button_style.clone();
+        edit_layout_btn.connect_clicked(move |_| {
+            let p = crate::config::ensure_starter_layout_file(
+                &cur_key,
+                crate::layout::STARTER_LAYOUT_TEMPLATE,
+            );
+            crate::trigger_layout_rebuild();
+            let _ = Command::new("xdg-open").arg(&p).spawn();
+        });
+    }
     edit_row.append(&edit_css_btn);
     edit_row.append(&edit_sounds_btn);
+    edit_row.append(&edit_layout_btn);
     pack_card.append(&edit_row);
 
     let new_row = Box::builder()
@@ -263,7 +283,191 @@ pub(super) fn render_styling_page(container: &Box, reload_theme: &Rc<dyn Fn()>) 
     container.append(&pack_card);
 
     // ------------------------------------------
-    // CARD 2: DASHBOARD SOUNDS & LINKING
+    // CARD 2: DASHBOARD LAYOUT & LINKING
+    // ------------------------------------------
+    container.append(
+        &Label::builder()
+            .label("DASHBOARD LAYOUT & LINKING")
+            .halign(Align::Start)
+            .css_classes(vec!["fav-group-header".to_string()])
+            .margin_top(6)
+            .build(),
+    );
+
+    let layout_card = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .css_classes(vec!["plan-check-row".to_string()])
+        .build();
+
+    let lay_top_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let lay_title = Label::builder()
+        .label("Active Layout")
+        .halign(Align::Start)
+        .hexpand(true)
+        .css_classes(vec!["plan-body".to_string()])
+        .build();
+    let lay_unlink_btn = Button::builder()
+        .label(if cfg.layout_unlinked {
+            "󰌸 Unlinked"
+        } else {
+            "󰌷 Linked to Style"
+        })
+        .css_classes(if cfg.layout_unlinked {
+            vec!["plan-fmt-btn".to_string()]
+        } else {
+            vec!["plan-fmt-btn".to_string(), "active".to_string()]
+        })
+        .tooltip_text(if cfg.layout_unlinked {
+            "Layout uses an independent preset or .layout file. Click to re-link to the active CSS style."
+        } else {
+            "Layout follows the active CSS style's .layout (or Classic Sidebar). Click to unlink and mix styles/layouts freely."
+        })
+        .build();
+    {
+        let c_box = container.clone();
+        let rel_t = reload_theme.clone();
+        lay_unlink_btn.connect_clicked(move |_| {
+            crate::config::update(|c| {
+                c.layout_unlinked = !c.layout_unlinked;
+                if c.layout_unlinked && c.layout_preset.trim().is_empty() {
+                    if crate::config::style_has_layout(&c.button_style) {
+                        c.layout_preset = format!("style:{}", c.button_style);
+                    } else {
+                        c.layout_preset = crate::layout::CLASSIC_PRESET_KEY.to_string();
+                    }
+                }
+            });
+            crate::trigger_layout_rebuild();
+            render_styling_page(&c_box, &rel_t);
+        });
+    }
+    lay_top_row.append(&lay_title);
+    lay_top_row.append(&lay_unlink_btn);
+    layout_card.append(&lay_top_row);
+
+    layout_card.append(
+        &Label::builder()
+            .label(&crate::layout::active_layout_summary(&cfg))
+            .halign(Align::Start)
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(vec!["plan-subnote".to_string()])
+            .build(),
+    );
+
+    if let Some(err) = crate::layout::last_error() {
+        layout_card.append(
+            &Label::builder()
+                .label(&format!("Fallback active (Classic Sidebar): {}", err))
+                .halign(Align::Start)
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build(),
+        );
+    }
+
+    if cfg.layout_unlinked {
+        let lay_flow = FlowBox::builder()
+            .selection_mode(SelectionMode::None)
+            .homogeneous(true)
+            .min_children_per_line(2)
+            .max_children_per_line(2)
+            .column_spacing(6)
+            .row_spacing(6)
+            .build();
+
+        let active_preset = if cfg.layout_preset.trim().is_empty() {
+            crate::layout::CLASSIC_PRESET_KEY
+        } else {
+            cfg.layout_preset.trim()
+        };
+
+        for &(pkey, pname, _) in crate::layout::BUILTIN_PRESETS {
+            let selected = active_preset == pkey;
+            let text = if selected {
+                format!("✓ {}", pname)
+            } else {
+                pname.to_string()
+            };
+            let btn = Button::builder()
+                .label(&text)
+                .css_classes(if selected {
+                    vec!["plan-fmt-btn".to_string(), "active".to_string()]
+                } else {
+                    vec!["plan-fmt-btn".to_string()]
+                })
+                .build();
+            let k = pkey.to_string();
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            btn.connect_clicked(move |_| {
+                crate::config::update(|c| c.layout_preset = k.clone());
+                crate::trigger_layout_rebuild();
+                render_styling_page(&c_box, &rel_t);
+            });
+            lay_flow.insert(&btn, -1);
+        }
+
+        for style in &styles {
+            if !style.has_layout {
+                continue;
+            }
+            let pkey = format!("style:{}", style.key);
+            let selected = active_preset == pkey;
+            let text = if selected {
+                format!("✓ {} (.layout)", style.name)
+            } else {
+                format!("{} (.layout)", style.name)
+            };
+            let btn = Button::builder()
+                .label(&text)
+                .css_classes(if selected {
+                    vec!["plan-fmt-btn".to_string(), "active".to_string()]
+                } else {
+                    vec!["plan-fmt-btn".to_string()]
+                })
+                .build();
+            let c_box = container.clone();
+            let rel_t = reload_theme.clone();
+            btn.connect_clicked(move |_| {
+                crate::config::update(|c| c.layout_preset = pkey.clone());
+                crate::trigger_layout_rebuild();
+                render_styling_page(&c_box, &rel_t);
+            });
+            lay_flow.insert(&btn, -1);
+        }
+        layout_card.append(&lay_flow);
+    } else {
+        let note = if crate::config::style_has_layout(&cfg.button_style) {
+            format!(
+                "Linked: using styles/{}/{}.layout (click Unlink to mix presets, or Edit .layout to customize).",
+                cfg.button_style, cfg.button_style
+            )
+        } else {
+            format!(
+                "Linked: '{}' has no .layout file yet, so Classic Sidebar is active. Click Unlink for presets or Edit .layout to create one.",
+                cfg.button_style
+            )
+        };
+        layout_card.append(
+            &Label::builder()
+                .label(&note)
+                .halign(Align::Start)
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(vec!["plan-subnote".to_string()])
+                .build(),
+        );
+    }
+    container.append(&layout_card);
+
+    // ------------------------------------------
+    // CARD 3: DASHBOARD SOUNDS & LINKING
     // ------------------------------------------
     container.append(
         &Label::builder()

@@ -601,12 +601,17 @@ pub fn set_sidebar_badge(tab_id: &str, badge: Option<&str>) {
 // generous ±320px overscan window, checking only on ≥140px scroll steps or content resize.
 
 fn apply_cull_pass(scrolled: &gtk4::ScrolledWindow, content_box: &gtk4::Box) {
-    let view_h = scrolled.height() as f32;
-    if view_h <= 16.0 {
+    let is_horiz = content_box.orientation() == gtk4::Orientation::Horizontal;
+    let view_span = if is_horiz {
+        scrolled.width() as f32
+    } else {
+        scrolled.height() as f32
+    };
+    if view_span <= 16.0 {
         return;
     }
-    let min_y = -320.0_f32;
-    let max_y = view_h + 320.0_f32;
+    let min_pos = -320.0_f32;
+    let max_pos = view_span + 320.0_f32;
 
     let cull_one = |w: &Widget| {
         if !w.is_visible() {
@@ -622,12 +627,16 @@ fn apply_cull_pass(scrolled: &gtk4::ScrolledWindow, content_box: &gtk4::Box) {
         let Some(bounds) = w.compute_bounds(scrolled) else {
             return;
         };
-        let h = bounds.height();
-        if h <= 0.5 {
+        let span = if is_horiz {
+            bounds.width()
+        } else {
+            bounds.height()
+        };
+        if span <= 0.5 {
             return;
         }
-        let y = bounds.y();
-        let is_off = (y + h) < min_y || y > max_y;
+        let pos = if is_horiz { bounds.x() } else { bounds.y() };
+        let is_off = (pos + span) < min_pos || pos > max_pos;
         if is_off {
             if !w.has_css_class("lily-settled") {
                 w.add_css_class("lily-settled");
@@ -646,7 +655,8 @@ fn apply_cull_pass(scrolled: &gtk4::ScrolledWindow, content_box: &gtk4::Box) {
         // If a child is a tall FlowBox (e.g. Wallpapers tile grid) or tall inner section Box
         // (e.g. `theme_content_box` or an expanded Settings category), cull its children
         // individually rather than treating the whole wrapper as one tall block!
-        if c.height() as f32 > view_h + 360.0
+        if !is_horiz
+            && c.height() as f32 > view_span + 360.0
             && (c.clone().downcast::<gtk4::FlowBox>().is_ok()
                 || c.clone().downcast::<gtk4::Box>().is_ok())
         {
@@ -656,7 +666,7 @@ fn apply_cull_pass(scrolled: &gtk4::ScrolledWindow, content_box: &gtk4::Box) {
             let mut sub = c.first_child();
             while let Some(item) = sub {
                 let next_item = item.next_sibling();
-                if item.height() as f32 > view_h + 360.0
+                if item.height() as f32 > view_span + 360.0
                     && item.clone().downcast::<gtk4::FlowBox>().is_ok()
                 {
                     if item.has_css_class("lily-offscreen") {
@@ -743,8 +753,38 @@ pub fn attach_viewport_culler(scrolled: &gtk4::ScrolledWindow, content_box: &gtk
         });
     }
     {
-        let sched = schedule_recheck;
+        let sched = schedule_recheck.clone();
         vadj.connect_page_size_notify(move |adj| {
+            sched(adj.value());
+        });
+    }
+    let hadj = scrolled.hadjustment();
+    {
+        let sc_w = scrolled.downgrade();
+        let bx_w = content_box.downgrade();
+        let last_x = Rc::new(Cell::new(-10_000.0_f64));
+        hadj.connect_value_changed(move |adj| {
+            let val = adj.value();
+            if (val - last_x.get()).abs() < 140.0 {
+                return;
+            }
+            last_x.set(val);
+            if let (Some(sc), Some(bx)) = (sc_w.upgrade(), bx_w.upgrade()) {
+                if bx.orientation() == gtk4::Orientation::Horizontal {
+                    apply_cull_pass(&sc, &bx);
+                }
+            }
+        });
+    }
+    {
+        let sched = schedule_recheck.clone();
+        hadj.connect_upper_notify(move |adj| {
+            sched(adj.value());
+        });
+    }
+    {
+        let sched = schedule_recheck;
+        hadj.connect_page_size_notify(move |adj| {
             sched(adj.value());
         });
     }

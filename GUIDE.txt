@@ -66,6 +66,87 @@ the Hyprland Settings section if you want saved overrides reapplied when Lily
 Dashboard starts. Device options apply to devices currently reported by
 `hyprctl devices -j`.
 
+--------------------------------------------------------------------------------
+1.7. CUSTOM DASHBOARD LAYOUTS (.layout FILES)
+--------------------------------------------------------------------------------
+
+Style packages (`~/.config/lily-dashboard/styles/<stylename>/`) can optionally
+include a `<stylename>.layout` file using plain-English `[Block]` headers and
+`Key: value` lines (no semicolons). Edits are watched recursively and hot-reload
+live without restarting or tearing down stateful tabs (`Music`, `Timers`,
+`Drive`, `Locker`).
+
+In `System -> Styling`, users can click **Edit .layout** to generate/edit a
+starter `.layout` for the active style, or toggle **Linked to Style** /
+**Unlinked** to mix any CSS style with built-in presets (`Classic Sidebar`,
+`Top Command Bar`, `Centered Dossier`, `Floating HUD`) or another style's
+`.layout`.
+
+Core addressable slots:
+  - `Trigger`       (optional; `Visible: false` for keybind-only setups)
+  - `Tab list`      (required, visible; adapts automatically to horizontal/vertical)
+  - `Main panel`    (required, visible; holds the active module stack)
+  - `Detail pane`   (optional; opens dynamically for Plans, SciCalc, Services, System)
+  - `Workspaces`    (workspace pills + top capture/sticky/color-picker tools)
+  - `Tray`          (SNI system tray + battery/notification status strip)
+  - `Weather`       (compact weather badge + clock)
+  - `Power row`     (session Load/Save/Auto + 1-3 power buttons)
+  - `Reload button` (dashboard rebuild/restart button)
+
+Supported keys & units:
+  - `[Layout]` section: `Name: <label>`, `Mode: classic|custom`,
+    `Slide: left|right|top|bottom|fade|none`
+  - `Position:` (or `Anchor:`):
+      * Relative: `below <Slot>`, `above <Slot>`, `left of <Slot>`,
+        `right of <Slot>` with optional alignment (`start`, `center`, `end`,
+        `stretch`) and `Footer` alias
+      * Floating: `floating, <top|center|bottom> <left|center|right>, <x> <y>`
+        (shorthand like `bottom left, 24px 24px` or `center` also works)
+      * Docked:   `docked <left|right|top|bottom>, <start|center|end>`
+  - `Gap:` / `Offset:` / `Width:` / `Height:` / `Size: <w> <h>`:
+      units `px`, `%`, `auto`, `fill`
+  - `Orientation: horizontal|vertical|auto`
+  - `Visible: true|false`
+  - `Always visible: true|false` (`Persistent:`) — keeps non-trigger blocks on
+    screen even when the drawer is closed (e.g. a permanent top HUD bar)
+  - `Class: <css-class>` — adds an extra CSS class to that block's `.layout-block`
+
+Minimal example:
+
+  [Layout]
+  Name: Spotlight HUD
+  Slide: fade
+
+  [Trigger]
+  Visible: false
+
+  [Workspaces]
+  Position: floating, top left, 24px 18px
+  Width: 340px
+  Height: 40px
+  Always visible: true
+
+  [Tab list]
+  Position: floating, top center, 0px 20px
+  Orientation: horizontal
+  Width: 46%
+  Height: 44px
+
+  [Main panel]
+  Position: below Tab list, center
+  Gap: 12px
+  Width: 580px
+  Height: 62%
+
+  [Detail pane]
+  Position: right of Main panel, stretch
+  Gap: 12px
+  Width: 400px
+
+If a `.layout` file fails to parse, contains an anchor cycle, or omits/hides
+`Tab list` or `Main panel`, Lily Dashboard logs the error and falls back cleanly
+to `Classic Sidebar` (displaying the fallback reason in `System -> Styling`).
+
 
 --------------------------------------------------------------------------------
 2. HEADER METADATA COMMENTS (TOP 40 LINES OF YOUR .rs FILE)
@@ -368,8 +449,13 @@ styles, corner rounding, and font scaling:
 
 Custom CSS Style Packages (`~/.config/lily-dashboard/styles/<stylename>/`):
   Users can restyle ANY widget in the dashboard (including custom module widgets)
-  inside `~/.config/lily-dashboard/styles/<stylename>/<stylename>.css` and pick
-  the style in `System -> Styling`. Saving edits hot-reloads live!
+  inside `~/.config/lily-dashboard/styles/<stylename>/<stylename>.css`, optionally
+  rearrange the shell via `<stylename>.layout`, and pick both in
+  `System -> Styling`. Saving edits hot-reloads live!
+  For custom `.layout` cards, target `.layout-drawer-stage` and `.layout-block`
+  plus slot classes (`.slot-tab-list`, `.slot-main-panel`, `.slot-detail-pane`,
+  `.slot-workspaces`, `.slot-tray`, `.slot-weather`, `.slot-power-row`,
+  `.slot-reload`), or `.sidebar-nav-horizontal` for horizontal tab strips.
   For stateful tab pips, style `.sidebar-stateful-pip` (idle/greyed) and
   `.sidebar-stateful-pip.loaded` (active/colored), or target
   `.sidebar-nav-btn.stateful.loaded` / `.sidebar-nav-btn.stateful.unloaded`.

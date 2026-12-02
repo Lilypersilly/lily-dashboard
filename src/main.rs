@@ -6,6 +6,7 @@
 //! quick capture/color-picker actions.
 
 mod config;
+mod layout;
 mod media_popout;
 mod module_api;
 mod module_loader;
@@ -730,8 +731,37 @@ fn init_theme() -> Rc<dyn Fn()> {
                 entry > text > placeholder {{ color: #{fg_muted}; }}
                 
                 .trigger-wrapper {{ min-width: 50px; min-height: {trig_h}px; }}
+                .trigger-wrapper.edge-horizontal {{ min-width: 0px; min-height: 0px; }}
                 .trigger-btn {{ background-color: #{bg_pill}; border: 2px solid #{accent1}; {trig_edge_css} min-width: 50px; padding: 0; transition-property: transform, background-color; transition-duration: 0.2s; transition-timing-function: cubic-bezier(0.25, 0.8, 0.25, 1); }}
+                .trigger-btn.edge-left {{ border-left: none; border-right: 2px solid #{accent1}; border-top: 2px solid #{accent1}; border-bottom: 2px solid #{accent1}; border-radius: 0px 100px 100px 0px; min-width: 50px; min-height: {trig_h}px; transform: translateX(-36px); }}
+                .trigger-btn.edge-right {{ border-right: none; border-left: 2px solid #{accent1}; border-top: 2px solid #{accent1}; border-bottom: 2px solid #{accent1}; border-radius: 100px 0px 0px 100px; min-width: 50px; min-height: {trig_h}px; transform: translateX(36px); }}
+                .trigger-btn.edge-top {{ border-top: none; border-bottom: 2px solid #{accent1}; border-left: 2px solid #{accent1}; border-right: 2px solid #{accent1}; border-radius: 0px 0px 100px 100px; min-width: {trig_h}px; min-height: 50px; transform: translateY(-36px); }}
+                .trigger-btn.edge-bottom {{ border-bottom: none; border-top: 2px solid #{accent1}; border-left: 2px solid #{accent1}; border-right: 2px solid #{accent1}; border-radius: 100px 100px 0px 0px; min-width: {trig_h}px; min-height: 50px; transform: translateY(36px); }}
+                .trigger-btn.edge-floating {{ border: 2px solid #{accent1}; border-radius: 100px; min-width: 0px; min-height: 0px; transform: none; }}
                 .trigger-btn.peeking, .trigger-btn.riding {{ background-color: #{selection}; transform: translateX(0px); }}
+                .trigger-btn.edge-left.riding {{ background-color: #{selection}; transform: translateX(-38px); }}
+                .trigger-btn.edge-right.riding {{ background-color: #{selection}; transform: translateX(38px); }}
+                .trigger-btn.edge-top.riding {{ background-color: #{selection}; transform: translateY(-38px); }}
+                .trigger-btn.edge-bottom.riding {{ background-color: #{selection}; transform: translateY(38px); }}
+                .trigger-btn.edge-top.peeking,
+                .trigger-btn.edge-bottom.peeking {{ transform: translateY(0px); }}
+
+                .layout-drawer-stage {{ transition: transform {anim_ms}ms cubic-bezier(0.25, 0.8, 0.25, 1), opacity {anim_ms}ms ease; }}
+                .layout-block {{ background-color: {bg_main_glass}; border: 2px solid #{accent1}; border-radius: {r_outer}px; }}
+                .layout-block.slot-tab-list {{ background-color: {bg_recessed_glass}; padding: 2px 4px; }}
+                .layout-block.slot-workspaces,
+                .layout-block.slot-tray,
+                .layout-block.slot-weather,
+                .layout-block.slot-power-row,
+                .layout-block.slot-reload {{ background-color: {bg_recessed_glass}; border-radius: {r_lg}px; padding: 3px 6px; }}
+                .layout-block.slot-detail-pane {{ background-color: {bg_main_glass}; border: 2px solid #{selection}; border-radius: {r_outer}px; }}
+                .layout-block.slot-workspaces .ws-top-bar {{ background-color: transparent; border-bottom: none; padding: 2px 4px; }}
+                .layout-block.slot-detail-pane .plan-detail-pane {{ background-color: transparent; border: none; min-width: 0px; }}
+                .layout-block.slot-power-row .power-btn {{ min-width: 24px; min-height: 24px; padding: 3px 4px; }}
+                .layout-block.slot-reload .sidebar-footer-btn {{ padding: 4px 10px; }}
+                .sidebar-nav-horizontal .sidebar-nav-btn {{ padding: 4px 10px; margin: 2px 2px; }}
+                .sidebar-nav-horizontal .sidebar-folder-btn {{ padding: 4px 8px; margin: 2px 2px; }}
+                .sidebar-sep-vertical {{ background-color: {accent1_35}; min-width: 1px; margin: 6px 4px; }}
                 
                 popover.fav-popover > contents {{ background-color: {bg_main_glass}; border: 1px solid {accent1_35}; border-radius: {r_lg}px; padding: 6px; }}
                 tooltip, tooltip.background {{ background-color: #{bg_pill}; color: #{fg_main}; border: 1px solid {accent1_35}; border-radius: {r_sm}px; padding: 4px 8px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25); }}
@@ -926,6 +956,14 @@ fn init_theme() -> Rc<dyn Fn()> {
             );
             scrollbar_provider.load_from_data(&scrollbar_css);
             sounds::reload_active_pack();
+            if layout::reload_if_changed() {
+                let already_rebuilding = IN_LAYOUT_REBUILD.with(|c| c.get());
+                if !already_rebuilding {
+                    if let Some(cb) = LAYOUT_REBUILD_GLOBAL.with(|slot| slot.borrow().clone()) {
+                        cb();
+                    }
+                }
+            }
         })
     };
 
@@ -1107,8 +1145,63 @@ fn sync_active_monitor_geometry_now() {
     }
 }
 
+fn trigger_rect_for_layout(res: &layout::ResolvedLayout) -> Option<layout::ResolvedRect> {
+    let tb = res.blocks.get(&layout::SlotId::Trigger)?;
+    if !tb.visible {
+        return None;
+    }
+    let (mon_w, mon_h) = ACTIVE_MON_LOGICAL_SIZE.with(|c| c.get());
+    let hit = match tb.dock_edge {
+        Some(layout::DockEdge::Left) => {
+            layout::ResolvedRect { x: 0, y: tb.rect.y, w: 14, h: tb.rect.h.max(24) }
+        }
+        Some(layout::DockEdge::Right) => layout::ResolvedRect {
+            x: (mon_w - 14).max(0),
+            y: tb.rect.y,
+            w: 14,
+            h: tb.rect.h.max(24),
+        },
+        Some(layout::DockEdge::Top) => {
+            layout::ResolvedRect { x: tb.rect.x, y: 0, w: tb.rect.w.max(24), h: 14 }
+        }
+        Some(layout::DockEdge::Bottom) => layout::ResolvedRect {
+            x: tb.rect.x,
+            y: (mon_h - 14).max(0),
+            w: tb.rect.w.max(24),
+            h: 14,
+        },
+        None => tb.rect,
+    };
+    Some(hit)
+}
+
 fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i32) {
     if let Some(surface) = window.surface() {
+        let custom_region = ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+            let borrow = slot.borrow();
+            let res = borrow.as_ref()?;
+            if res.is_classic_sidebar {
+                return None;
+            }
+            let region = Region::create();
+            if let Some(trig_hit) = trigger_rect_for_layout(res) {
+                let _ = region.union_rectangle(&trig_hit.to_cairo());
+            }
+            for block in res.blocks.values() {
+                if block.slot == layout::SlotId::Trigger || !block.visible {
+                    continue;
+                }
+                if is_open || block.always_visible {
+                    let _ = region.union_rectangle(&block.rect.to_cairo());
+                }
+            }
+            Some(region)
+        });
+        if let Some(region) = custom_region {
+            surface.set_input_region(&region);
+            return;
+        }
+
         let cfg = config::get();
         let metrics = current_dash_metrics(&cfg);
         let is_right = cfg.layout.side == "right";
@@ -1147,6 +1240,16 @@ fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i3
     }
 }
 
+pub fn trigger_layout_rebuild() {
+    layout::force_reload();
+    if let Some(cb) = LAYOUT_REBUILD_GLOBAL.with(|slot| slot.borrow().clone()) {
+        cb();
+    }
+    if let Some(cb) = THEME_RELOAD_GLOBAL.with(|slot| slot.borrow().clone()) {
+        cb();
+    }
+}
+
 thread_local! {
     static FOCUSED_HYPR_MON: RefCell<String> = const { RefCell::new(String::new()) };
     static APPLIED_GDK_MON: RefCell<String> = const { RefCell::new(String::new()) };
@@ -1154,6 +1257,9 @@ thread_local! {
     static MONITOR_GEOM_HOOKED: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
     static LAYOUT_REBUILD_GLOBAL: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     static THEME_RELOAD_GLOBAL: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static ACTIVE_RESOLVED_LAYOUT: RefCell<Option<layout::ResolvedLayout>> = const { RefCell::new(None) };
+    static TAB_LIST_HORIZONTAL: Cell<bool> = const { Cell::new(false) };
+    static IN_LAYOUT_REBUILD: Cell<bool> = const { Cell::new(false) };
 }
 
 fn query_focused_monitor_fast() -> Option<String> {
@@ -1276,6 +1382,51 @@ fn popdown_all_popovers(widget: &gtk4::Widget) {
         popdown_all_popovers(&c);
         child = next;
     }
+}
+
+fn detach_widget(w: &gtk4::Widget) {
+    let Some(parent) = w.parent() else {
+        return;
+    };
+    if let Ok(bx) = parent.clone().downcast::<Box>() {
+        bx.remove(w);
+    } else if let Ok(fx) = parent.clone().downcast::<gtk4::Fixed>() {
+        fx.remove(w);
+    } else {
+        w.unparent();
+    }
+}
+
+fn clear_fixed(fx: &gtk4::Fixed) {
+    while let Some(c) = fx.first_child() {
+        fx.remove(&c);
+    }
+}
+
+fn has_visible_child(bx: &Box) -> bool {
+    let mut c = bx.first_child();
+    while let Some(ch) = c {
+        if ch.get_visible() {
+            return true;
+        }
+        c = ch.next_sibling();
+    }
+    false
+}
+
+#[derive(Clone)]
+struct ShellSlots {
+    trigger: Box,
+    trigger_btn: Button,
+    tab_list: gtk4::ScrolledWindow,
+    main_panel: gtk4::ScrolledWindow,
+    stack: Stack,
+    detail_host: Box,
+    workspaces: Box,
+    tray: Box,
+    weather: Box,
+    power_row: Box,
+    reload_btn: Button,
 }
 
 fn build_ui(
@@ -1466,13 +1617,40 @@ fn build_ui(
             let cfg = config::get();
             let active_name = stk.visible_child_name().map(|s| s.to_string());
             let compiled = modules_gen::all_modules();
+            let is_horiz = TAB_LIST_HORIZONTAL.with(|c| c.get());
+            snav.set_orientation(if is_horiz {
+                Orientation::Horizontal
+            } else {
+                Orientation::Vertical
+            });
+            snav.set_spacing(if is_horiz { 3 } else { 1 });
+            if is_horiz {
+                snav.add_css_class("sidebar-nav-horizontal");
+                snav.set_margin_top(0);
+                snav.set_margin_bottom(0);
+                snav.set_margin_start(4);
+                snav.set_margin_end(4);
+                snav.set_valign(gtk4::Align::Center);
+            } else {
+                snav.remove_css_class("sidebar-nav-horizontal");
+                snav.set_margin_top(4);
+                snav.set_margin_bottom(4);
+                snav.set_margin_start(0);
+                snav.set_margin_end(0);
+                snav.set_valign(gtk4::Align::Fill);
+            }
 
-            let mut cur_folder: Option<(String, Button, Label, Box, Vec<String>)> = None;
-            let flush_folder = |cur: &mut Option<(String, Button, Label, Box, Vec<String>)>,
+            let mut cur_folder: Option<(String, Button, Label, Box, Vec<String>, Option<gtk4::Popover>)> =
+                None;
+            let flush_folder = |cur: &mut Option<(String, Button, Label, Box, Vec<String>, Option<gtk4::Popover>)>,
                                 nfolds_ref: &Rc<RefCell<Vec<(Button, Box, Vec<String>)>>>,
                                 active: Option<&str>| {
-                if let Some((_fname, fbtn, _flbl, fbox, child_ids)) = cur.take() {
-                    let is_collapsed = !fbox.is_visible();
+                if let Some((_fname, fbtn, _flbl, fbox, child_ids, pop_opt)) = cur.take() {
+                    let is_collapsed = if pop_opt.is_some() {
+                        true
+                    } else {
+                        !fbox.is_visible()
+                    };
                     let contains_active = active
                         .map(|a| child_ids.iter().any(|cid| cid == a))
                         .unwrap_or(false);
@@ -1493,78 +1671,132 @@ fn build_ui(
                     } else {
                         raw_fname.trim().to_string()
                     };
-                    let is_collapsed = cfg.layout.collapsed_folders.iter().any(|f| f == &fname);
-                    let arrow = if is_collapsed { "▸" } else { "▾" };
-                    let flbl = Label::builder()
-                        .label(&format!("{} {}", arrow, fname))
-                        .halign(gtk4::Align::Start)
-                        .hexpand(true)
-                        .ellipsize(gtk4::pango::EllipsizeMode::End)
-                        .build();
-                    let fbtn = Button::builder()
-                        .child(&flbl)
-                        .css_classes(vec!["sidebar-folder-btn".to_string()])
-                        .tooltip_text(&fname)
-                        .build();
-                    let fbox = Box::builder()
-                        .orientation(Orientation::Vertical)
-                        .spacing(1)
-                        .visible(!is_collapsed)
-                        .css_classes(vec!["sidebar-folder-children".to_string()])
-                        .build();
-
-                    {
-                        let fbox_c = fbox.clone();
-                        let flbl_c = flbl.clone();
-                        let fname_c = fname.clone();
-                        let stk_c = stk.clone();
-                        let nfolds_c = nfolds.clone();
-                        fbtn.connect_clicked(move |btn| {
-                            let next_vis = !fbox_c.is_visible();
-                            fbox_c.set_visible(next_vis);
-                            flbl_c.set_label(&format!(
-                                "{} {}",
-                                if next_vis { "▾" } else { "▸" },
-                                fname_c
-                            ));
-                            config::update(|c| {
-                                c.layout.collapsed_folders.retain(|x| x != &fname_c);
-                                if !next_vis {
-                                    c.layout.collapsed_folders.push(fname_c.clone());
-                                }
+                    if is_horiz {
+                        let flbl = Label::builder()
+                            .label(&format!("▾ {}", fname))
+                            .halign(gtk4::Align::Center)
+                            .ellipsize(gtk4::pango::EllipsizeMode::None)
+                            .build();
+                        let fbtn = Button::builder()
+                            .child(&flbl)
+                            .css_classes(vec!["sidebar-folder-btn".to_string()])
+                            .tooltip_text(&fname)
+                            .build();
+                        let fbox = Box::builder()
+                            .orientation(Orientation::Vertical)
+                            .spacing(2)
+                            .build();
+                        let pop = gtk4::Popover::builder()
+                            .css_classes(vec!["fav-popover".to_string()])
+                            .position(gtk4::PositionType::Bottom)
+                            .autohide(true)
+                            .child(&fbox)
+                            .build();
+                        pop.set_parent(&fbtn);
+                        let gm = guard_nav.clone();
+                        pop.connect_map(move |_| gm.set(gm.get() + 1));
+                        let gu = guard_nav.clone();
+                        pop.connect_unmap(move |_| {
+                            let g = gu.clone();
+                            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                                g.set(g.get().saturating_sub(1));
                             });
-                            let cur_act = stk_c.visible_child_name().map(|s| s.to_string());
-                            let has_act = nfolds_c
-                                .borrow()
-                                .iter()
-                                .find(|(b, _, _)| b == btn)
-                                .map(|(_, _, ids)| {
-                                    cur_act
-                                        .as_deref()
-                                        .map(|a| ids.iter().any(|cid| cid == a))
-                                        .unwrap_or(false)
-                                })
-                                .unwrap_or(false);
-                            if !next_vis && has_act {
-                                btn.add_css_class("has-active");
+                        });
+                        let pop_c = pop.clone();
+                        fbtn.connect_clicked(move |_| {
+                            if pop_c.is_visible() {
+                                pop_c.popdown();
                             } else {
-                                btn.remove_css_class("has-active");
+                                pop_c.popup();
                             }
                         });
-                    }
+                        snav.append(&fbtn);
+                        cur_folder = Some((fname, fbtn, flbl, fbox, Vec::new(), Some(pop)));
+                    } else {
+                        let is_collapsed = cfg.layout.collapsed_folders.iter().any(|f| f == &fname);
+                        let arrow = if is_collapsed { "▸" } else { "▾" };
+                        let flbl = Label::builder()
+                            .label(&format!("{} {}", arrow, fname))
+                            .halign(gtk4::Align::Start)
+                            .hexpand(true)
+                            .ellipsize(gtk4::pango::EllipsizeMode::End)
+                            .build();
+                        let fbtn = Button::builder()
+                            .child(&flbl)
+                            .css_classes(vec!["sidebar-folder-btn".to_string()])
+                            .tooltip_text(&fname)
+                            .build();
+                        let fbox = Box::builder()
+                            .orientation(Orientation::Vertical)
+                            .spacing(1)
+                            .visible(!is_collapsed)
+                            .css_classes(vec!["sidebar-folder-children".to_string()])
+                            .build();
 
-                    snav.append(&fbtn);
-                    snav.append(&fbox);
-                    cur_folder = Some((fname, fbtn, flbl, fbox, Vec::new()));
+                        {
+                            let fbox_c = fbox.clone();
+                            let flbl_c = flbl.clone();
+                            let fname_c = fname.clone();
+                            let stk_c = stk.clone();
+                            let nfolds_c = nfolds.clone();
+                            fbtn.connect_clicked(move |btn| {
+                                let next_vis = !fbox_c.is_visible();
+                                fbox_c.set_visible(next_vis);
+                                flbl_c.set_label(&format!(
+                                    "{} {}",
+                                    if next_vis { "▾" } else { "▸" },
+                                    fname_c
+                                ));
+                                config::update(|c| {
+                                    c.layout.collapsed_folders.retain(|x| x != &fname_c);
+                                    if !next_vis {
+                                        c.layout.collapsed_folders.push(fname_c.clone());
+                                    }
+                                });
+                                let cur_act = stk_c.visible_child_name().map(|s| s.to_string());
+                                let has_act = nfolds_c
+                                    .borrow()
+                                    .iter()
+                                    .find(|(b, _, _)| b == btn)
+                                    .map(|(_, _, ids)| {
+                                        cur_act
+                                            .as_deref()
+                                            .map(|a| ids.iter().any(|cid| cid == a))
+                                            .unwrap_or(false)
+                                    })
+                                    .unwrap_or(false);
+                                if !next_vis && has_act {
+                                    btn.add_css_class("has-active");
+                                } else {
+                                    btn.remove_css_class("has-active");
+                                }
+                            });
+                        }
+
+                        snav.append(&fbtn);
+                        snav.append(&fbox);
+                        cur_folder = Some((fname, fbtn, flbl, fbox, Vec::new(), None));
+                    }
                 } else if item == "/folder" {
                     flush_folder(&mut cur_folder, &nfolds, active_name.as_deref());
                 } else if item == "---" {
-                    let sep = Box::builder()
-                        .orientation(Orientation::Horizontal)
-                        .height_request(1)
-                        .css_classes(vec!["sidebar-sep".to_string()])
-                        .build();
-                    if let Some((_, _, _, ref fbox, _)) = cur_folder {
+                    let in_folder_box = cur_folder.is_some();
+                    let sep = if is_horiz && !in_folder_box {
+                        Box::builder()
+                            .orientation(Orientation::Vertical)
+                            .width_request(1)
+                            .height_request(18)
+                            .valign(gtk4::Align::Center)
+                            .css_classes(vec!["sidebar-sep-vertical".to_string()])
+                            .build()
+                    } else {
+                        Box::builder()
+                            .orientation(Orientation::Horizontal)
+                            .height_request(1)
+                            .css_classes(vec!["sidebar-sep".to_string()])
+                            .build()
+                    };
+                    if let Some((_, _, _, ref fbox, _, _)) = cur_folder {
                         fbox.append(&sep);
                     } else {
                         snav.append(&sep);
@@ -1579,12 +1811,25 @@ fn build_ui(
                     let btn_row = Box::builder()
                         .orientation(Orientation::Horizontal)
                         .spacing(4)
+                        .halign(if is_horiz {
+                            gtk4::Align::Center
+                        } else {
+                            gtk4::Align::Fill
+                        })
                         .build();
                     let lbl = Label::builder()
                         .label(desc.title)
-                        .halign(gtk4::Align::Start)
-                        .hexpand(true)
-                        .ellipsize(gtk4::pango::EllipsizeMode::End)
+                        .halign(if is_horiz {
+                            gtk4::Align::Center
+                        } else {
+                            gtk4::Align::Start
+                        })
+                        .hexpand(!is_horiz)
+                        .ellipsize(if is_horiz {
+                            gtk4::pango::EllipsizeMode::None
+                        } else {
+                            gtk4::pango::EllipsizeMode::End
+                        })
                         .build();
                     let cur_badge = nbadges.borrow().get(desc.id).cloned();
                     let badge_lbl = Label::builder()
@@ -1778,9 +2023,15 @@ fn build_ui(
                         });
                         btn.add_controller(rc);
                     }
-                    if let Some((_, _, _, ref fbox, ref mut child_ids)) = cur_folder {
+                    if let Some((_, _, _, ref fbox, ref mut child_ids, ref pop_opt)) = cur_folder {
                         fbox.append(&btn);
                         child_ids.push(desc.id.to_string());
+                        if let Some(pop) = pop_opt {
+                            let pop_close = pop.clone();
+                            btn.connect_clicked(move |_| {
+                                pop_close.popdown();
+                            });
+                        }
                     } else {
                         snav.append(&btn);
                     }
@@ -1805,6 +2056,11 @@ fn build_ui(
             }
             if let Some(rebuild_pwr) = pwr_slot.borrow().as_ref() {
                 rebuild_pwr();
+            }
+            if !IN_LAYOUT_REBUILD.with(|c| c.get()) {
+                if let Some(cb) = LAYOUT_REBUILD_GLOBAL.with(|slot| slot.borrow().clone()) {
+                    cb();
+                }
             }
         })
     };
@@ -2513,12 +2769,60 @@ fn build_ui(
     let workspaces_widget = tray::build_workspaces_widget();
     let tray_widget = tray::build_system_tray();
     let status_strip = tray::build_status_strip();
+    let tray_group = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(2)
+        .build();
+    tray_group.append(&tray_widget);
+    tray_group.append(&status_strip);
+
+    let power_group = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(2)
+        .build();
+    power_group.append(&session_row);
+    power_group.append(&power_row);
+
+    let detail_host = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .vexpand(true)
+        .visible(false)
+        .build();
+
+    let custom_root = gtk4::Fixed::new();
+    let persistent_stage = gtk4::Fixed::new();
+    let drawer_stage = gtk4::Fixed::builder()
+        .css_classes(vec!["dash-hibernated".to_string()])
+        .build();
+    let drawer_stage_anim = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .css_classes(vec!["layout-drawer-stage".to_string()])
+        .build();
+    drawer_stage_anim.append(&drawer_stage);
+
+    let mut slot_wrappers_map: std::collections::HashMap<layout::SlotId, Box> =
+        std::collections::HashMap::new();
+    for &sid in layout::SlotId::ALL {
+        if sid == layout::SlotId::Trigger {
+            continue;
+        }
+        let wrap = Box::builder()
+            .orientation(Orientation::Vertical)
+            .overflow(Overflow::Hidden)
+            .css_classes(vec![
+                "layout-block".to_string(),
+                sid.css_class().to_string(),
+            ])
+            .build();
+        slot_wrappers_map.insert(sid, wrap);
+    }
+    let slot_wrappers = Rc::new(slot_wrappers_map);
+    let detail_block_allowed = Rc::new(Cell::new(true));
+
     // Add everything to the sidebar column in order (module list scrolls; bottom chrome stays pinned!)
     sidebar_column.append(&sidebar_nav_scroll);
-    sidebar_column.append(&tray_widget);
-    sidebar_column.append(&status_strip);
-    sidebar_column.append(&session_row);
-    sidebar_column.append(&power_row);
+    sidebar_column.append(&tray_group);
+    sidebar_column.append(&power_group);
     sidebar_column.append(&footer_box);
 
     let is_hovered = Rc::new(Cell::new(false));
@@ -2733,8 +3037,12 @@ fn build_ui(
 
         let win_g = window.clone();
         let db_g = dash_box.clone();
+        let dh_g = detail_host.clone();
+        let dw_g = slot_wrappers.get(&layout::SlotId::DetailPane).cloned();
+        let d_allow_g = detail_block_allowed.clone();
         let open_g = is_open.clone();
         let dyn_prov = dynamic_offset_provider.clone();
+        let last_detail_vis = Rc::new(Cell::new(false));
 
         Rc::new(move || {
             burst_frames.set(5);
@@ -2750,7 +3058,11 @@ fn build_ui(
             let lwh = last_win_height.clone();
             let lhw = last_hitbox_width.clone();
             let lho = last_hitbox_open.clone();
+            let ldv = last_detail_vis.clone();
             let db = db_g.clone();
+            let dh = dh_g.clone();
+            let dw = dw_g.clone();
+            let d_allow = d_allow_g.clone();
             let op = open_g.clone();
             let dp = dyn_prov.clone();
 
@@ -2759,8 +3071,29 @@ fn build_ui(
                 let h = win.height();
                 let is_right = config::get().layout.side == "right";
                 let open_now = op.get();
+                let det_vis = dh.get_visible();
+                let is_custom = ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .map(|r| !r.is_classic_sidebar)
+                        .unwrap_or(false)
+                });
 
-                if w > 0 && (w != ldw.get() || is_right != lsr.get()) {
+                if is_custom {
+                    let show_det = det_vis && d_allow.get();
+                    if let Some(ref det_wrap) = dw {
+                        if det_wrap.get_visible() != show_det {
+                            det_wrap.set_visible(show_det);
+                        }
+                    }
+                    ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+                        if let Some(ref mut res) = *slot.borrow_mut() {
+                            if let Some(b) = res.blocks.get_mut(&layout::SlotId::DetailPane) {
+                                b.visible = show_det;
+                            }
+                        }
+                    });
+                } else if w > 0 && (w != ldw.get() || is_right != lsr.get()) {
                     ldw.set(w);
                     lsr.set(is_right);
                     let push_back = w + 10;
@@ -2776,10 +3109,16 @@ fn build_ui(
                     ));
                 }
 
-                if h > 0 && (h != lwh.get() || w != lhw.get() || open_now != lho.get()) {
+                if h > 0
+                    && (h != lwh.get()
+                        || w != lhw.get()
+                        || open_now != lho.get()
+                        || det_vis != ldv.get())
+                {
                     lwh.set(h);
                     lhw.set(w);
                     lho.set(open_now);
+                    ldv.set(det_vis);
                     if let Some(app_win) = win.downcast_ref::<ApplicationWindow>() {
                         update_input_region(app_win, open_now, w);
                     }
@@ -2802,9 +3141,11 @@ fn build_ui(
         let handles_b = loaded_handles.clone();
         let ctx_b = module_ctx.clone();
         let mods_b = compiled_modules.clone();
-        let dash_b = dash_box.clone();
+        let dh_b = detail_host.clone();
+        let dw_b = slot_wrappers.get(&layout::SlotId::DetailPane).cloned();
+        let d_allow_b = detail_block_allowed.clone();
         let win_b = window.clone();
-        let sb_b = sidebar_clamp.clone();
+        let sb_b = sidebar_nav_scroll.clone();
         let stk_b = stack.clone();
         let geom_b = schedule_geometry_sync.clone();
         let open_b = is_open.clone();
@@ -2822,9 +3163,36 @@ fn build_ui(
                 if let Some(ref dp) = handle.detail_pane {
                     let g_dp = geom_b.clone();
                     let open_dp_snd = open_b.clone();
-                    let prev_dp_vis = Cell::new(dp.is_visible());
+                    let dh_vis = dh_b.clone();
+                    let dw_vis = dw_b.clone();
+                    let d_allow_vis = d_allow_b.clone();
+                    let prev_dp_vis = Cell::new(dp.get_visible());
                     dp.connect_visible_notify(move |pane| {
-                        let vis = pane.is_visible();
+                        let vis = pane.get_visible();
+                        let any_vis = has_visible_child(&dh_vis);
+                        dh_vis.set_visible(any_vis);
+                        let is_custom = ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+                            slot.borrow()
+                                .as_ref()
+                                .map(|r| !r.is_classic_sidebar)
+                                .unwrap_or(false)
+                        });
+                        if is_custom {
+                            let show_det = any_vis && d_allow_vis.get();
+                            if let Some(ref det_wrap) = dw_vis {
+                                if det_wrap.get_visible() != show_det {
+                                    det_wrap.set_visible(show_det);
+                                }
+                            }
+                            ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+                                if let Some(ref mut res) = *slot.borrow_mut() {
+                                    if let Some(b) = res.blocks.get_mut(&layout::SlotId::DetailPane)
+                                    {
+                                        b.visible = show_det;
+                                    }
+                                }
+                            });
+                        }
                         if vis != prev_dp_vis.get() {
                             prev_dp_vis.set(vis);
                             if open_dp_snd.get() {
@@ -2837,12 +3205,21 @@ fn build_ui(
                         }
                         g_dp();
                     });
-                    if config::get().layout.side == "right" {
-                        dash_b.prepend(dp);
-                    } else {
-                        dash_b.append(dp);
+                    dp.set_hexpand(true);
+                    dh_b.append(dp);
+                    let custom_det_w = ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .filter(|r| !r.is_classic_sidebar)
+                            .and_then(|r| r.blocks.get(&layout::SlotId::DetailPane))
+                            .map(|b| b.rect.w)
+                    });
+                    dp.set_width_request(
+                        custom_det_w.unwrap_or_else(|| current_dash_metrics(&config::get()).detail_w),
+                    );
+                    if dp.get_visible() {
+                        dh_b.set_visible(true);
                     }
-                    dp.set_width_request(current_dash_metrics(&config::get()).detail_w);
                 }
                 handles_b.borrow_mut().insert(active_id.to_string(), handle);
             }
@@ -2870,7 +3247,7 @@ fn build_ui(
         let slots_k = module_slots.clone();
         let handles_k = loaded_handles.clone();
         let mods_k = compiled_modules.clone();
-        let dash_k = dash_box.clone();
+        let dh_k = detail_host.clone();
         let stk_k = stack.clone();
         let geom_k = schedule_geometry_sync.clone();
         let sync_pips_k = sync_tab_pip_states.clone();
@@ -2883,8 +3260,9 @@ fn build_ui(
                 }
                 if let Some(ref dp) = h.detail_pane {
                     dp.set_visible(false);
-                    dash_k.remove(dp);
+                    dh_k.remove(dp);
                 }
+                dh_k.set_visible(has_visible_child(&dh_k));
                 if let Some(slot) = slots_k.get(tab_id) {
                     popdown_all_popovers(slot.upcast_ref());
                     while let Some(child) = slot.first_child() {
@@ -2962,7 +3340,7 @@ fn build_ui(
     };
     *kill_tab_slot.borrow_mut() = Some(kill_tab_cb);
 
-    let dash_for_mods = dash_box.clone();
+    let dh_for_mods = detail_host.clone();
     let nav_buttons_sync = nav_buttons_rc.clone();
     let nav_folders_sync = nav_folders_rc.clone();
     let slots_sync = module_slots.clone();
@@ -3035,7 +3413,7 @@ fn build_ui(
                             }
                         }
                         if let Some(ref dp) = h.detail_pane {
-                            dash_for_mods.remove(dp);
+                            dh_for_mods.remove(dp);
                         }
                         to_remove.push(desc.id.to_string());
                     }
@@ -3044,6 +3422,7 @@ fn build_ui(
             for id in to_remove {
                 handles.remove(&id);
             }
+            dh_for_mods.set_visible(has_visible_child(&dh_for_mods));
         }
         sync_pips_notify();
 
@@ -3088,6 +3467,21 @@ fn build_ui(
     main_col.append(&body_row);
 
     dash_box.append(&main_col);
+    dash_box.append(&detail_host);
+
+    let shell_slots = ShellSlots {
+        trigger: trigger_wrapper.clone(),
+        trigger_btn: trigger_btn.clone(),
+        tab_list: sidebar_nav_scroll.clone(),
+        main_panel: stack_clamp.clone(),
+        stack: stack.clone(),
+        detail_host: detail_host.clone(),
+        workspaces: workspaces_widget.clone(),
+        tray: tray_group.clone(),
+        weather: weather_clock_row.clone(),
+        power_row: power_group.clone(),
+        reload_btn: reload_btn.clone(),
+    };
 
     // Default to the user's configured default tab (or first installed module, or "empty")
     let startup_tab = config::get().layout.default_tab;
@@ -3103,113 +3497,602 @@ fn build_ui(
     };
     stack.set_visible_child_name(&chosen_tab);
 
-    // Live Layout & Chrome applier (full left/right mirror, flush trigger, monitor pin,
-    // panel width, and individual chrome toggles)
+    // Live Layout & Chrome applier: supports both Classic Sidebar and `.layout` live reparenting
+    let applied_extra_classes: Rc<RefCell<Vec<(Box, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let apply_layout_and_chrome: Rc<dyn Fn()> = {
         let win_l = window.clone();
         let dc_l = drawer_container.clone();
         let db_l = dash_box.clone();
         let mc_l = main_col.clone();
         let br_l = body_row.clone();
+        let sb_col_l = sidebar_column.clone();
         let sbc_l = sidebar_clamp.clone();
-        let sc_l = stack_clamp.clone();
-        let stk_l = stack.clone();
-        let tw_l = trigger_wrapper.clone();
-        let tb_l = trigger_btn.clone();
+        let fb_l = footer_box.clone();
+        let slots_l = shell_slots.clone();
+        let cust_root_l = custom_root.clone();
+        let persist_l = persistent_stage.clone();
+        let dstage_l = drawer_stage.clone();
+        let dstage_anim_l = drawer_stage_anim.clone();
+        let wraps_l = slot_wrappers.clone();
+        let d_allow_l = detail_block_allowed.clone();
+        let extra_cls_l = applied_extra_classes.clone();
+        let dyn_prov_l = dynamic_offset_provider.clone();
         let open_l = is_open.clone();
         let handles_l = loaded_handles.clone();
-        let ws_w = workspaces_widget.clone();
         let tr_w = tray_widget.clone();
         let st_w = status_strip.clone();
         let sr_w = session_row.clone();
         let pr_w = power_row.clone();
         let we_w = weather_sidebar_btn.clone();
         let cl_w = clock_btn.clone();
-        let rl_w = reload_btn.clone();
         let vb_w = vim_mode_badge.clone();
+        let rebuild_nav_l = rebuild_sidebar_nav.clone();
         let geom_l = schedule_geometry_sync.clone();
         Rc::new(move || {
+            IN_LAYOUT_REBUILD.with(|c| c.set(true));
+            popdown_all_popovers(win_l.upcast_ref());
+
+            layout::reload_if_changed();
+            let spec = layout::current_spec();
             let cfg = config::get();
             let lay = &cfg.layout;
             let metrics = current_dash_metrics(&cfg);
-            let is_right = lay.side == "right";
+            let (mon_w, mon_h) = ACTIVE_MON_LOGICAL_SIZE.with(|c| c.get());
+            let detail_vis = slots_l.detail_host.get_visible();
+            let mut resolved =
+                layout::resolve_layout(&spec, mon_w, mon_h, metrics.ui_scale, detail_vis);
 
-            win_l.set_margin(Edge::Top, metrics.margin_top);
-            win_l.set_margin(Edge::Bottom, metrics.margin_bottom);
+            for (w, cls) in extra_cls_l.borrow_mut().drain(..) {
+                w.remove_css_class(&cls);
+            }
 
-            // 1. Anchor & mirror entire layout (trigger + detail panes + sidebar column!)
-            win_l.set_anchor(Edge::Left, !is_right);
-            win_l.set_anchor(Edge::Right, is_right);
-            dc_l.set_halign(if is_right {
-                gtk4::Align::End
-            } else {
-                gtk4::Align::Start
-            });
-            tb_l.set_halign(if is_right {
-                gtk4::Align::End
-            } else {
-                gtk4::Align::Start
-            });
-            if is_right {
-                dc_l.reorder_child_after(&db_l, Some(&tw_l));
-                br_l.reorder_child_after(&sbc_l, Some(&sc_l));
-                for h in handles_l.borrow().values() {
-                    if let Some(ref dp) = h.detail_pane {
-                        db_l.reorder_child_after(&mc_l, Some(dp));
+            let next_horiz =
+                !resolved.is_classic_sidebar && resolved.tab_orientation == Orientation::Horizontal;
+            let prev_horiz = TAB_LIST_HORIZONTAL.with(|c| c.replace(next_horiz));
+            if prev_horiz != next_horiz {
+                rebuild_nav_l();
+            }
+
+            if resolved.is_classic_sidebar {
+                d_allow_l.set(true);
+                for wrap in wraps_l.values() {
+                    while let Some(ch) = wrap.first_child() {
+                        wrap.remove(&ch);
                     }
                 }
-            } else {
-                dc_l.reorder_child_after(&tw_l, Some(&db_l));
-                br_l.reorder_child_after(&sc_l, Some(&sbc_l));
+                clear_fixed(&persist_l);
+                clear_fixed(&dstage_l);
+                clear_fixed(&cust_root_l);
+
+                // Detach slots from any previous custom containers
+                detach_widget(slots_l.trigger.upcast_ref());
+                detach_widget(slots_l.tab_list.upcast_ref());
+                detach_widget(slots_l.main_panel.upcast_ref());
+                detach_widget(slots_l.detail_host.upcast_ref());
+                detach_widget(slots_l.workspaces.upcast_ref());
+                detach_widget(slots_l.tray.upcast_ref());
+                detach_widget(slots_l.weather.upcast_ref());
+                detach_widget(slots_l.power_row.upcast_ref());
+                detach_widget(slots_l.reload_btn.upcast_ref());
+
+                // Reset horizontal/custom sizing back to Classic Sidebar defaults
+                slots_l
+                    .tab_list
+                    .set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+                slots_l.tab_list.set_propagate_natural_width(false);
+                slots_l.tab_list.set_propagate_natural_height(false);
+                slots_l.tab_list.set_min_content_width(-1);
+                slots_l.tab_list.set_max_content_width(-1);
+                slots_l.tab_list.set_min_content_height(-1);
+                slots_l.tab_list.set_max_content_height(-1);
+                slots_l.tab_list.set_vexpand(true);
+                slots_l.tab_list.set_hexpand(false);
+
+                slots_l.workspaces.set_vexpand(false);
+                slots_l.workspaces.set_hexpand(true);
+                slots_l.workspaces.set_valign(gtk4::Align::Fill);
+                slots_l.reload_btn.set_vexpand(false);
+                slots_l.reload_btn.set_hexpand(false);
+                slots_l.reload_btn.set_valign(gtk4::Align::Fill);
+                slots_l.tray.set_orientation(Orientation::Vertical);
+                slots_l.tray.set_vexpand(false);
+                slots_l.tray.set_hexpand(false);
+                slots_l.tray.set_valign(gtk4::Align::Fill);
+                slots_l.power_row.set_orientation(Orientation::Vertical);
+                slots_l.power_row.set_spacing(2);
+                slots_l.power_row.set_vexpand(false);
+                slots_l.power_row.set_hexpand(false);
+                slots_l.power_row.set_valign(gtk4::Align::Fill);
+                slots_l.weather.set_orientation(Orientation::Horizontal);
+                slots_l.weather.set_vexpand(false);
+                slots_l.weather.set_hexpand(false);
+                slots_l.weather.set_valign(gtk4::Align::Fill);
+                sr_w.set_hexpand(false);
+                sr_w.set_valign(gtk4::Align::Fill);
+                pr_w.set_hexpand(false);
+                pr_w.set_valign(gtk4::Align::Fill);
+                sr_w.set_margin_start(8);
+                sr_w.set_margin_end(8);
+                sr_w.set_margin_top(4);
+                sr_w.set_margin_bottom(2);
+                pr_w.set_margin_start(6);
+                pr_w.set_margin_end(6);
+                pr_w.set_margin_top(2);
+                pr_w.set_margin_bottom(14);
+                fb_l.set_margin_start(6);
+                fb_l.set_margin_end(6);
+                fb_l.set_margin_bottom(8);
+
+                // Re-assemble Classic Sidebar hierarchy idempotently
+                detach_widget(fb_l.upcast_ref());
+                fb_l.append(&slots_l.weather);
+                fb_l.append(&slots_l.reload_btn);
+                sb_col_l.append(&slots_l.tab_list);
+                sb_col_l.append(&slots_l.tray);
+                sb_col_l.append(&slots_l.power_row);
+                sb_col_l.append(&fb_l);
+
+                if sbc_l.parent().is_none() {
+                    br_l.append(&sbc_l);
+                }
+                br_l.append(&slots_l.main_panel);
+                mc_l.append(&slots_l.workspaces);
+                if br_l.parent().is_none() {
+                    mc_l.append(&br_l);
+                }
+                mc_l.reorder_child_after(&br_l, Some(&slots_l.workspaces));
+                if mc_l.parent().is_none() {
+                    db_l.append(&mc_l);
+                }
+                db_l.append(&slots_l.detail_host);
+                if db_l.parent().is_none() {
+                    dc_l.append(&db_l);
+                }
+                dc_l.append(&slots_l.trigger);
+
+                let is_right = lay.side == "right";
+                win_l.set_anchor(Edge::Left, !is_right);
+                win_l.set_anchor(Edge::Right, is_right);
+                win_l.set_anchor(Edge::Top, true);
+                win_l.set_anchor(Edge::Bottom, true);
+                win_l.set_margin(Edge::Left, 0);
+                win_l.set_margin(Edge::Right, 0);
+                win_l.set_margin(Edge::Top, metrics.margin_top);
+                win_l.set_margin(Edge::Bottom, metrics.margin_bottom);
+
+                dc_l.set_halign(if is_right {
+                    gtk4::Align::End
+                } else {
+                    gtk4::Align::Start
+                });
+                slots_l.trigger_btn.set_halign(if is_right {
+                    gtk4::Align::End
+                } else {
+                    gtk4::Align::Start
+                });
+                slots_l.trigger.set_visible(true);
+                slots_l.trigger.set_size_request(-1, -1);
+                slots_l.trigger.remove_css_class("edge-horizontal");
+                for cls in [
+                    "edge-left",
+                    "edge-right",
+                    "edge-top",
+                    "edge-bottom",
+                    "edge-floating",
+                ] {
+                    slots_l.trigger_btn.remove_css_class(cls);
+                }
+                slots_l.trigger_btn.set_size_request(-1, -1);
+
+                if is_right {
+                    dc_l.reorder_child_after(&db_l, Some(&slots_l.trigger));
+                    br_l.reorder_child_after(&sbc_l, Some(&slots_l.main_panel));
+                    db_l.reorder_child_after(&mc_l, Some(&slots_l.detail_host));
+                } else {
+                    dc_l.reorder_child_after(&slots_l.trigger, Some(&db_l));
+                    br_l.reorder_child_after(&slots_l.main_panel, Some(&sbc_l));
+                    db_l.reorder_child_after(&slots_l.detail_host, Some(&mc_l));
+                }
+
+                let valign = match lay.trigger_align.as_str() {
+                    "top" => gtk4::Align::Start,
+                    "bottom" => gtk4::Align::End,
+                    _ => gtk4::Align::Center,
+                };
+                slots_l.trigger.set_valign(valign);
+                slots_l
+                    .trigger
+                    .set_margin_top(if lay.trigger_align == "top" { 16 } else { 0 });
+                slots_l
+                    .trigger
+                    .set_margin_bottom(if lay.trigger_align == "bottom" { 16 } else { 0 });
+
+                sbc_l.set_min_content_width(metrics.sidebar_w);
+                sbc_l.set_max_content_width(metrics.sidebar_w);
+                sbc_l.set_width_request(metrics.sidebar_w);
+                db_l.set_width_request(metrics.panel_w);
+                mc_l.set_width_request(metrics.panel_w - 2);
+                slots_l.main_panel.set_min_content_width(metrics.stack_w);
+                slots_l.main_panel.set_max_content_width(metrics.stack_w);
+                slots_l.main_panel.set_min_content_height(-1);
+                slots_l.main_panel.set_max_content_height(-1);
+                slots_l.main_panel.set_width_request(metrics.stack_w);
+                slots_l.main_panel.set_height_request(-1);
+                slots_l.stack.set_size_request(metrics.stack_w, -1);
+                slots_l.detail_host.set_size_request(-1, -1);
                 for h in handles_l.borrow().values() {
                     if let Some(ref dp) = h.detail_pane {
-                        db_l.reorder_child_after(dp, Some(&mc_l));
+                        dp.set_width_request(metrics.detail_w);
                     }
+                }
+                win_l.set_size_request(metrics.win_w, -1);
+
+                slots_l.workspaces.set_visible(lay.chrome.show_top_bar);
+                tr_w.set_visible(lay.chrome.show_tray);
+                st_w.set_visible(lay.chrome.show_status_strip);
+                sr_w.set_visible(lay.chrome.show_session_row);
+                pr_w.set_visible(lay.chrome.show_power_row);
+                slots_l.tray.set_visible(true);
+                slots_l.power_row.set_visible(true);
+                slots_l.weather.set_visible(true);
+                we_w.set_visible(lay.chrome.show_weather);
+                cl_w.set_visible(lay.chrome.show_clock);
+                slots_l.reload_btn.set_visible(lay.chrome.show_reload_btn);
+
+                if win_l.child().as_ref() != Some(dc_l.upcast_ref()) {
+                    win_l.set_child(Some(&dc_l));
+                }
+
+                // Force classic drawer offset refresh
+                let push_back = db_l.width().max(metrics.panel_w) + 10;
+                let closed_val = if is_right {
+                    format!("{}px", push_back)
+                } else {
+                    format!("-{}px", push_back)
+                };
+                dyn_prov_l.load_from_data(&format!(
+                    ".drawer-container {{ transform: translateX({}); }}
+                     .drawer-container.open {{ transform: translateX(0px); }}",
+                    closed_val
+                ));
+            } else {
+                // Custom `.layout` reparenting mode: live-reparent `ShellSlots` onto `custom_root`
+                for wrap in wraps_l.values() {
+                    while let Some(ch) = wrap.first_child() {
+                        wrap.remove(&ch);
+                    }
+                }
+                clear_fixed(&persist_l);
+                clear_fixed(&dstage_l);
+                clear_fixed(&cust_root_l);
+
+                detach_widget(slots_l.trigger.upcast_ref());
+                detach_widget(slots_l.tab_list.upcast_ref());
+                detach_widget(slots_l.main_panel.upcast_ref());
+                detach_widget(slots_l.detail_host.upcast_ref());
+                detach_widget(slots_l.workspaces.upcast_ref());
+                detach_widget(slots_l.tray.upcast_ref());
+                detach_widget(slots_l.weather.upcast_ref());
+                detach_widget(slots_l.power_row.upcast_ref());
+                detach_widget(slots_l.reload_btn.upcast_ref());
+
+                win_l.set_anchor(Edge::Left, true);
+                win_l.set_anchor(Edge::Right, true);
+                win_l.set_anchor(Edge::Top, true);
+                win_l.set_anchor(Edge::Bottom, true);
+                win_l.set_margin(Edge::Left, 0);
+                win_l.set_margin(Edge::Right, 0);
+                win_l.set_margin(Edge::Top, 0);
+                win_l.set_margin(Edge::Bottom, 0);
+                win_l.set_size_request(mon_w, mon_h);
+
+                cust_root_l.set_size_request(mon_w, mon_h);
+                persist_l.set_size_request(mon_w, mon_h);
+                dstage_l.set_size_request(mon_w, mon_h);
+                dstage_anim_l.set_size_request(mon_w, mon_h);
+                cust_root_l.put(&persist_l, 0.0, 0.0);
+                cust_root_l.put(&dstage_anim_l, 0.0, 0.0);
+
+                // Configure [Trigger] independently from [Main panel]
+                for cls in [
+                    "edge-left",
+                    "edge-right",
+                    "edge-top",
+                    "edge-bottom",
+                    "edge-floating",
+                ] {
+                    slots_l.trigger_btn.remove_css_class(cls);
+                }
+                slots_l.trigger.set_margin_top(0);
+                slots_l.trigger.set_margin_bottom(0);
+                if let Some(tb) = resolved.blocks.get(&layout::SlotId::Trigger) {
+                    slots_l.trigger.set_visible(tb.visible);
+                    if tb.visible {
+                        let (tx, ty, tw, th, edge_cls, horiz_trig) = match tb.dock_edge {
+                            Some(layout::DockEdge::Left) => {
+                                (0, tb.rect.y, 50, tb.rect.h.max(32), "edge-left", false)
+                            }
+                            Some(layout::DockEdge::Right) => (
+                                (mon_w - 50).max(0),
+                                tb.rect.y,
+                                50,
+                                tb.rect.h.max(32),
+                                "edge-right",
+                                false,
+                            ),
+                            Some(layout::DockEdge::Top) => {
+                                (tb.rect.x, 0, tb.rect.w.max(32), 50, "edge-top", true)
+                            }
+                            Some(layout::DockEdge::Bottom) => (
+                                tb.rect.x,
+                                (mon_h - 50).max(0),
+                                tb.rect.w.max(32),
+                                50,
+                                "edge-bottom",
+                                true,
+                            ),
+                            None => (
+                                tb.rect.x,
+                                tb.rect.y,
+                                tb.rect.w.max(24),
+                                tb.rect.h.max(24),
+                                "edge-floating",
+                                true,
+                            ),
+                        };
+                        if horiz_trig {
+                            slots_l.trigger.add_css_class("edge-horizontal");
+                        } else {
+                            slots_l.trigger.remove_css_class("edge-horizontal");
+                        }
+                        slots_l.trigger_btn.add_css_class(edge_cls);
+                        slots_l.trigger_btn.set_size_request(tw, th);
+                        slots_l.trigger.set_size_request(tw, th);
+                        slots_l.trigger.set_valign(gtk4::Align::Fill);
+                        slots_l.trigger_btn.set_halign(gtk4::Align::Fill);
+                        slots_l.trigger_btn.set_valign(gtk4::Align::Fill);
+                        cust_root_l.put(&slots_l.trigger, tx as f64, ty as f64);
+                    }
+                } else {
+                    slots_l.trigger.set_visible(false);
+                }
+
+                // Reset detail allowance if DetailPane is omitted/disabled in `.layout`
+                let spec_allows_detail = spec
+                    .blocks
+                    .get(&layout::SlotId::DetailPane)
+                    .map(|b| b.visible)
+                    .unwrap_or(false);
+                d_allow_l.set(spec_allows_detail);
+
+                // Tighten chrome internal margins inside floating cards
+                sr_w.set_margin_start(2);
+                sr_w.set_margin_end(2);
+                sr_w.set_margin_top(2);
+                sr_w.set_margin_bottom(2);
+                pr_w.set_margin_start(2);
+                pr_w.set_margin_end(2);
+                pr_w.set_margin_top(2);
+                pr_w.set_margin_bottom(2);
+
+                let mut min_x = mon_w;
+                let mut max_x = 0;
+                let mut min_y = mon_h;
+                let mut max_y = 0;
+                let mut has_drawer_block = false;
+                let mut chrome_vis_updates: Vec<(layout::SlotId, bool)> = Vec::new();
+
+                for (&sid, rb) in &resolved.blocks {
+                    if sid == layout::SlotId::Trigger {
+                        continue;
+                    }
+                    let Some(wrap) = wraps_l.get(&sid) else {
+                        continue;
+                    };
+                    if let Some(ref extra) = rb.extra_class {
+                        if !extra.trim().is_empty() {
+                            wrap.add_css_class(extra.trim());
+                            extra_cls_l
+                                .borrow_mut()
+                                .push((wrap.clone(), extra.trim().to_string()));
+                        }
+                    }
+                    wrap.set_size_request(rb.rect.w, rb.rect.h);
+                    let inner_w = (rb.rect.w - 8).max(28);
+                    let inner_h = (rb.rect.h - 6).max(24);
+                    let mut eff_visible = rb.visible;
+
+                    match sid {
+                        layout::SlotId::TabList => {
+                            slots_l.tab_list.set_propagate_natural_width(false);
+                            slots_l.tab_list.set_propagate_natural_height(false);
+                            if rb.orientation == Orientation::Horizontal {
+                                slots_l.tab_list.set_policy(
+                                    gtk4::PolicyType::Automatic,
+                                    gtk4::PolicyType::Never,
+                                );
+                                slots_l.tab_list.set_vexpand(true);
+                                slots_l.tab_list.set_hexpand(true);
+                            } else {
+                                slots_l.tab_list.set_policy(
+                                    gtk4::PolicyType::Never,
+                                    gtk4::PolicyType::Automatic,
+                                );
+                                slots_l.tab_list.set_vexpand(true);
+                                slots_l.tab_list.set_hexpand(true);
+                            }
+                            slots_l.tab_list.set_min_content_width(inner_w);
+                            slots_l.tab_list.set_max_content_width(inner_w);
+                            slots_l.tab_list.set_min_content_height(inner_h);
+                            slots_l.tab_list.set_max_content_height(inner_h);
+                            slots_l.tab_list.set_visible(eff_visible);
+                            wrap.append(&slots_l.tab_list);
+                            wrap.set_visible(eff_visible);
+                        }
+                        layout::SlotId::MainPanel => {
+                            slots_l.main_panel.set_min_content_width(inner_w);
+                            slots_l.main_panel.set_max_content_width(inner_w);
+                            slots_l.main_panel.set_min_content_height(inner_h);
+                            slots_l.main_panel.set_max_content_height(inner_h);
+                            slots_l.main_panel.set_width_request(inner_w);
+                            slots_l.main_panel.set_height_request(inner_h);
+                            slots_l.stack.set_size_request(inner_w, inner_h);
+                            slots_l.main_panel.set_visible(eff_visible);
+                            wrap.append(&slots_l.main_panel);
+                            wrap.set_visible(eff_visible);
+                        }
+                        layout::SlotId::DetailPane => {
+                            slots_l.detail_host.set_size_request(inner_w, inner_h);
+                            for h in handles_l.borrow().values() {
+                                if let Some(ref dp) = h.detail_pane {
+                                    dp.set_width_request(inner_w);
+                                }
+                            }
+                            wrap.append(&slots_l.detail_host);
+                            wrap.set_visible(eff_visible);
+                        }
+                        layout::SlotId::Workspaces => {
+                            eff_visible = rb.visible && lay.chrome.show_top_bar;
+                            slots_l.workspaces.set_visible(eff_visible);
+                            slots_l.workspaces.set_hexpand(true);
+                            slots_l.workspaces.set_vexpand(true);
+                            slots_l.workspaces.set_valign(gtk4::Align::Center);
+                            wrap.append(&slots_l.workspaces);
+                            wrap.set_visible(eff_visible);
+                        }
+                        layout::SlotId::Tray => {
+                            eff_visible =
+                                rb.visible && (lay.chrome.show_tray || lay.chrome.show_status_strip);
+                            slots_l.tray.set_orientation(rb.orientation);
+                            slots_l.tray.set_hexpand(true);
+                            slots_l.tray.set_vexpand(true);
+                            slots_l.tray.set_valign(gtk4::Align::Center);
+                            tr_w.set_visible(lay.chrome.show_tray);
+                            st_w.set_visible(lay.chrome.show_status_strip);
+                            slots_l.tray.set_visible(eff_visible);
+                            wrap.append(&slots_l.tray);
+                            wrap.set_visible(eff_visible);
+                        }
+                        layout::SlotId::Weather => {
+                            eff_visible =
+                                rb.visible && (lay.chrome.show_weather || lay.chrome.show_clock);
+                            slots_l.weather.set_orientation(rb.orientation);
+                            slots_l.weather.set_hexpand(true);
+                            slots_l.weather.set_vexpand(true);
+                            slots_l.weather.set_valign(gtk4::Align::Center);
+                            we_w.set_visible(lay.chrome.show_weather);
+                            cl_w.set_visible(lay.chrome.show_clock);
+                            slots_l.weather.set_visible(eff_visible);
+                            wrap.append(&slots_l.weather);
+                            wrap.set_visible(eff_visible);
+                        }
+                        layout::SlotId::PowerRow => {
+                            eff_visible = rb.visible
+                                && (lay.chrome.show_session_row || lay.chrome.show_power_row);
+                            slots_l.power_row.set_orientation(rb.orientation);
+                            let horiz = rb.orientation == Orientation::Horizontal;
+                            slots_l.power_row.set_spacing(if horiz { 6 } else { 2 });
+                            slots_l.power_row.set_hexpand(true);
+                            slots_l.power_row.set_vexpand(true);
+                            slots_l.power_row.set_valign(gtk4::Align::Center);
+                            sr_w.set_hexpand(horiz);
+                            sr_w.set_valign(gtk4::Align::Center);
+                            pr_w.set_hexpand(horiz);
+                            pr_w.set_valign(gtk4::Align::Center);
+                            sr_w.set_visible(lay.chrome.show_session_row);
+                            pr_w.set_visible(lay.chrome.show_power_row);
+                            slots_l.power_row.set_visible(eff_visible);
+                            wrap.append(&slots_l.power_row);
+                            wrap.set_visible(eff_visible);
+                        }
+                        layout::SlotId::ReloadButton => {
+                            eff_visible = rb.visible && lay.chrome.show_reload_btn;
+                            slots_l.reload_btn.set_visible(eff_visible);
+                            slots_l.reload_btn.set_hexpand(true);
+                            slots_l.reload_btn.set_vexpand(true);
+                            slots_l.reload_btn.set_valign(gtk4::Align::Center);
+                            wrap.append(&slots_l.reload_btn);
+                            wrap.set_visible(eff_visible);
+                        }
+                        layout::SlotId::Trigger => {}
+                    }
+                    chrome_vis_updates.push((sid, eff_visible));
+
+                    if rb.always_visible {
+                        persist_l.put(wrap, rb.rect.x as f64, rb.rect.y as f64);
+                    } else {
+                        dstage_l.put(wrap, rb.rect.x as f64, rb.rect.y as f64);
+                        if eff_visible || sid == layout::SlotId::DetailPane {
+                            has_drawer_block = true;
+                            min_x = min_x.min(rb.rect.x);
+                            max_x = max_x.max(rb.rect.x + rb.rect.w);
+                            min_y = min_y.min(rb.rect.y);
+                            max_y = max_y.max(rb.rect.y + rb.rect.h);
+                        }
+                    }
+                }
+                for (sid, vis) in chrome_vis_updates {
+                    if let Some(b) = resolved.blocks.get_mut(&sid) {
+                        b.visible = vis;
+                    }
+                }
+                if !has_drawer_block {
+                    min_x = 0;
+                    max_x = mon_w;
+                    min_y = 0;
+                    max_y = mon_h;
+                }
+
+                let stage_css = match resolved.slide {
+                    layout::SlideDir::Left => format!(
+                        ".layout-drawer-stage {{ transform: translateX(-{}px); opacity: 1.0; }}
+                         .layout-drawer-stage.open {{ transform: translateX(0px); opacity: 1.0; }}",
+                        (max_x + 24).max(200)
+                    ),
+                    layout::SlideDir::Right => format!(
+                        ".layout-drawer-stage {{ transform: translateX({}px); opacity: 1.0; }}
+                         .layout-drawer-stage.open {{ transform: translateX(0px); opacity: 1.0; }}",
+                        (mon_w - min_x + 24).max(200)
+                    ),
+                    layout::SlideDir::Top => format!(
+                        ".layout-drawer-stage {{ transform: translateY(-{}px); opacity: 1.0; }}
+                         .layout-drawer-stage.open {{ transform: translateY(0px); opacity: 1.0; }}",
+                        (max_y + 24).max(200)
+                    ),
+                    layout::SlideDir::Bottom => format!(
+                        ".layout-drawer-stage {{ transform: translateY({}px); opacity: 1.0; }}
+                         .layout-drawer-stage.open {{ transform: translateY(0px); opacity: 1.0; }}",
+                        (mon_h - min_y + 24).max(200)
+                    ),
+                    layout::SlideDir::Fade => {
+                        ".layout-drawer-stage { transform: translateY(-18px) scale(0.97); opacity: 0.0; }
+                         .layout-drawer-stage.open { transform: translateY(0px) scale(1.0); opacity: 1.0; }"
+                            .to_string()
+                    }
+                    layout::SlideDir::None => {
+                        ".layout-drawer-stage { transform: none; opacity: 0.0; transition: none; }
+                         .layout-drawer-stage.open { transform: none; opacity: 1.0; transition: none; }"
+                            .to_string()
+                    }
+                };
+                dyn_prov_l.load_from_data(&stage_css);
+
+                if open_l.get() {
+                    dstage_anim_l.add_css_class("open");
+                } else {
+                    dstage_anim_l.remove_css_class("open");
+                }
+                if win_l.child().as_ref() != Some(cust_root_l.upcast_ref()) {
+                    win_l.set_child(Some(&cust_root_l));
                 }
             }
 
-            // 2. Trigger vertical alignment
-            let valign = match lay.trigger_align.as_str() {
-                "top" => gtk4::Align::Start,
-                "bottom" => gtk4::Align::End,
-                _ => gtk4::Align::Center,
-            };
-            tw_l.set_valign(valign);
-            tw_l.set_margin_top(if lay.trigger_align == "top" { 16 } else { 0 });
-            tw_l.set_margin_bottom(if lay.trigger_align == "bottom" { 16 } else { 0 });
-
-            // 3. Responsive Panel & Detail Widths
-            sbc_l.set_min_content_width(metrics.sidebar_w);
-            sbc_l.set_max_content_width(metrics.sidebar_w);
-            sbc_l.set_width_request(metrics.sidebar_w);
-            db_l.set_width_request(metrics.panel_w);
-            mc_l.set_width_request(metrics.panel_w - 2);
-            sc_l.set_min_content_width(metrics.stack_w);
-            sc_l.set_max_content_width(metrics.stack_w);
-            sc_l.set_width_request(metrics.stack_w);
-            stk_l.set_size_request(metrics.stack_w, -1);
-            for h in handles_l.borrow().values() {
-                if let Some(ref dp) = h.detail_pane {
-                    dp.set_width_request(metrics.detail_w);
-                }
-            }
-            win_l.set_size_request(metrics.win_w, -1);
-
-            // 4. Chrome toggles & Vim mode indicator
-            ws_w.set_visible(lay.chrome.show_top_bar);
-            tr_w.set_visible(lay.chrome.show_tray);
-            st_w.set_visible(lay.chrome.show_status_strip);
-            sr_w.set_visible(lay.chrome.show_session_row);
-            pr_w.set_visible(lay.chrome.show_power_row);
-            we_w.set_visible(lay.chrome.show_weather);
-            cl_w.set_visible(lay.chrome.show_clock);
-            rl_w.set_visible(lay.chrome.show_reload_btn);
-            vim_sync_indicator(&win_l, &vb_w, &db_l);
-
-            // 5. Monitor pinning & hitbox refresh
+            ACTIVE_RESOLVED_LAYOUT.with(|slot| *slot.borrow_mut() = Some(resolved));
+            vim_sync_indicator(&win_l, &vb_w, &db_l, &dstage_anim_l);
             move_to_monitor(&win_l, None);
             update_input_region(&win_l, open_l.get(), db_l.width());
             geom_l();
+            IN_LAYOUT_REBUILD.with(|c| c.set(false));
         })
     };
     LAYOUT_REBUILD_GLOBAL.with(|slot| *slot.borrow_mut() = Some(apply_layout_and_chrome.clone()));
@@ -3218,10 +4101,26 @@ fn build_ui(
     {
         let vb_f = vim_mode_badge.clone();
         let db_f = dash_box.clone();
+        let ds_f = drawer_stage_anim.clone();
         window.connect_focus_widget_notify(move |win| {
-            vim_sync_indicator(win, &vb_f, &db_f);
+            vim_sync_indicator(win, &vb_f, &db_f, &ds_f);
         });
     }
+
+    let pointer_hits_trigger = |x: f64, y: f64| -> bool {
+        ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+            let borrow = slot.borrow();
+            let Some(res) = borrow.as_ref() else {
+                return true;
+            };
+            if res.is_classic_sidebar {
+                return true;
+            }
+            trigger_rect_for_layout(res)
+                .map(|r| r.contains(x, y))
+                .unwrap_or(false)
+        })
+    };
 
     let win_motion = EventControllerMotion::new();
     let btn_motion = trigger_btn.clone();
@@ -3229,8 +4128,8 @@ fn build_ui(
     let open_motion = is_open.clone();
     let closing_motion = is_closing.clone();
 
-    win_motion.connect_enter(move |_, _, _| {
-        if !open_motion.get() && !closing_motion.get() {
+    win_motion.connect_enter(move |_, x, y| {
+        if !open_motion.get() && !closing_motion.get() && pointer_hits_trigger(x, y) {
             hovered_motion.set(true);
             btn_motion.add_css_class("peeking");
             if config::get().layout.trigger_hover_open {
@@ -3238,6 +4137,30 @@ fn build_ui(
             }
         }
     });
+
+    {
+        let btn_m = trigger_btn.clone();
+        let hov_m = is_hovered.clone();
+        let open_m = is_open.clone();
+        let closing_m = is_closing.clone();
+        win_motion.connect_motion(move |_, x, y| {
+            if open_m.get() || closing_m.get() {
+                return;
+            }
+            if pointer_hits_trigger(x, y) {
+                if !hov_m.get() {
+                    hov_m.set(true);
+                    btn_m.add_css_class("peeking");
+                    if config::get().layout.trigger_hover_open {
+                        btn_m.emit_clicked();
+                    }
+                }
+            } else if hov_m.get() {
+                hov_m.set(false);
+                btn_m.remove_css_class("peeking");
+            }
+        });
+    }
 
     let btn_leave = trigger_btn.clone();
     let hovered_leave = is_hovered.clone();
@@ -3259,7 +4182,26 @@ fn build_ui(
     let open_win_click = is_open.clone();
     let dash_box_click = dash_box.clone();
     let win_for_click = window.clone();
-    win_click.connect_pressed(move |_, _, x, _| {
+    win_click.connect_pressed(move |_, _, x, y| {
+        let is_custom = ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|r| !r.is_classic_sidebar)
+                .unwrap_or(false)
+        });
+        if is_custom {
+            let hit_trig = ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(trigger_rect_for_layout)
+                    .map(|r| r.contains(x, y))
+                    .unwrap_or(false)
+            });
+            if hit_trig {
+                btn_win_click.emit_clicked();
+            }
+            return;
+        }
         if !open_win_click.get() {
             btn_win_click.emit_clicked();
         } else {
@@ -3284,12 +4226,14 @@ fn build_ui(
     window.add_controller(win_click);
 
     let drawer_clone = drawer_container.clone();
+    let dstage_toggle = drawer_stage.clone();
+    let dstage_anim_toggle = drawer_stage_anim.clone();
     let handles_toggle = loaded_handles.clone();
     let media_for_toggle = media_handle.clone();
     let stickies_for_toggle = stickies_handle.clone();
     let module_events_for_toggle = module_events.clone();
     let stack_for_open = stack.clone();
-    let sidebar_for_open = sidebar_clamp.clone();
+    let sidebar_for_open = sidebar_nav_scroll.clone();
     let window_clone = window.clone();
     let hovered_click = is_hovered.clone();
     let open_click = is_open.clone();
@@ -3318,12 +4262,13 @@ fn build_ui(
                 }
             }
 
-            // Keep `.dash-hibernated` ON during the slide transition! Because all child CSS
-            // animations & transitions inside `dash_box` stay frozen while `.drawer-container`
-            // animates `translateX`, GTK4 reuses `dash_box`'s cached `GskRenderNode` in O(1)
-            // on every frame of the slide instead of re-shading gradients & blurring shadows!
+            // Keep `.dash-hibernated` ON during the slide transition so GTK4 reuses
+            // the stage's cached `GskRenderNode` in O(1) on every frame of the slide!
             if !dash_box_btn.has_css_class("dash-hibernated") {
                 dash_box_btn.add_css_class("dash-hibernated");
+            }
+            if !dstage_toggle.has_css_class("dash-hibernated") {
+                dstage_toggle.add_css_class("dash-hibernated");
             }
 
             // Use Exclusive keyboard interactivity while open so pressing SUPER immediately
@@ -3353,25 +4298,30 @@ fn build_ui(
 
             btn.add_css_class("riding");
             drawer_clone.add_css_class("open");
+            dstage_anim_toggle.add_css_class("open");
 
             let open_ms = config::get().layout.anim_duration_ms.max(16);
             let gen_chk = slide_gen.clone();
             let open_chk = open_click.clone();
             let db_open_done = dash_box_btn.clone();
+            let ds_open_done = dstage_toggle.clone();
             let sb_settle = sidebar_col_btn.clone();
             let ws_settle = ws_widget_btn.clone();
             glib::timeout_add_local_once(Duration::from_millis(open_ms), move || {
                 if gen_chk.get() == cur_gen && open_chk.get() {
                     // Unfreeze interactive hover/active animations now that the slide has landed!
                     db_open_done.remove_css_class("dash-hibernated");
+                    ds_open_done.remove_css_class("dash-hibernated");
                     // Settle persistent chrome once after first open so future drawer toggles
                     // never re-trigger 1-shot mount @keyframes (`hud-lock-in` / `cyber-unfold`).
                     if !sb_settle.has_css_class("lily-settled") {
                         let sb_s = sb_settle.clone();
                         let ws_s = ws_settle.clone();
+                        let ds_s = ds_open_done.clone();
                         glib::timeout_add_local_once(Duration::from_millis(360), move || {
                             sb_s.add_css_class("lily-settled");
                             ws_s.add_css_class("lily-settled");
+                            ds_s.add_css_class("lily-settled");
                         });
                     }
                 }
@@ -3393,6 +4343,7 @@ fn build_ui(
             // Freeze child animations & transitions BEFORE Frame 1 of the close slide so GTK4
             // slides the retained `GskRenderNode` in O(1) without ticking blurred box-shadows!
             dash_box_btn.add_css_class("dash-hibernated");
+            dstage_toggle.add_css_class("dash-hibernated");
 
             // Cleanly dismiss every open Popover (right-click menus, Entry context menus, etc.)
             // BEFORE shrinking the layer-shell input region so GTK4 never keeps an orphaned
@@ -3401,7 +4352,7 @@ fn build_ui(
 
             for h in handles_toggle.borrow().values() {
                 if let Some(ref dp) = h.detail_pane {
-                    if dp.is_visible() {
+                    if dp.get_visible() {
                         dp.set_visible(false);
                     }
                 }
@@ -3411,6 +4362,7 @@ fn build_ui(
             }
             window_clone.set_keyboard_mode(KeyboardMode::None);
             drawer_clone.remove_css_class("open");
+            dstage_anim_toggle.remove_css_class("open");
             btn.remove_css_class("peeking");
 
             let btn_after = btn.clone();
@@ -3438,7 +4390,7 @@ fn build_ui(
     let open_esc = is_open.clone();
     let stack_kbd = stack.clone();
     let win_kbd = window.clone();
-    let sb_kbd = sidebar_clamp.clone();
+    let sb_kbd = sidebar_nav_scroll.clone();
     let handles_kbd = loaded_handles.clone();
     let pending_chord: Rc<RefCell<Option<(char, std::time::Instant)>>> =
         Rc::new(RefCell::new(None));
@@ -3535,14 +4487,27 @@ fn build_ui(
             Rc::new(RefCell::new(None));
         let hover_motion = EventControllerMotion::new();
         {
+            let win_m = window.clone();
             let db_m = dash_box.clone();
+            let ds_m = drawer_stage.clone();
             let open_m = is_open.clone();
             let lh_m = last_hovered.clone();
             hover_motion.connect_motion(move |_, x, y| {
-                if !open_m.get() || db_m.has_css_class("dash-hibernated") {
+                let is_custom = ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .map(|r| !r.is_classic_sidebar)
+                        .unwrap_or(false)
+                });
+                let hibernated = if is_custom {
+                    ds_m.has_css_class("dash-hibernated")
+                } else {
+                    db_m.has_css_class("dash-hibernated")
+                };
+                if !open_m.get() || hibernated {
                     return;
                 }
-                let hit = find_interactive_widget(db_m.upcast_ref(), x, y);
+                let hit = find_interactive_widget(win_m.upcast_ref(), x, y);
                 let mut slot = lh_m.borrow_mut();
                 match hit {
                     Some(w) => {
@@ -3568,22 +4533,22 @@ fn build_ui(
                 *lh_l.borrow_mut() = None;
             });
         }
-        dash_box.add_controller(hover_motion);
+        window.add_controller(hover_motion);
 
         let click_snd = GestureClick::builder()
             .button(1)
             .propagation_phase(gtk4::PropagationPhase::Capture)
             .build();
-        let db_c = dash_box.clone();
+        let win_c = window.clone();
         let open_c = is_open.clone();
         click_snd.connect_pressed(move |_, _, x, y| {
             if !open_c.get() {
                 return;
             }
-            let Some(w) = find_interactive_widget(db_c.upcast_ref(), x, y) else {
+            let Some(w) = find_interactive_widget(win_c.upcast_ref(), x, y) else {
                 return;
             };
-            if w.has_css_class("sidebar-nav-btn") {
+            if w.has_css_class("sidebar-nav-btn") || w.has_css_class("trigger-btn") {
                 return;
             }
             if w.has_css_class("plan-delete-menu-btn")
@@ -3595,7 +4560,7 @@ fn build_ui(
                 sounds::play(sounds::SoundEvent::ButtonClick);
             }
         });
-        dash_box.add_controller(click_snd);
+        window.add_controller(click_snd);
     }
 
     drawer_container.append(&dash_box);
@@ -3762,12 +4727,17 @@ thread_local! {
     static VIM_PREV_INSERT_MODE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-fn vim_sync_indicator(win: &ApplicationWindow, badge: &Label, dash_box: &Box) {
+fn vim_sync_indicator(
+    win: &ApplicationWindow,
+    badge: &Label,
+    dash_box: &Box,
+    drawer_stage_anim: &Box,
+) {
     let vcfg = config::get().bindings.vim;
     if vcfg.enabled {
-        dash_box.add_css_class("vim-enabled");
+        win.add_css_class("vim-enabled");
     } else {
-        dash_box.remove_css_class("vim-enabled");
+        win.remove_css_class("vim-enabled");
     }
     badge.set_visible(vcfg.enabled && vcfg.show_mode_badge);
     if vcfg.enabled {
@@ -3785,7 +4755,8 @@ fn vim_sync_indicator(win: &ApplicationWindow, badge: &Label, dash_box: &Box) {
         let drawer_open = dash_box
             .parent()
             .map(|p| p.has_css_class("open"))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || drawer_stage_anim.has_css_class("open");
         VIM_PREV_INSERT_MODE.with(|slot| {
             if let Some(prev) = slot.get() {
                 if prev != is_ins && drawer_open {
@@ -3901,20 +4872,37 @@ fn vim_scroll_into_view(target: &gtk4::Widget) {
     let mut cur = target.parent();
     while let Some(p) = cur {
         if let Some(sw) = p.downcast_ref::<gtk4::ScrolledWindow>() {
-            if sw.vscrollbar_policy() != gtk4::PolicyType::Never {
+            let v_on = sw.vscrollbar_policy() != gtk4::PolicyType::Never;
+            let h_on = sw.hscrollbar_policy() != gtk4::PolicyType::Never;
+            if v_on || h_on {
                 if let Some(content) = sw.child() {
                     if let Some(bounds) = target.compute_bounds(&content) {
-                        let vadj = sw.vadjustment();
-                        let page = vadj.page_size();
-                        let cur_v = vadj.value();
-                        let top = bounds.y() as f64;
-                        let bot = (bounds.y() + bounds.height()) as f64;
                         let pad = 12.0;
-                        if top - pad < cur_v {
-                            vadj.set_value((top - pad).max(vadj.lower()));
-                        } else if bot + pad > cur_v + page && page > 0.0 {
-                            let max_v = (vadj.upper() - page).max(vadj.lower());
-                            vadj.set_value((bot + pad - page).min(max_v));
+                        if v_on {
+                            let vadj = sw.vadjustment();
+                            let page = vadj.page_size();
+                            let cur_v = vadj.value();
+                            let top = bounds.y() as f64;
+                            let bot = (bounds.y() + bounds.height()) as f64;
+                            if top - pad < cur_v {
+                                vadj.set_value((top - pad).max(vadj.lower()));
+                            } else if bot + pad > cur_v + page && page > 0.0 {
+                                let max_v = (vadj.upper() - page).max(vadj.lower());
+                                vadj.set_value((bot + pad - page).min(max_v));
+                            }
+                        }
+                        if h_on {
+                            let hadj = sw.hadjustment();
+                            let page = hadj.page_size();
+                            let cur_h = hadj.value();
+                            let left = bounds.x() as f64;
+                            let right = (bounds.x() + bounds.width()) as f64;
+                            if left - pad < cur_h {
+                                hadj.set_value((left - pad).max(hadj.lower()));
+                            } else if right + pad > cur_h + page && page > 0.0 {
+                                let max_h = (hadj.upper() - page).max(hadj.lower());
+                                hadj.set_value((right + pad - page).min(max_h));
+                            }
                         }
                     }
                 }
@@ -4063,6 +5051,9 @@ fn vim_move_in_pane(
         }
         VimMove::Down(step) => {
             if let Some((ri, _, cx)) = pos {
+                if step == 1 && ri + 1 >= rows.len() {
+                    return false;
+                }
                 let next_ri = (ri + step).min(rows.len() - 1);
                 vim_focus_widget(&pick_closest_x(&rows[next_ri], cx));
             } else {
@@ -4072,6 +5063,9 @@ fn vim_move_in_pane(
         }
         VimMove::Up(step) => {
             if let Some((ri, _, cx)) = pos {
+                if step == 1 && ri == 0 {
+                    return false;
+                }
                 let prev_ri = ri.saturating_sub(step);
                 vim_focus_widget(&pick_closest_x(&rows[prev_ri], cx));
             } else if let Some(last_row) = rows.last() {
@@ -4354,7 +5348,82 @@ fn vim_handle_key_press(
         return false;
     }
 
-    // --- C. DETERMINE ORDERED PANES (Visual Left -> Right) ---
+    // --- C. DETERMINE ORDERED PANES & 2D GEOMETRY ---
+    #[derive(Clone, Copy)]
+    enum VimPaneDir {
+        Left,
+        Right,
+        Up,
+        Down,
+    }
+
+    fn vim_find_neighbor_pane(
+        cur_idx: usize,
+        dir: VimPaneDir,
+        panes: &[(gtk4::Widget, layout::ResolvedRect)],
+    ) -> Option<usize> {
+        let cur = panes.get(cur_idx)?.1;
+        let cur_cx = cur.x as f64 + cur.w as f64 * 0.5;
+        let cur_cy = cur.y as f64 + cur.h as f64 * 0.5;
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, (_, r)) in panes.iter().enumerate() {
+            if idx == cur_idx {
+                continue;
+            }
+            let cx = r.x as f64 + r.w as f64 * 0.5;
+            let cy = r.y as f64 + r.h as f64 * 0.5;
+            let (in_half_plane, primary_gap, ortho_dist) = match dir {
+                VimPaneDir::Left => (
+                    cx < cur_cx - 4.0,
+                    (cur.x - (r.x + r.w)).max(0) as f64 + (cur_cx - cx) * 0.01,
+                    (cy - cur_cy).abs(),
+                ),
+                VimPaneDir::Right => (
+                    cx > cur_cx + 4.0,
+                    (r.x - (cur.x + cur.w)).max(0) as f64 + (cx - cur_cx) * 0.01,
+                    (cy - cur_cy).abs(),
+                ),
+                VimPaneDir::Up => (
+                    cy < cur_cy - 4.0,
+                    (cur.y - (r.y + r.h)).max(0) as f64 + (cur_cy - cy) * 0.01,
+                    (cx - cur_cx).abs(),
+                ),
+                VimPaneDir::Down => (
+                    cy > cur_cy + 4.0,
+                    (r.y - (cur.y + cur.h)).max(0) as f64 + (cy - cur_cy) * 0.01,
+                    (cx - cur_cx).abs(),
+                ),
+            };
+            if !in_half_plane {
+                continue;
+            }
+            let score = primary_gap + 2.5 * ortho_dist;
+            if best.map(|(_, bs)| score < bs).unwrap_or(true) {
+                best = Some((idx, score));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    let pane_rect = |w: &gtk4::Widget, fallback_x: i32, fallback_w: i32| -> layout::ResolvedRect {
+        if let Some(b) = w.compute_bounds(win) {
+            if b.width() > 1.0 && b.height() > 1.0 {
+                return layout::ResolvedRect {
+                    x: b.x().round() as i32,
+                    y: b.y().round() as i32,
+                    w: b.width().round() as i32,
+                    h: b.height().round() as i32,
+                };
+            }
+        }
+        layout::ResolvedRect {
+            x: fallback_x,
+            y: 0,
+            w: fallback_w,
+            h: 600,
+        }
+    };
+
     let active_tab_id = stack.visible_child_name();
     let detail_pane: Option<gtk4::Widget> = active_tab_id.as_deref().and_then(|id| {
         handles
@@ -4365,36 +5434,40 @@ fn vim_handle_key_press(
     });
     let tab_pane: Option<gtk4::Widget> = stack.visible_child();
 
-    let mut panes: Vec<gtk4::Widget> = Vec::with_capacity(3);
+    let mut pane_rects: Vec<(gtk4::Widget, layout::ResolvedRect)> = Vec::with_capacity(3);
     let is_right_layout = config::get().layout.side == "right";
     if is_right_layout {
         if let Some(ref dp) = detail_pane {
-            panes.push(dp.clone());
+            pane_rects.push((dp.clone(), pane_rect(dp, 0, 380)));
         }
         if let Some(ref tp) = tab_pane {
-            panes.push(tp.clone());
+            pane_rects.push((tp.clone(), pane_rect(tp, 380, 280)));
         }
-        panes.push(sidebar.clone());
+        pane_rects.push((sidebar.clone(), pane_rect(sidebar, 660, 126)));
     } else {
-        panes.push(sidebar.clone());
+        pane_rects.push((sidebar.clone(), pane_rect(sidebar, 0, 126)));
         if let Some(ref tp) = tab_pane {
-            panes.push(tp.clone());
+            pane_rects.push((tp.clone(), pane_rect(tp, 126, 280)));
         }
         if let Some(ref dp) = detail_pane {
-            panes.push(dp.clone());
+            pane_rects.push((dp.clone(), pane_rect(dp, 406, 380)));
         }
     }
 
     let cur_pane_idx: usize = focused
         .as_ref()
-        .and_then(|fw| panes.iter().position(|p| fw.is_ancestor(p) || fw == p))
+        .and_then(|fw| {
+            pane_rects
+                .iter()
+                .position(|(p, _)| fw.is_ancestor(p) || fw == p)
+        })
         .or_else(|| {
             tab_pane
                 .as_ref()
-                .and_then(|tp| panes.iter().position(|p| p == tp))
+                .and_then(|tp| pane_rects.iter().position(|(p, _)| p == tp))
         })
         .unwrap_or(0);
-    let active_pane = &panes[cur_pane_idx];
+    let active_pane = &pane_rects[cur_pane_idx].0;
 
     // --- D. NORMAL MODE: ESC & CTRL SHORTCUTS ---
     if is_esc {
@@ -4519,7 +5592,7 @@ fn vim_handle_key_press(
     };
 
     let jump_pane = |target_idx: usize| -> bool {
-        if let Some(target_pane) = panes.get(target_idx) {
+        if let Some((target_pane, _)) = pane_rects.get(target_idx) {
             let mut btns = Vec::new();
             vim_collect_buttons(target_pane, false, &mut btns);
             if target_pane == sidebar {
@@ -4538,14 +5611,38 @@ fn vim_handle_key_press(
         false
     };
 
+    let tab_list_horiz = TAB_LIST_HORIZONTAL.with(|c| c.get());
+
     match action {
-        "down" => vim_move_in_pane(active_pane, false, focused.as_ref(), VimMove::Down(1)),
-        "up" => vim_move_in_pane(active_pane, false, focused.as_ref(), VimMove::Up(1)),
+        "down" => {
+            if vim_move_in_pane(active_pane, false, focused.as_ref(), VimMove::Down(1)) {
+                true
+            } else if let Some(n_idx) =
+                vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Down, &pane_rects)
+            {
+                jump_pane(n_idx)
+            } else {
+                true
+            }
+        }
+        "up" => {
+            if vim_move_in_pane(active_pane, false, focused.as_ref(), VimMove::Up(1)) {
+                true
+            } else if let Some(n_idx) =
+                vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Up, &pane_rects)
+            {
+                jump_pane(n_idx)
+            } else {
+                true
+            }
+        }
         "left" => {
             if vim_move_in_pane(active_pane, false, focused.as_ref(), VimMove::Left) {
                 true
-            } else if cur_pane_idx > 0 {
-                jump_pane(cur_pane_idx - 1)
+            } else if let Some(n_idx) =
+                vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Left, &pane_rects)
+            {
+                jump_pane(n_idx)
             } else {
                 true
             }
@@ -4553,33 +5650,75 @@ fn vim_handle_key_press(
         "right" => {
             if vim_move_in_pane(active_pane, false, focused.as_ref(), VimMove::Right) {
                 true
-            } else if cur_pane_idx + 1 < panes.len() {
-                jump_pane(cur_pane_idx + 1)
+            } else if let Some(n_idx) =
+                vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Right, &pane_rects)
+            {
+                jump_pane(n_idx)
             } else {
                 true
             }
         }
         "pane_left" => {
-            if cur_pane_idx > 0 {
-                jump_pane(cur_pane_idx - 1)
+            if let Some(n_idx) =
+                vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Left, &pane_rects)
+            {
+                jump_pane(n_idx)
+            } else if tab_list_horiz {
+                vim_cycle_tab(stack, -1);
+                true
             } else {
                 true
             }
         }
         "pane_right" => {
-            if cur_pane_idx + 1 < panes.len() {
-                jump_pane(cur_pane_idx + 1)
+            if let Some(n_idx) =
+                vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Right, &pane_rects)
+            {
+                jump_pane(n_idx)
+            } else if tab_list_horiz {
+                vim_cycle_tab(stack, 1);
+                true
             } else {
                 true
             }
         }
         "next_tab" => {
-            vim_cycle_tab(stack, 1);
-            true
+            if let Some(n_idx) =
+                vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Down, &pane_rects)
+            {
+                jump_pane(n_idx)
+            } else if tab_list_horiz {
+                if let Some(n_idx) =
+                    vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Up, &pane_rects)
+                {
+                    jump_pane(n_idx)
+                } else {
+                    vim_cycle_tab(stack, 1);
+                    true
+                }
+            } else {
+                vim_cycle_tab(stack, 1);
+                true
+            }
         }
         "prev_tab" => {
-            vim_cycle_tab(stack, -1);
-            true
+            if let Some(n_idx) =
+                vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Up, &pane_rects)
+            {
+                jump_pane(n_idx)
+            } else if tab_list_horiz {
+                if let Some(n_idx) =
+                    vim_find_neighbor_pane(cur_pane_idx, VimPaneDir::Down, &pane_rects)
+                {
+                    jump_pane(n_idx)
+                } else {
+                    vim_cycle_tab(stack, -1);
+                    true
+                }
+            } else {
+                vim_cycle_tab(stack, -1);
+                true
+            }
         }
         "top" => vim_move_in_pane(active_pane, false, focused.as_ref(), VimMove::Top),
         "bottom" => vim_move_in_pane(active_pane, false, focused.as_ref(), VimMove::Bottom),
