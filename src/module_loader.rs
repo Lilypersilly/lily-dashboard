@@ -41,7 +41,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "clipboard.rs",
-        "57d2f7c3003f20488a0099dd0dd86c9c01f7393071ef8739fc9cf860c9b9eb9b",
+        "c99d7bd70283c989a34720db2a3127b7829433eff347e58b5ee6a13247576428",
     ),
     (
         "drive.rs",
@@ -61,7 +61,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "music.rs",
-        "194270ee255424857a8af21c139268574c048165cbb49d50489adb26f6aeee53",
+        "2ec7664f8085a06a7bfb7e8abac0d89d38ed8df30ab77b0c8610128cb2c1e6a1",
     ),
     (
         "passwords.rs",
@@ -81,7 +81,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "system/mod.rs",
-        "7308db4898718865cf708b82d6e5da3a54b241adfb74e5d3842dc0d811a23ff1",
+        "aaa45dff90c9d58192365aeafe52f70da1f0a487f6855a8233198c2ecbe20c40",
     ),
     (
         "tasks.rs",

@@ -29,8 +29,10 @@ use std::sync::{
 use std::time::Duration;
 
 const MAX_TEXT_HISTORY: usize = 200;
-const MAX_IMAGE_HISTORY: usize = 20;
-const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024; // 15 MB cap per image
+const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MB cap per text entry
+const MAX_IMAGE_HISTORY: usize = 16;
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024; // 10 MB cap per single image
+const MAX_TOTAL_IMAGE_BYTES: usize = 48 * 1024 * 1024; // 48 MB total unpinned image cap
 
 #[derive(Clone)]
 enum ClipPayload {
@@ -203,10 +205,14 @@ impl ClipboardStore {
         st
     }
 
-    fn push_payload(&mut self, payload: ClipPayload) -> bool {
+    fn push_payload(&mut self, payload: ClipPayload) -> (bool, bool) {
         match &payload {
-            ClipPayload::Text(t) if t.trim().is_empty() => return false,
-            ClipPayload::ImagePng(b) if b.is_empty() || b.len() > MAX_IMAGE_BYTES => return false,
+            ClipPayload::Text(t) if t.trim().is_empty() || t.len() > MAX_TEXT_BYTES => {
+                return (false, false)
+            }
+            ClipPayload::ImagePng(b) if b.is_empty() || b.len() > MAX_IMAGE_BYTES => {
+                return (false, false)
+            }
             _ => {}
         }
 
@@ -214,7 +220,7 @@ impl ClipboardStore {
         let mut was_pinned = false;
         if let Some(pos) = self.items.iter().position(|it| it.same_payload(&payload)) {
             if pos == 0 {
-                return false; // Already the most recent entry
+                return (false, false); // Already the most recent entry
             }
             if let Some(existing) = self.items.remove(pos) {
                 was_pinned = existing.pinned;
@@ -229,26 +235,31 @@ impl ClipboardStore {
             pinned: was_pinned,
         });
 
+        let before_len = self.items.len();
         // Evict oldest unpinned entries beyond RAM caps
         let mut unpinned_text = 0usize;
         let mut unpinned_img = 0usize;
+        let mut unpinned_img_bytes = 0usize;
         self.items.retain(|it| {
             if it.pinned {
                 return true;
             }
-            match it.payload {
+            match &it.payload {
                 ClipPayload::Text(_) => {
                     unpinned_text += 1;
                     unpinned_text <= MAX_TEXT_HISTORY
                 }
-                ClipPayload::ImagePng(_) => {
+                ClipPayload::ImagePng(bytes) => {
                     unpinned_img += 1;
+                    unpinned_img_bytes = unpinned_img_bytes.saturating_add(bytes.len());
                     unpinned_img <= MAX_IMAGE_HISTORY
+                        && unpinned_img_bytes <= MAX_TOTAL_IMAGE_BYTES
                 }
             }
         });
+        let evicted = self.items.len() < before_len;
 
-        true
+        (true, evicted)
     }
 }
 
@@ -349,10 +360,17 @@ fn spawn_wl_paste_watcher(mime_type: &'static str, is_image: bool) {
                     Err(e) => String::from_utf8_lossy(e.as_bytes()).to_string().into(),
                 }
             };
-            if let Ok(mut st) = store().lock() {
-                if st.push_payload(payload) {
+            let evicted = if let Ok(mut st) = store().lock() {
+                let (changed, evicted) = st.push_payload(payload);
+                if changed {
                     bump_version();
                 }
+                evicted
+            } else {
+                false
+            };
+            if evicted {
+                crate::module_api::trim_heap_memory();
             }
         }
     });
@@ -669,6 +687,14 @@ fn populate_clipboard_list(
 fn png_bytes_to_thumb(png_bytes: &[u8]) -> Option<gtk4::gdk::Texture> {
     use gtk4::gdk_pixbuf::{InterpType, PixbufLoader};
     let loader = PixbufLoader::new();
+    loader.connect_size_prepared(|l, w, h| {
+        if w > 0 && h > 0 {
+            let scale = 36.0 / (w.min(h) as f64);
+            let sw = ((w as f64 * scale).round() as i32).max(36);
+            let sh = ((h as f64 * scale).round() as i32).max(36);
+            l.set_size(sw, sh);
+        }
+    });
     loader.write(png_bytes).ok()?;
     loader.close().ok()?;
     let pixbuf = loader.pixbuf()?;
@@ -678,9 +704,22 @@ fn png_bytes_to_thumb(png_bytes: &[u8]) -> Option<gtk4::gdk::Texture> {
         return None;
     }
     let side = w.min(h);
-    let square = pixbuf.new_subpixbuf((w - side) / 2, (h - side) / 2, side, side);
-    let scaled = square.scale_simple(36, 36, InterpType::Bilinear)?;
-    Some(gtk4::gdk::Texture::for_pixbuf(&scaled))
+    let scaled_source = if side > 40 {
+        let scale = 36.0 / (side as f64);
+        let sw = ((w as f64 * scale).round() as i32).max(36);
+        let sh = ((h as f64 * scale).round() as i32).max(36);
+        pixbuf.scale_simple(sw, sh, InterpType::Bilinear)?
+    } else {
+        pixbuf
+    };
+    let sw = scaled_source.width();
+    let sh = scaled_source.height();
+    let crop_w = 36.min(sw);
+    let crop_h = 36.min(sh);
+    let ox = ((sw - crop_w) / 2).max(0);
+    let oy = ((sh - crop_h) / 2).max(0);
+    let square = scaled_source.new_subpixbuf(ox, oy, crop_w, crop_h);
+    Some(gtk4::gdk::Texture::for_pixbuf(&square))
 }
 
 fn build_clip_row(

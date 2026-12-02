@@ -19,3 +19,7 @@ hkdf = "0.12"
 notify = "6.1"
 souvlaki = { version = "0.7", default-features = false, features = ["use_zbus"] }
 # --- END MODULE DEPENDENCIES ---
+
+[profile.release]
+lto = "thin"
+strip = true

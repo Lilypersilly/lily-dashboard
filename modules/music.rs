@@ -872,9 +872,9 @@ fn process_thumb_job(job: ThumbJob) {
 fn enqueue_thumb_job(job: ThumbJob) {
     let pool = THUMB_POOL.get_or_init(|| {
         let shared = Arc::new((Mutex::new(VecDeque::<ThumbJob>::new()), Condvar::new()));
-        for _ in 0..THUMB_WORKER_COUNT {
+        for idx in 0..THUMB_WORKER_COUNT {
             let worker_shared = Arc::clone(&shared);
-            std::thread::spawn(move || loop {
+            let run = move || loop {
                 let next_job = {
                     let (lock, cvar) = &*worker_shared;
                     let mut q = lock.lock().unwrap();
@@ -884,7 +884,24 @@ fn enqueue_thumb_job(job: ThumbJob) {
                     q.pop_front().unwrap()
                 };
                 process_thumb_job(next_job);
-            });
+            };
+            let builder = std::thread::Builder::new()
+                .name(format!("music-thumb-{}", idx))
+                .stack_size(512 * 1024);
+            if builder.spawn(run).is_err() {
+                let worker_fallback = Arc::clone(&shared);
+                std::thread::spawn(move || loop {
+                    let next_job = {
+                        let (lock, cvar) = &*worker_fallback;
+                        let mut q = lock.lock().unwrap();
+                        while q.is_empty() {
+                            q = cvar.wait(q).unwrap();
+                        }
+                        q.pop_front().unwrap()
+                    };
+                    process_thumb_job(next_job);
+                });
+            }
         }
         shared
     });
@@ -898,19 +915,35 @@ fn enqueue_thumb_job(job: ThumbJob) {
 
 fn decode_and_crop_bytes(path: &std::path::Path) -> Option<(glib::Bytes, bool, usize)> {
     use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
-    let pixbuf = Pixbuf::from_file(path).ok()?;
-    let w = pixbuf.width();
-    let h = pixbuf.height();
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    let side = w.min(h);
-    let square = pixbuf.new_subpixbuf((w - side) / 2, (h - side) / 2, side, side);
-    let scaled = square.scale_simple(36, 36, InterpType::Bilinear)?;
+    let scaled = if let Some((_, w, h)) = Pixbuf::file_info(path) {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let scale = 36.0 / (w.min(h) as f64);
+        let sw = ((w as f64 * scale).round() as i32).max(36);
+        let sh = ((h as f64 * scale).round() as i32).max(36);
+        Pixbuf::from_file_at_scale(path, sw, sh, false).ok()?
+    } else {
+        let pix = Pixbuf::from_file_at_scale(path, 72, 72, true).ok()?;
+        let w = pix.width();
+        let h = pix.height();
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let scale = 36.0 / (w.min(h) as f64);
+        let sw = ((w as f64 * scale).round() as i32).max(36);
+        let sh = ((h as f64 * scale).round() as i32).max(36);
+        pix.scale_simple(sw, sh, InterpType::Bilinear)?
+    };
+    let crop_w = 36.min(scaled.width());
+    let crop_h = 36.min(scaled.height());
+    let ox = ((scaled.width() - crop_w) / 2).max(0);
+    let oy = ((scaled.height() - crop_h) / 2).max(0);
+    let cropped = scaled.new_subpixbuf(ox, oy, crop_w, crop_h);
     Some((
-        scaled.read_pixel_bytes(),
-        scaled.has_alpha(),
-        scaled.rowstride() as usize,
+        cropped.read_pixel_bytes(),
+        cropped.has_alpha(),
+        cropped.rowstride() as usize,
     ))
 }
 
@@ -2141,6 +2174,7 @@ pub fn build_music_ui() -> Box {
     np_header_row.append(&queue_view_btn);
 
     {
+        let root_weak = root.downgrade();
         let scroll_anim = title_marquee_scroll.clone();
         let dir = Rc::new(Cell::new(1.0_f64));
         let pause_ticks = Rc::new(Cell::new(30_u32));
@@ -2148,6 +2182,12 @@ pub fn build_music_ui() -> Box {
         let lbl_watch = now_playing_lbl.clone();
 
         glib::timeout_add_local(Duration::from_millis(50), move || {
+            if root_weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            if !scroll_anim.is_mapped() {
+                return glib::ControlFlow::Continue;
+            }
             let adj = scroll_anim.hadjustment();
             let cur_title = lbl_watch.text().to_string();
             if *last_seen_title.borrow() != cur_title {
@@ -2821,12 +2861,16 @@ pub fn build_music_ui() -> Box {
         let tws_timer = target_win_start.clone();
         let last_gen_timer = last_gen_seen.clone();
         let cascade_q_timer = scroll_cascade_queue.clone();
+        let root_weak = root.downgrade();
         let t_spacer_timer = top_spacer_ref.clone();
         let b_spacer_timer = bottom_spacer_ref.clone();
         let rows_timer = rendered_rows.clone();
         let total_cnt_timer = total_filtered_count.clone();
 
         glib::timeout_add_local(Duration::from_millis(10), move || {
+            if root_weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
             let next_scroll_card = cascade_q_timer.borrow_mut().pop_front();
             if let Some((orig_idx, track, prepend_top)) = next_scroll_card {
                 let is_search = view_title_pop.borrow().starts_with("SEARCH:");
@@ -3368,10 +3412,14 @@ pub fn build_music_ui() -> Box {
     let last_seek_poll = last_user_seek.clone();
     let open_pl_poll = open_playlist_or_album.clone();
     let queue_pl_poll = queue_playlist_cb.clone();
+    let root_weak = root.downgrade();
     let refresh_h_poll = refresh_home_ui.clone();
     let refresh_q_poll = refresh_queue_ui.clone();
 
     glib::timeout_add_local(Duration::from_millis(150), move || {
+        if root_weak.upgrade().is_none() {
+            return glib::ControlFlow::Break;
+        }
         {
             let autoplay_res = player_poll.borrow_mut().check_autoplay_next();
             match autoplay_res {

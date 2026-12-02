@@ -105,21 +105,33 @@ pub(super) fn fetch_wallpapers_snapshot() -> Vec<WallpaperEntry> {
 
 pub(super) fn decode_wallpaper_thumb(path: &str) -> Option<(glib::Bytes, bool, usize, i32, i32)> {
     use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
-    let pix = Pixbuf::from_file(path).ok()?;
-    let pw = pix.width();
-    let ph = pix.height();
-    if pw <= 0 || ph <= 0 {
-        return None;
-    }
     let target_w = 166;
     let target_h = 94;
-    let scale = (target_w as f64 / pw as f64).max(target_h as f64 / ph as f64);
-    let sw = ((pw as f64 * scale).round() as i32).max(target_w);
-    let sh = ((ph as f64 * scale).round() as i32).max(target_h);
-    let scaled = pix.scale_simple(sw, sh, InterpType::Bilinear)?;
-    let ox = ((sw - target_w) / 2).max(0);
-    let oy = ((sh - target_h) / 2).max(0);
-    let cropped = scaled.new_subpixbuf(ox, oy, target_w, target_h);
+    let scaled = if let Some((_, pw, ph)) = Pixbuf::file_info(path) {
+        if pw <= 0 || ph <= 0 {
+            return None;
+        }
+        let scale = (target_w as f64 / pw as f64).max(target_h as f64 / ph as f64);
+        let sw = ((pw as f64 * scale).round() as i32).max(target_w);
+        let sh = ((ph as f64 * scale).round() as i32).max(target_h);
+        Pixbuf::from_file_at_scale(path, sw, sh, false).ok()?
+    } else {
+        let pix = Pixbuf::from_file_at_scale(path, 332, 332, true).ok()?;
+        let pw = pix.width();
+        let ph = pix.height();
+        if pw <= 0 || ph <= 0 {
+            return None;
+        }
+        let scale = (target_w as f64 / pw as f64).max(target_h as f64 / ph as f64);
+        let sw = ((pw as f64 * scale).round() as i32).max(target_w);
+        let sh = ((ph as f64 * scale).round() as i32).max(target_h);
+        pix.scale_simple(sw, sh, InterpType::Bilinear)?
+    };
+    let crop_w = target_w.min(scaled.width());
+    let crop_h = target_h.min(scaled.height());
+    let ox = ((scaled.width() - crop_w) / 2).max(0);
+    let oy = ((scaled.height() - crop_h) / 2).max(0);
+    let cropped = scaled.new_subpixbuf(ox, oy, crop_w, crop_h);
     Some((
         cropped.read_pixel_bytes(),
         cropped.has_alpha(),
@@ -643,6 +655,7 @@ pub(super) fn render_wallpapers_page(
                     });
                 }
             }
+            crate::module_api::trim_heap_memory();
         });
     }
 }

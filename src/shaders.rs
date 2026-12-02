@@ -1481,7 +1481,7 @@ impl PostGlState {
                 }
             }
             if item.tex_id != 0 {
-                if self.free_out_textures.len() < 6 {
+                if self.free_out_textures.len() < 2 {
                     self.free_out_textures
                         .push((item.tex_id, item.width, item.height));
                 } else {
@@ -1489,6 +1489,28 @@ impl PostGlState {
                 }
             }
         }
+    }
+
+    fn trim_idle(&mut self) {
+        self.upload_buf = Vec::new();
+        if self.free_out_textures.is_empty()
+            && self
+                .retired_out_textures
+                .lock()
+                .map(|g| g.is_empty())
+                .unwrap_or(true)
+        {
+            return;
+        }
+        let prev_ctx = gdk::GLContext::current();
+        self.gl_ctx.make_current();
+        self.drain_retired();
+        for (tex, _, _) in self.free_out_textures.drain(..) {
+            if tex != 0 {
+                unsafe { (self.gl.delete_textures)(1, &tex) };
+            }
+        }
+        restore_gl_context(prev_ctx.as_ref());
     }
 
     fn destroy(&mut self) {
@@ -3372,6 +3394,9 @@ pub fn notify_drawer_closed_idle() {
             r.drawer_closing = false;
             r.drawer_progress = 0.0;
             r.event_pulse = 0.0;
+            if let Some(ref mut post_gl) = r.post_gl {
+                post_gl.trim_idle();
+            }
             ensure_tick_running_locked(&mut r);
             ensure_overlay_ticks_locked(&mut r);
         }

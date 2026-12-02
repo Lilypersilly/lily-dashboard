@@ -23,6 +23,10 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+pub(super) fn clear_sections_reg() {
+    SETTINGS_SECTIONS_REG.with(|reg| reg.borrow_mut().clear());
+}
+
 pub(super) fn collect_widget_keywords(w: &gtk4::Widget, out: &mut String) {
     if let Some(lbl) = w.downcast_ref::<Label>() {
         out.push(' ');

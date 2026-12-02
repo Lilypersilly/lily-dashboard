@@ -157,6 +157,64 @@ FEATURE 5: FULL-UI GLSL POST-PROCESSING & OVERLAY MODULE SHADER SHARING
     `post_error` diagnostics in `System -> Styling`, and updated the
     `system/mod.rs` SHA-256 hash in `OFFICIAL_MODULE_HASHES`.
 
+FEATURE 6: RAM FOOTPRINT & MEMORY LIFECYCLE OPTIMIZATIONS
+================================================================================
+
+- **glibc Allocator Tuning, Heap Trimming & Vulkan Probe Guard**
+  (`src/module_api.rs`, `src/main.rs`, `Cargo.toml`):
+  - Added `module_api::configure_allocator()` (`mallopt(M_ARENA_MAX, 2)` on
+    glibc) at startup and `module_api::trim_heap_memory()` (`malloc_trim(0)`) on
+    drawer close idle, stateless/killed tab teardown, `System` panel close,
+    wallpaper decode batches, and clipboard eviction.
+  - Automatically appends `vulkan` to `GDK_DISABLE` when `GSK_RENDERER` is not
+    `vulkan`, preventing GTK4 from probing Mesa/LLVM Vulkan ICDs alongside the
+    GL renderer.
+  - Added a 30-second closed-idle unload for `ModuleLifecycle::Stateless` tabs
+    (rebuilding cleanly via `build_tab_into_slot` on reopen) and
+    `[profile.release]` (`lto = "thin"`, `strip = true`) in `Cargo.toml`.
+
+- **Scaled Image Decoding, Bounded Caches, System Page Eviction & Leak Fixes**
+  (`modules/system/wallpapers.rs`, `modules/system/mod.rs`,
+  `modules/system/settings.rs`, `modules/music.rs`, `modules/clipboard.rs`,
+  `src/shaders.rs`, `src/module_loader.rs`):
+  - Switched wallpaper (`166x94`), music album art (`36x36`), and clipboard PNG
+    thumbnails to decode directly at target scale (`Pixbuf::file_info` +
+    `Pixbuf::from_file_at_scale` / `PixbufLoader::connect_size_prepared`)
+    instead of allocating full-resolution bitmaps, and set `512 KiB` thread
+    stacks on `music::THUMB_POOL`.
+  - Capped clipboard RAM history (`1 MB` per text entry, `16` images / `10 MB`
+    max each / `48 MB` total unpinned budget) and `wall_thumb_cache` (`48`
+    entries).
+  - Evicted inactive `System` detail pages on section switch, detail close, and
+    `on_hide` (clearing `SETTINGS_SECTIONS_REG` via `clear_sections_reg()`),
+    gated async page renders on the visible section, and downgraded widget
+    references in persistent timers in `modules/system/mod.rs` and
+    `modules/music.rs` so tab teardown frees memory cleanly.
+  - Capped `PostGlState::free_out_textures` to `2` and added
+    `PostGlState::trim_idle()` on `shaders::notify_drawer_closed_idle()` to
+    release CPU staging buffers and pooled idle textures when closed.
+  - Updated `OFFICIAL_MODULE_HASHES` in `src/module_loader.rs` for
+    `clipboard.rs`, `music.rs`, and `system/mod.rs`.
+
+FEATURE 7: REAL-TIME MORPHING RELOAD DASHBOARD PROGRESS BAR
+================================================================================
+
+- **In-Place Morphing Button & Streaming Cargo Progress** (`src/main.rs`):
+  - Upgraded `reload_btn` with an internal `gtk4::Overlay` +
+    `gtk4::ProgressBar` + ellipsized label (`.reload-morph-btn`, `.reloading`,
+    `.reload-done`, `.reload-failed`) that preserves `ShellSlots.reload_btn`
+    across Classic Sidebar, custom `.layout`s, and `@dash-kind: shell`
+    overrides while morphing cleanly into a full-width, theme-colored progress
+    bar during rebuilds (`0 Hz` when idle, smooth `40 ms` interpolation while
+    building).
+  - Streamed real-time build progress from `cargo build --release
+    --message-format=json-render-diagnostics` using concurrent `stdout` JSON
+    artifact/finish parsing and `stderr` phase/crate parsing (`Syncing`,
+    `Resolve`, `Fetch`, `Deps`, `<crate>`, `Compile`, `Link`,
+    `100% · Restart`), live elapsed-time tooltips, fast failure on Rust compile
+    errors (falling back to `--offline` only for non-compile failures), and
+    brief failure-state feedback linking `/tmp/lily-reload.log`.
+
 DOCUMENTATION
 ================================================================================
 

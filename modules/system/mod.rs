@@ -15,11 +15,13 @@ use gtk4::{
     ScrolledWindow, SelectionMode, Stack, StackTransitionType, Widget,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
+
+const MAX_WALL_THUMBS: usize = 48;
 
 pub(super) static LAST_PICKED_COLOR: Mutex<Option<(u8, u8, u8)>> = Mutex::new(None);
 
@@ -186,11 +188,16 @@ pub struct SystemUi {
     pub list_view: Box,
     pub detail_view: Box,
     open_default_cb: Rc<dyn Fn()>,
+    close_panel_cb: Rc<dyn Fn()>,
 }
 
 impl SystemUi {
     pub fn open_panel(&self) {
         (self.open_default_cb)();
+    }
+
+    pub fn close_panel(&self) {
+        (self.close_panel_cb)();
     }
 }
 
@@ -460,10 +467,12 @@ pub fn build_system_ui(
     detail_view.append(&detail_header);
 
     let detail_stack = Stack::new();
+    let evict_slot: Rc<RefCell<Option<Rc<dyn Fn(Option<&str>)>>>> = Rc::new(RefCell::new(None));
     for (button, module_id, builder) in module_settings_buttons {
         let detail_stack = detail_stack.clone();
         let detail_title = detail_title.clone();
         let detail_view = detail_view.clone();
+        let evict_s = evict_slot.clone();
         let ctx = ctx.clone();
         let title = crate::modules_gen::all_modules()
             .into_iter()
@@ -472,6 +481,10 @@ pub fn build_system_ui(
             .unwrap_or(module_id)
             .to_string();
         button.connect_clicked(move |_| {
+            let evict_cb = evict_s.borrow().clone();
+            if let Some(evict) = evict_cb {
+                evict(None);
+            }
             let name = format!("module-setting:{}", module_id);
             if detail_stack.child_by_name(&name).is_none() {
                 let widget = builder(&ctx);
@@ -945,8 +958,70 @@ pub fn build_system_ui(
         Rc::new(RefCell::new(None));
     let wall_thumb_cache: Rc<RefCell<HashMap<String, gtk4::gdk::Texture>>> =
         Rc::new(RefCell::new(HashMap::new()));
+    let wall_thumb_order: Rc<RefCell<VecDeque<String>>> = Rc::new(RefCell::new(VecDeque::new()));
     let wall_img_slots: Rc<RefCell<HashMap<String, Picture>>> =
         Rc::new(RefCell::new(HashMap::new()));
+
+    let evict_pages: Rc<dyn Fn(Option<&str>)> = {
+        let sb = sound_box.clone();
+        let nb = net_content_box.clone();
+        let bb = bt_content_box.clone();
+        let tb = theme_content_box.clone();
+        let stb = style_box.clone();
+        let wb = wall_content_box.clone();
+        let ws = wall_img_slots.clone();
+        let wc = wall_thumb_cache.clone();
+        let wo = wall_thumb_order.clone();
+        let db = disp_box.clone();
+        let kl = kbd_list_box.clone();
+        let kd = kbd_dash_box.clone();
+        let kv = kbd_vim_box.clone();
+        let kc = keybinds_cache.clone();
+        let ob = over_box.clone();
+        let os = last_overview_snap.clone();
+        let seb = sett_box.clone();
+        Rc::new(move |keep: Option<&str>| {
+            if keep != Some("sound") {
+                clear_box(&sb);
+            }
+            if keep != Some("network") {
+                clear_box(&nb);
+            }
+            if keep != Some("bluetooth") {
+                clear_box(&bb);
+            }
+            if keep != Some("themes") {
+                clear_box(&tb);
+            }
+            if keep != Some("styling") {
+                clear_box(&stb);
+            }
+            if keep != Some("wallpapers") {
+                clear_box(&wb);
+                ws.borrow_mut().clear();
+                wc.borrow_mut().clear();
+                wo.borrow_mut().clear();
+            }
+            if keep != Some("displays") {
+                clear_box(&db);
+            }
+            if keep != Some("keybinds") {
+                clear_box(&kl);
+                clear_box(&kd);
+                clear_box(&kv);
+                kc.borrow_mut().clear();
+            }
+            if keep != Some("overview") {
+                clear_box(&ob);
+                *os.borrow_mut() = None;
+            }
+            if keep != Some("settings") {
+                clear_box(&seb);
+                settings::clear_sections_reg();
+            }
+        })
+    };
+    *evict_slot.borrow_mut() = Some(evict_pages.clone());
 
     let cat_buttons = vec![
         ("sound", sound_cat_btn.clone()),
@@ -1052,8 +1127,10 @@ pub fn build_system_ui(
         let active_s = active_section.clone();
         let cats = cat_buttons.clone();
         let refresh = trigger_refresh.clone();
+        let evict = evict_pages.clone();
         Rc::new(move |sec: &str| {
             *active_s.borrow_mut() = sec.to_string();
+            evict(Some(sec));
             d_stack.set_visible_child_name(sec);
             d_title.set_label(match sec {
                 "sound" => "SOUND",
@@ -1169,8 +1246,11 @@ pub fn build_system_ui(
 
     {
         let detail_close = detail_view.clone();
+        let evict_c = evict_pages.clone();
         detail_close_btn.connect_clicked(move |_| {
             detail_close.set_visible(false);
+            evict_c(None);
+            crate::module_api::trim_heap_memory();
         });
     }
 
@@ -1194,10 +1274,14 @@ pub fn build_system_ui(
 
     // Live periodic refresh ONLY while the slide-out detail panel is visible on Overview
     {
+        let list_weak = list_view.downgrade();
         let detail_vis = detail_view.clone();
         let active_tick = active_section.clone();
         let refresh_tick = trigger_refresh.clone();
         glib::timeout_add_seconds_local(2, move || {
+            if list_weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
             if detail_vis.is_visible() {
                 let sec = active_tick.borrow().clone();
                 if sec == "overview" {
@@ -1209,6 +1293,10 @@ pub fn build_system_ui(
     }
 
     // Message receiver loop
+    let list_weak_rx = list_view.downgrade();
+    let detail_view_r = detail_view.clone();
+    let detail_stack_r = detail_stack.clone();
+    let evict_pages_r = evict_pages.clone();
     let sound_box_r = sound_box.clone();
     let net_box_r = net_content_box.clone();
     let net_status_r = net_status_lbl.clone();
@@ -1219,6 +1307,7 @@ pub fn build_system_ui(
     let wall_box_r = wall_content_box.clone();
     let wall_status_r = wall_status_lbl.clone();
     let wall_cache_r = wall_thumb_cache.clone();
+    let wall_order_r = wall_thumb_order.clone();
     let wall_slots_r = wall_img_slots.clone();
     let disp_box_r = disp_box.clone();
     let kbd_box_r = kbd_list_box.clone();
@@ -1236,6 +1325,15 @@ pub fn build_system_ui(
     let suspend_armed = Rc::new(Cell::new(false));
 
     glib::timeout_add_local(Duration::from_millis(100), move || {
+        if list_weak_rx.upgrade().is_none() {
+            SYSTEM_OPEN_SECTION_CB.with(|slot| *slot.borrow_mut() = None);
+            evict_pages_r(None);
+            return glib::ControlFlow::Break;
+        }
+        let is_section_open = |sec: &str| {
+            detail_view_r.is_visible()
+                && detail_stack_r.visible_child_name().as_deref() == Some(sec)
+        };
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 SystemMsg::Audio(snap) => {
@@ -1248,7 +1346,9 @@ pub fn build_system_ui(
                     } else {
                         quick_audio_r.set_label("Audio: No output device");
                     }
-                    audio::render_sound_page(&sound_box_r, &snap, &refresh_for_ui);
+                    if is_section_open("sound") {
+                        audio::render_sound_page(&sound_box_r, &snap, &refresh_for_ui);
+                    }
                 }
                 SystemMsg::Network(snap) => {
                     if let Some(first) = snap.active.first() {
@@ -1261,14 +1361,16 @@ pub fn build_system_ui(
                     } else {
                         quick_net_r.set_label("Net: Disconnected");
                     }
-                    network::render_network_page(
-                        &net_box_r,
-                        &net_status_r,
-                        &snap,
-                        &wifi_pw_r,
-                        &refresh_for_ui,
-                        &tx_for_ui,
-                    );
+                    if is_section_open("network") {
+                        network::render_network_page(
+                            &net_box_r,
+                            &net_status_r,
+                            &snap,
+                            &wifi_pw_r,
+                            &refresh_for_ui,
+                            &tx_for_ui,
+                        );
+                    }
                 }
                 SystemMsg::NetworkAction(status) => {
                     net_status_r.set_label(&status);
@@ -1276,7 +1378,14 @@ pub fn build_system_ui(
                     refresh_for_ui("network", false);
                 }
                 SystemMsg::Bluetooth(snap) => {
-                    bluetooth::render_bluetooth_page(&bt_box_r, &bt_status_r, &snap, &tx_for_ui);
+                    if is_section_open("bluetooth") {
+                        bluetooth::render_bluetooth_page(
+                            &bt_box_r,
+                            &bt_status_r,
+                            &snap,
+                            &tx_for_ui,
+                        );
+                    }
                 }
                 SystemMsg::BluetoothAction(status) => {
                     bt_status_r.set_label(&status);
@@ -1284,13 +1393,15 @@ pub fn build_system_ui(
                     refresh_for_ui("bluetooth", false);
                 }
                 SystemMsg::Themes(themes) => {
-                    themes::render_themes_page(
-                        &theme_box_r,
-                        &theme_status_r,
-                        &themes,
-                        &tx_for_ui,
-                        &reload_theme_ui,
-                    );
+                    if is_section_open("themes") {
+                        themes::render_themes_page(
+                            &theme_box_r,
+                            &theme_status_r,
+                            &themes,
+                            &tx_for_ui,
+                            &reload_theme_ui,
+                        );
+                    }
                 }
                 SystemMsg::ThemeApplied(status) => {
                     theme_status_r.set_label(&status);
@@ -1299,14 +1410,16 @@ pub fn build_system_ui(
                     refresh_for_ui("themes", false);
                 }
                 SystemMsg::Wallpapers(walls) => {
-                    wallpapers::render_wallpapers_page(
-                        &wall_box_r,
-                        &wall_status_r,
-                        &walls,
-                        &wall_cache_r,
-                        &wall_slots_r,
-                        &tx_for_ui,
-                    );
+                    if is_section_open("wallpapers") {
+                        wallpapers::render_wallpapers_page(
+                            &wall_box_r,
+                            &wall_status_r,
+                            &walls,
+                            &wall_cache_r,
+                            &wall_slots_r,
+                            &tx_for_ui,
+                        );
+                    }
                 }
                 SystemMsg::WallpaperThumb {
                     path,
@@ -1316,6 +1429,9 @@ pub fn build_system_ui(
                     width,
                     height,
                 } => {
+                    if !is_section_open("wallpapers") {
+                        continue;
+                    }
                     let fmt = if has_alpha {
                         gtk4::gdk::MemoryFormat::R8g8b8a8
                     } else {
@@ -1324,7 +1440,21 @@ pub fn build_system_ui(
                     let mem_tex =
                         gtk4::gdk::MemoryTexture::new(width, height, fmt, &bytes, rowstride);
                     let tex: gtk4::gdk::Texture = mem_tex.upcast();
-                    wall_cache_r.borrow_mut().insert(path.clone(), tex.clone());
+                    {
+                        let mut cache = wall_cache_r.borrow_mut();
+                        let mut order = wall_order_r.borrow_mut();
+                        if !cache.contains_key(&path) {
+                            while cache.len() >= MAX_WALL_THUMBS {
+                                if let Some(old_key) = order.pop_front() {
+                                    cache.remove(&old_key);
+                                } else {
+                                    break;
+                                }
+                            }
+                            order.push_back(path.clone());
+                        }
+                        cache.insert(path.clone(), tex.clone());
+                    }
                     if let Some(img) = wall_slots_r.borrow().get(&path) {
                         img.set_paintable(Some(&tex));
                     }
@@ -1338,44 +1468,52 @@ pub fn build_system_ui(
                     refresh_for_ui("wallpapers", false);
                 }
                 SystemMsg::Displays(monitors) => {
-                    displays::render_displays_page(
-                        &disp_box_r,
-                        &monitors,
-                        &refresh_for_ui,
-                        &reload_theme_ui,
-                    );
+                    if is_section_open("displays") {
+                        displays::render_displays_page(
+                            &disp_box_r,
+                            &monitors,
+                            &refresh_for_ui,
+                            &reload_theme_ui,
+                        );
+                    }
                 }
                 SystemMsg::Keybinds(binds) => {
-                    *kbd_cache_r.borrow_mut() = binds;
-                    let q = kbd_search_r.text().to_string();
-                    keybinds::render_keybinds_page(
-                        &kbd_box_r,
-                        &kbd_cache_r.borrow(),
-                        &q,
-                        &refresh_for_ui,
-                    );
+                    if is_section_open("keybinds") {
+                        *kbd_cache_r.borrow_mut() = binds;
+                        let q = kbd_search_r.text().to_string();
+                        keybinds::render_keybinds_page(
+                            &kbd_box_r,
+                            &kbd_cache_r.borrow(),
+                            &q,
+                            &refresh_for_ui,
+                        );
+                    }
                 }
                 SystemMsg::Overview(snap) => {
-                    *last_ov_r.borrow_mut() = Some(snap.clone());
-                    overview::render_overview_page(
-                        &over_box_r,
-                        &snap,
-                        &suspend_armed,
-                        &refresh_for_ui,
-                        &close_for_ui,
-                        &tx_for_ui,
-                    );
-                }
-                SystemMsg::ColorPicked => {
-                    if let Some(snap) = last_ov_r.borrow().as_ref() {
+                    if is_section_open("overview") {
+                        *last_ov_r.borrow_mut() = Some(snap.clone());
                         overview::render_overview_page(
                             &over_box_r,
-                            snap,
+                            &snap,
                             &suspend_armed,
                             &refresh_for_ui,
                             &close_for_ui,
                             &tx_for_ui,
                         );
+                    }
+                }
+                SystemMsg::ColorPicked => {
+                    if is_section_open("overview") {
+                        if let Some(snap) = last_ov_r.borrow().as_ref() {
+                            overview::render_overview_page(
+                                &over_box_r,
+                                snap,
+                                &suspend_armed,
+                                &refresh_for_ui,
+                                &close_for_ui,
+                                &tx_for_ui,
+                            );
+                        }
                     }
                 }
             }
@@ -1392,10 +1530,19 @@ pub fn build_system_ui(
         })
     };
 
+    let close_panel_cb: Rc<dyn Fn()> = {
+        let evict_h = evict_pages.clone();
+        Rc::new(move || {
+            evict_h(None);
+            crate::module_api::trim_heap_memory();
+        })
+    };
+
     SystemUi {
         list_view,
         detail_view,
         open_default_cb,
+        close_panel_cb,
     }
 }
 
@@ -1459,10 +1606,11 @@ pub fn build(ctx: &crate::module_api::ModuleContext) -> crate::module_api::Modul
         ctx,
     ));
     let ui_show = ui.clone();
+    let ui_hide = ui.clone();
     crate::module_api::ModuleHandle {
         widget: ui.list_view.clone().upcast(),
         detail_pane: Some(ui.detail_view.clone().upcast()),
         on_show: Some(std::rc::Rc::new(move || ui_show.open_panel())),
-        on_hide: None,
+        on_hide: Some(std::rc::Rc::new(move || ui_hide.close_panel())),
     }
 }

@@ -1744,3 +1744,31 @@ fn parse_hex_u8(raw: &str) -> Option<(u8, u8, u8)> {
         None
     }
 }
+
+/// Tunes glibc malloc arena count before background threads spawn so short-lived workers
+/// do not pin dozens of 64 MB per-thread arenas in RSS.
+pub fn configure_allocator() {
+    #[cfg(target_env = "gnu")]
+    {
+        extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_ARENA_MAX: std::ffi::c_int = -8;
+        unsafe {
+            let _ = mallopt(M_ARENA_MAX, 2);
+        }
+    }
+}
+
+/// Releases freed interior glibc heap pages back to the OS (`malloc_trim(0)`).
+pub fn trim_heap_memory() {
+    #[cfg(target_env = "gnu")]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}

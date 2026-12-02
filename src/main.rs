@@ -50,6 +50,8 @@ struct DashHandle {
 }
 
 fn main() {
+    module_api::configure_allocator();
+
     // Let Hyprland's native GPU layer_rule blur handle our surfaces instead of
     // GTK 4.24's ext-background-effect-v1 / CSS backdrop-filter (which lags during slide).
     let disable_iface = "ext_background_effect_manager_v1";
@@ -71,6 +73,21 @@ fn main() {
         // Vulkan; `gl` unlocks native monitor refresh (e.g. 144 Hz) and shares GL directly.
         if std::env::var_os("GSK_RENDERER").is_none() {
             std::env::set_var("GSK_RENDERER", "gl");
+        }
+        // Skip GTK4 Vulkan ICD / Mesa LLVM probing when using the GL renderer.
+        let renderer = std::env::var("GSK_RENDERER").unwrap_or_default();
+        if !renderer.eq_ignore_ascii_case("vulkan") {
+            let gdk_disable = match std::env::var("GDK_DISABLE") {
+                Ok(existing) if !existing.is_empty() => {
+                    if existing.split(',').any(|s| s.trim() == "vulkan") {
+                        existing
+                    } else {
+                        format!("{},vulkan", existing)
+                    }
+                }
+                _ => "vulkan".to_string(),
+            };
+            std::env::set_var("GDK_DISABLE", gdk_disable);
         }
     }
 
@@ -701,6 +718,25 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .sidebar-weather-lbl {{ color: #{accent2}; font-family: '{ui_font}', '{mono_font}', sans-serif; font-size: {fs_13}px; font-weight: bold; }}
                 .sidebar-clock-lbl {{ color: #{fg_main}; font-family: '{mono_font}', '{ui_font}', sans-serif; font-size: {fs_12}px; font-weight: bold; }}
                 .sidebar-reload-lbl {{ color: #{fg_main}; font-family: '{ui_font}', sans-serif; font-size: {fs_11}px; font-weight: bold; }}
+                .reload-morph-btn {{ border: 1px solid transparent; transition: background-color 0.22s ease, border-color 0.22s ease, border-radius 0.22s ease, padding 0.22s ease, min-height 0.22s ease; }}
+                .reload-morph-btn.reloading {{ background-color: {bg_contrast_65}; border: 1px solid {accent1_35}; border-radius: {r_md}px; padding: 0px; min-height: 22px; }}
+                .reload-morph-btn.reloading:hover {{ background-color: {bg_contrast_65}; }}
+                .reload-morph-btn.reload-done {{ border-color: #{accent2}; }}
+                .reload-morph-btn.reload-failed {{ background-color: rgba(243, 139, 168, 0.22); border: 1px solid rgba(243, 139, 168, 0.55); border-radius: {r_md}px; padding: 0px; min-height: 22px; }}
+                .reload-morph-btn.reload-failed:hover {{ background-color: rgba(243, 139, 168, 0.22); }}
+                .reload-morph-overlay {{ border-radius: {r_md}px; }}
+                progressbar.reload-progress-bar {{ opacity: 0.0; min-height: 0px; min-width: 0px; transition: opacity 0.22s ease; }}
+                progressbar.reload-progress-bar > trough {{ min-height: 0px; min-width: 0px; background-color: transparent; border: none; padding: 0px; }}
+                progressbar.reload-progress-bar > trough > progress {{ min-height: 0px; min-width: 0px; background-color: transparent; border: none; padding: 0px; }}
+                .reload-morph-btn.reloading progressbar.reload-progress-bar,
+                .reload-morph-btn.reload-failed progressbar.reload-progress-bar {{ opacity: 1.0; min-height: 22px; }}
+                .reload-morph-btn.reloading progressbar.reload-progress-bar > trough,
+                .reload-morph-btn.reload-failed progressbar.reload-progress-bar > trough {{ background-color: transparent; border: none; border-radius: {r_md}px; min-height: 22px; padding: 0px; }}
+                .reload-morph-btn.reloading progressbar.reload-progress-bar > trough > progress {{ background-image: linear-gradient(90deg, {accent1_38}, {accent1_55}); background-color: {accent1_55}; border: none; border-radius: {r_md}px; min-height: 22px; }}
+                .reload-morph-btn.reload-done progressbar.reload-progress-bar > trough > progress {{ background-image: linear-gradient(90deg, {accent1_55}, #{accent2}); background-color: #{accent2}; }}
+                .reload-morph-btn.reload-failed progressbar.reload-progress-bar > trough > progress {{ background-image: none; background-color: rgba(243, 139, 168, 0.38); border: none; border-radius: {r_md}px; min-height: 22px; }}
+                .reload-morph-btn.reloading .sidebar-reload-lbl {{ font-family: '{mono_font}', '{ui_font}', sans-serif; font-size: {fs_11}px; padding: 0px 6px; color: #{fg_main}; text-shadow: 0px 1px 2px rgba(0, 0, 0, 0.45); }}
+                .reload-morph-btn.reload-failed .sidebar-reload-lbl {{ color: #f38ba8; padding: 0px 6px; }}
 
                 .sidebar-status-lbl {{ color: #{fg_muted}; font-family: '{mono_font}', '{ui_font}', sans-serif; font-size: {fs_11}px; font-weight: bold; }}
                 .sidebar-status-lbl.bat-low {{ color: #f38ba8; }}
@@ -795,6 +831,8 @@ fn init_theme() -> Rc<dyn Fn()> {
                 .layout-block.slot-detail-pane .plan-detail-pane {{ background-color: transparent; border: none; min-width: 0px; }}
                 .layout-block.slot-power-row .power-btn {{ min-width: 24px; min-height: 24px; padding: 3px 4px; }}
                 .layout-block.slot-reload .sidebar-footer-btn {{ padding: 4px 10px; }}
+                .layout-block.slot-reload .reload-morph-btn.reloading,
+                .layout-block.slot-reload .reload-morph-btn.reload-failed {{ padding: 0px; }}
                 .sidebar-nav-horizontal .sidebar-nav-btn {{ padding: 4px 10px; margin: 2px 2px; }}
                 .sidebar-nav-horizontal .sidebar-folder-btn {{ padding: 4px 8px; margin: 2px 2px; }}
                 .sidebar-sep-vertical {{ background-color: {accent1_35}; min-width: 1px; margin: 6px 4px; }}
@@ -2436,129 +2474,492 @@ fn build_ui(
     };
     apply_tab_visibility();
 
+    const RELOAD_IDLE_TOOLTIP: &str = "Rebuild (if source repo configured) and restart Lily Dashboard";
+
     let reload_lbl = Label::builder()
         .label("Reload Dashboard")
         .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Center)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(18)
         .css_classes(vec!["sidebar-reload-lbl".to_string()])
         .build();
 
-    let reload_btn = Button::builder()
-        .child(&reload_lbl)
-        .halign(gtk4::Align::Start)
-        .css_classes(vec!["sidebar-footer-btn".to_string()])
-        .tooltip_text("Rebuild (if source repo configured) and restart Lily Dashboard")
+    let reload_bar = gtk4::ProgressBar::builder()
+        .fraction(0.0)
+        .hexpand(true)
+        .vexpand(true)
+        .halign(gtk4::Align::Fill)
+        .valign(gtk4::Align::Fill)
+        .can_target(false)
+        .css_classes(vec!["reload-progress-bar".to_string()])
         .build();
 
+    let reload_overlay = gtk4::Overlay::builder()
+        .hexpand(true)
+        .overflow(Overflow::Hidden)
+        .css_classes(vec!["reload-morph-overlay".to_string()])
+        .build();
+    reload_overlay.set_child(Some(&reload_bar));
+    reload_overlay.add_overlay(&reload_lbl);
+    reload_overlay.set_measure_overlay(&reload_lbl, true);
+
+    let reload_btn = Button::builder()
+        .child(&reload_overlay)
+        .halign(gtk4::Align::Start)
+        .css_classes(vec![
+            "sidebar-footer-btn".to_string(),
+            "reload-morph-btn".to_string(),
+        ])
+        .tooltip_text(RELOAD_IDLE_TOOLTIP)
+        .build();
+
+    let is_reloading = Rc::new(Cell::new(false));
     let app_for_reload = app.clone();
     let lbl_for_reload = reload_lbl.clone();
+    let bar_for_reload = reload_bar.clone();
+    let reloading_for_click = is_reloading.clone();
     let win_for_reload = window.clone();
     reload_btn.connect_clicked(move |btn| {
+        if reloading_for_click.get() {
+            return;
+        }
+
         let repo_dir_str = config::get().paths.source_repo_dir;
         let repo_path = config::expand_path(&repo_dir_str);
         let can_build = !repo_dir_str.trim().is_empty() && repo_path.join("Cargo.toml").is_file();
 
         if !can_build {
-            // Prebuilt binary install: simply restart the current executable cleanly
+            // Prebuilt binary install: morph briefly then restart the current executable cleanly
             if let Ok(exe) = std::env::current_exe() {
+                reloading_for_click.set(true);
+                btn.set_halign(gtk4::Align::Fill);
+                btn.remove_css_class("reload-failed");
+                btn.add_css_class("reloading");
+                btn.add_css_class("reload-done");
+                lbl_for_reload.set_halign(gtk4::Align::Center);
+                lbl_for_reload.set_label("Restarting...");
+                bar_for_reload.set_fraction(1.0);
+                let app_q = app_for_reload.clone();
                 let exe_str = exe.to_string_lossy().replace('\'', "'\\''");
-                let _ = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("sleep 0.2 && '{}' &", exe_str))
-                    .spawn();
-                app_for_reload.quit();
+                glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                    let _ = std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(format!("sleep 0.2 && '{}' &", exe_str))
+                        .spawn();
+                    app_q.quit();
+                });
             }
             return;
+        }
+
+        enum ReloadProgressMsg {
+            Phase {
+                stage: String,
+                detail: String,
+                target_frac: f64,
+                creep_cap: Option<f64>,
+                reset_floor: bool,
+            },
+            Done(std::path::PathBuf),
+            Failed(String),
         }
 
         let start_build: Rc<dyn Fn(Vec<module_loader::ScannedModule>)> = {
             let btn_b = btn.clone();
             let lbl_b = lbl_for_reload.clone();
+            let bar_b = bar_for_reload.clone();
+            let reloading_b = reloading_for_click.clone();
             let app_b = app_for_reload.clone();
             let repo_b = repo_path.clone();
             Rc::new(move |scanned_mods: Vec<module_loader::ScannedModule>| {
-                btn_b.set_sensitive(false);
-                lbl_b.set_label("Building...");
+                let prev_halign = btn_b.halign();
+                reloading_b.set(true);
+                btn_b.set_halign(gtk4::Align::Fill);
+                btn_b.remove_css_class("reload-failed");
+                btn_b.remove_css_class("reload-done");
+                btn_b.add_css_class("reloading");
+                lbl_b.set_halign(gtk4::Align::Center);
+                lbl_b.set_label("4% · Syncing");
+                bar_b.set_fraction(0.04);
 
-                let (tx, rx) = std::sync::mpsc::channel::<Result<std::path::PathBuf, String>>();
+                let (tx, rx) = std::sync::mpsc::channel::<ReloadProgressMsg>();
                 let repo_bg = repo_b.clone();
 
                 std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader};
+                    use std::process::{Command, Stdio};
+                    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                    use std::sync::Arc;
+
+                    let lock_packages = std::fs::read_to_string(repo_bg.join("Cargo.lock"))
+                        .map(|s| s.lines().filter(|l| *l == "[[package]]").count())
+                        .unwrap_or(0)
+                        .max(1);
+
                     let backup = match module_loader::sync_modules_to_repo(&repo_bg, &scanned_mods) {
                         Ok(b) => b,
                         Err(e) => {
                             let _ = std::fs::write("/tmp/lily-reload.log", &e);
-                            let _ = tx.send(Err(e));
+                            let _ = tx.send(ReloadProgressMsg::Failed(e));
                             return;
                         }
                     };
 
-                    let run_cargo = |offline: bool| {
-                        let mut cmd = std::process::Command::new("cargo");
-                        cmd.args(["build", "--release"]);
+                    let _ = tx.send(ReloadProgressMsg::Phase {
+                        stage: "Cargo".to_string(),
+                        detail: "Starting release build...".to_string(),
+                        target_frac: 0.08,
+                        creep_cap: Some(0.14),
+                        reset_floor: false,
+                    });
+
+                    let run_cargo_streaming = |offline: bool| -> Result<(bool, Vec<String>), String> {
+                        let mut cmd = Command::new("cargo");
+                        cmd.args([
+                            "build",
+                            "--release",
+                            "--message-format=json-render-diagnostics",
+                        ]);
                         if offline {
                             cmd.arg("--offline");
                         }
-                        cmd.current_dir(&repo_bg).output()
+                        cmd.current_dir(&repo_bg)
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+
+                        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+                        let stdout = child
+                            .stdout
+                            .take()
+                            .ok_or_else(|| "Missing cargo stdout pipe".to_string())?;
+                        let stderr = child
+                            .stderr
+                            .take()
+                            .ok_or_else(|| "Missing cargo stderr pipe".to_string())?;
+
+                        let compiling_self = Arc::new(AtomicBool::new(false));
+                        let artifacts_seen = Arc::new(AtomicUsize::new(0));
+                        let compiled_deps = Arc::new(AtomicUsize::new(0));
+
+                        let tx_err = tx.clone();
+                        let self_err = Arc::clone(&compiling_self);
+                        let seen_err = Arc::clone(&artifacts_seen);
+                        let deps_err = Arc::clone(&compiled_deps);
+                        let stderr_handle = std::thread::spawn(move || -> Vec<String> {
+                            let mut lines = Vec::new();
+                            let mut downloads = 0usize;
+                            let reader = BufReader::new(stderr);
+                            for line in reader.lines().map_while(Result::ok) {
+                                let trimmed = line.trim();
+                                if trimmed.starts_with("Updating ") || trimmed.starts_with("Locking ") {
+                                    let _ = tx_err.send(ReloadProgressMsg::Phase {
+                                        stage: "Resolve".to_string(),
+                                        detail: trimmed.to_string(),
+                                        target_frac: 0.12,
+                                        creep_cap: Some(0.18),
+                                        reset_floor: false,
+                                    });
+                                } else if trimmed.starts_with("Downloading ") {
+                                    downloads += 1;
+                                    let frac = (0.12 + (downloads as f64) * 0.015).min(0.24);
+                                    let _ = tx_err.send(ReloadProgressMsg::Phase {
+                                        stage: format!("Fetch {}", downloads),
+                                        detail: trimmed.to_string(),
+                                        target_frac: frac,
+                                        creep_cap: Some(0.26),
+                                        reset_floor: false,
+                                    });
+                                } else if let Some(rest) = trimmed.strip_prefix("Compiling ") {
+                                    let crate_name = rest.split_whitespace().next().unwrap_or("crate");
+                                    if crate_name == "lily-dashboard" {
+                                        self_err.store(true, Ordering::Relaxed);
+                                        let base = if deps_err.load(Ordering::Relaxed) > 0 {
+                                            0.80
+                                        } else {
+                                            0.30
+                                        };
+                                        let _ = tx_err.send(ReloadProgressMsg::Phase {
+                                            stage: "Compile".to_string(),
+                                            detail: "Compiling & linking lily-dashboard (release)".to_string(),
+                                            target_frac: base,
+                                            creep_cap: Some(0.95),
+                                            reset_floor: false,
+                                        });
+                                    } else {
+                                        let seen = seen_err.load(Ordering::Relaxed);
+                                        let denom = lock_packages.max(seen).max(1) as f64;
+                                        let frac = 0.16 + 0.62 * (seen as f64 / denom).clamp(0.0, 1.0);
+                                        let _ = tx_err.send(ReloadProgressMsg::Phase {
+                                            stage: crate_name.to_string(),
+                                            detail: trimmed.to_string(),
+                                            target_frac: frac,
+                                            creep_cap: Some((frac + 0.04).min(0.79)),
+                                            reset_floor: false,
+                                        });
+                                    }
+                                } else if trimmed.starts_with("Finished ") {
+                                    let _ = tx_err.send(ReloadProgressMsg::Phase {
+                                        stage: "Finish".to_string(),
+                                        detail: trimmed.to_string(),
+                                        target_frac: 0.98,
+                                        creep_cap: Some(0.99),
+                                        reset_floor: false,
+                                    });
+                                }
+                                lines.push(line);
+                            }
+                            lines
+                        });
+
+                        let reader = BufReader::new(stdout);
+                        for line in reader.lines().map_while(Result::ok) {
+                            let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                                continue;
+                            };
+                            match val.get("reason").and_then(|r| r.as_str()) {
+                                Some("compiler-artifact") => {
+                                    let seen = artifacts_seen.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let fresh = val
+                                        .get("fresh")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    let target_name = val
+                                        .get("target")
+                                        .and_then(|t| t.get("name"))
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or("");
+                                    if !fresh && target_name != "lily-dashboard" {
+                                        compiled_deps.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if target_name == "lily-dashboard" {
+                                        let _ = tx.send(ReloadProgressMsg::Phase {
+                                            stage: "Ready".to_string(),
+                                            detail: "Built lily-dashboard binary".to_string(),
+                                            target_frac: 0.98,
+                                            creep_cap: Some(0.99),
+                                            reset_floor: false,
+                                        });
+                                    } else if !compiling_self.load(Ordering::Relaxed) {
+                                        let denom = lock_packages.max(seen).max(1) as f64;
+                                        let ratio = (seen as f64 / denom).clamp(0.0, 1.0);
+                                        if !fresh {
+                                            let frac = 0.16 + 0.62 * ratio;
+                                            let stage_name = if target_name.is_empty() {
+                                                "Build".to_string()
+                                            } else {
+                                                target_name.to_string()
+                                            };
+                                            let _ = tx.send(ReloadProgressMsg::Phase {
+                                                stage: stage_name.clone(),
+                                                detail: format!(
+                                                    "Compiled {} ({}/{})",
+                                                    stage_name,
+                                                    seen,
+                                                    lock_packages.max(seen)
+                                                ),
+                                                target_frac: frac,
+                                                creep_cap: Some((frac + 0.04).min(0.79)),
+                                                reset_floor: false,
+                                            });
+                                        } else if seen == 1 || seen % 15 == 0 {
+                                            let frac = 0.10 + 0.18 * ratio;
+                                            let _ = tx.send(ReloadProgressMsg::Phase {
+                                                stage: "Deps".to_string(),
+                                                detail: format!(
+                                                    "Verified {}/{} cached crates",
+                                                    seen,
+                                                    lock_packages.max(seen)
+                                                ),
+                                                target_frac: frac,
+                                                creep_cap: Some(0.28),
+                                                reset_floor: false,
+                                            });
+                                        }
+                                    }
+                                }
+                                Some("build-finished") => {
+                                    if val.get("success").and_then(|v| v.as_bool()) == Some(true) {
+                                        let _ = tx.send(ReloadProgressMsg::Phase {
+                                            stage: "Restart".to_string(),
+                                            detail: "Build succeeded".to_string(),
+                                            target_frac: 1.0,
+                                            creep_cap: None,
+                                            reset_floor: false,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        let stderr_lines = stderr_handle.join().unwrap_or_default();
+                        let status = child.wait().map_err(|e| e.to_string())?;
+                        Ok((status.success(), stderr_lines))
                     };
 
                     let target_bin = repo_bg.join("target/release/lily-dashboard");
-                    let res = match run_cargo(false) {
-                        Ok(out) if out.status.success() => Ok(target_bin),
-                        first => match run_cargo(true) {
-                            Ok(out) if out.status.success() => Ok(target_bin),
-                            Ok(out) => {
-                                module_loader::restore_backup(&repo_bg, &backup);
-                                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                                let _ = std::fs::write("/tmp/lily-reload.log", &stderr);
-                                let last = stderr
-                                    .lines()
-                                    .rev()
-                                    .find(|l| !l.trim().is_empty())
-                                    .unwrap_or("See /tmp/lily-reload.log")
-                                    .to_string();
-                                Err(last)
-                            }
-                            Err(e) => {
-                                module_loader::restore_backup(&repo_bg, &backup);
-                                let msg = format!("Failed to invoke cargo ({:?}): {}", first.err(), e);
-                                let _ = std::fs::write("/tmp/lily-reload.log", &msg);
-                                Err(msg)
-                            }
-                        },
+                    let fail_with_lines = |lines: &[String], first_err: Option<&str>| {
+                        module_loader::restore_backup(&repo_bg, &backup);
+                        let stderr = if lines.is_empty() {
+                            first_err.unwrap_or("Build failed").to_string()
+                        } else {
+                            lines.join("\n")
+                        };
+                        let _ = std::fs::write("/tmp/lily-reload.log", &stderr);
+                        let last = stderr
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("See /tmp/lily-reload.log")
+                            .to_string();
+                        ReloadProgressMsg::Failed(last)
                     };
-                    let _ = tx.send(res);
+
+                    let msg = match run_cargo_streaming(false) {
+                        Ok((true, _)) => ReloadProgressMsg::Done(target_bin),
+                        Ok((false, lines))
+                            if lines.iter().any(|l| {
+                                l.contains("error[E") || l.contains("aborting due to")
+                            }) =>
+                        {
+                            fail_with_lines(&lines, None)
+                        }
+                        first => {
+                            let first_err = first.as_ref().err().cloned();
+                            let _ = tx.send(ReloadProgressMsg::Phase {
+                                stage: "Offline".to_string(),
+                                detail: "Retrying with --offline".to_string(),
+                                target_frac: 0.12,
+                                creep_cap: Some(0.25),
+                                reset_floor: true,
+                            });
+                            match run_cargo_streaming(true) {
+                                Ok((true, _)) => ReloadProgressMsg::Done(target_bin),
+                                Ok((false, lines)) => fail_with_lines(&lines, first_err.as_deref()),
+                                Err(e) => {
+                                    module_loader::restore_backup(&repo_bg, &backup);
+                                    let msg = format!(
+                                        "Failed to invoke cargo ({:?}): {}",
+                                        first_err, e
+                                    );
+                                    let _ = std::fs::write("/tmp/lily-reload.log", &msg);
+                                    ReloadProgressMsg::Failed(msg)
+                                }
+                            }
+                        }
+                    };
+                    let _ = tx.send(msg);
                 });
 
                 let app_quit = app_b.clone();
                 let lbl_status = lbl_b.clone();
+                let bar_status = bar_b.clone();
                 let btn_status = btn_b.clone();
+                let reloading_done = reloading_b.clone();
 
-                glib::timeout_add_local(Duration::from_millis(100), move || {
-                    if let Ok(result) = rx.try_recv() {
-                        match result {
-                            Ok(bin_path) => {
-                                let bin_str = bin_path.to_string_lossy().replace('\'', "'\\''");
-                                let _ = std::process::Command::new("sh")
-                                    .arg("-c")
-                                    .arg(format!("sleep 0.2 && '{}' &", bin_str))
-                                    .spawn();
-                                app_quit.quit();
+                let mut displayed_frac = 0.04_f64;
+                let mut target_frac = 0.06_f64;
+                let mut creep_cap = Some(0.10_f64);
+                let mut stage = "Syncing".to_string();
+                let mut detail = "Syncing modules...".to_string();
+                let started = std::time::Instant::now();
+
+                glib::timeout_add_local(Duration::from_millis(40), move || {
+                    while let Ok(msg) = rx.try_recv() {
+                        match msg {
+                            ReloadProgressMsg::Phase {
+                                stage: s,
+                                detail: d,
+                                target_frac: tf,
+                                creep_cap: cc,
+                                reset_floor,
+                            } => {
+                                stage = s;
+                                detail = d;
+                                creep_cap = cc;
+                                if reset_floor {
+                                    target_frac = tf;
+                                    displayed_frac = displayed_frac.min(tf);
+                                } else {
+                                    target_frac = target_frac.max(tf);
+                                }
                             }
-                            Err(err_line) => {
-                                lbl_status.set_label("Build failed!");
+                            ReloadProgressMsg::Done(bin_path) => {
+                                bar_status.set_fraction(1.0);
+                                btn_status.add_css_class("reload-done");
+                                lbl_status.set_label("100% · Restart");
+                                btn_status.set_tooltip_text(Some(
+                                    "Build complete — restarting Lily Dashboard",
+                                ));
+                                let app_q = app_quit.clone();
+                                glib::timeout_add_local_once(
+                                    Duration::from_millis(220),
+                                    move || {
+                                        let bin_str =
+                                            bin_path.to_string_lossy().replace('\'', "'\\''");
+                                        let _ = std::process::Command::new("sh")
+                                            .arg("-c")
+                                            .arg(format!("sleep 0.2 && '{}' &", bin_str))
+                                            .spawn();
+                                        app_q.quit();
+                                    },
+                                );
+                                return glib::ControlFlow::Break;
+                            }
+                            ReloadProgressMsg::Failed(err_line) => {
+                                btn_status.remove_css_class("reloading");
+                                btn_status.add_css_class("reload-failed");
+                                bar_status.set_fraction(1.0);
+                                lbl_status.set_label("Build failed");
                                 btn_status.set_tooltip_text(Some(&format!(
                                     "Build failed (log: /tmp/lily-reload.log): {}",
                                     err_line
                                 )));
-                                btn_status.set_sensitive(true);
                                 let lbl_reset = lbl_status.clone();
-                                glib::timeout_add_local_once(Duration::from_millis(2500), move || {
-                                    lbl_reset.set_label("Reload Dashboard");
-                                });
+                                let bar_reset = bar_status.clone();
+                                let btn_reset = btn_status.clone();
+                                let rel_reset = reloading_done.clone();
+                                glib::timeout_add_local_once(
+                                    Duration::from_millis(2800),
+                                    move || {
+                                        btn_reset.remove_css_class("reload-failed");
+                                        bar_reset.set_fraction(0.0);
+                                        lbl_reset.set_halign(gtk4::Align::Start);
+                                        lbl_reset.set_label("Reload Dashboard");
+                                        btn_reset.set_halign(prev_halign);
+                                        btn_reset.set_tooltip_text(Some(RELOAD_IDLE_TOOLTIP));
+                                        rel_reset.set(false);
+                                    },
+                                );
+                                return glib::ControlFlow::Break;
                             }
                         }
-                        return glib::ControlFlow::Break;
                     }
+
+                    displayed_frac += (target_frac - displayed_frac) * 0.24;
+                    if let Some(cap) = creep_cap {
+                        if displayed_frac < cap {
+                            displayed_frac += (cap - displayed_frac) * 0.008;
+                        }
+                    }
+                    let clamped = displayed_frac.clamp(0.0, 1.0);
+                    let display_stage = if stage == "Compile" && clamped >= 0.72 {
+                        "Link"
+                    } else {
+                        stage.as_str()
+                    };
+                    bar_status.set_fraction(clamped);
+                    lbl_status.set_label(&format!(
+                        "{}% · {}",
+                        (clamped * 100.0).round() as u32,
+                        display_stage
+                    ));
+                    btn_status.set_tooltip_text(Some(&format!(
+                        "{} ({:.1}s)",
+                        detail,
+                        started.elapsed().as_secs_f64()
+                    )));
                     glib::ControlFlow::Continue
                 });
             })
@@ -3744,6 +4145,7 @@ fn build_ui(
                     }
                 }
                 module_api::set_sidebar_badge(tab_id, None);
+                module_api::trim_heap_memory();
             }
 
             if reopen {
@@ -3900,8 +4302,8 @@ fn build_ui(
         for hide_cb in hide_cbs {
             hide_cb();
         }
-        for (mod_id, dp_opt) in stateless_cleanups {
-            if let Some(slot) = slots_sync.get(mod_id) {
+        for (mod_id, dp_opt) in &stateless_cleanups {
+            if let Some(slot) = slots_sync.get(*mod_id) {
                 module_api::popdown_all_popovers(slot.upcast_ref());
                 while let Some(child) = slot.first_child() {
                     slot.remove(&child);
@@ -3910,6 +4312,9 @@ fn build_ui(
             if let Some(ref dp) = dp_opt {
                 dh_for_mods.remove(dp);
             }
+        }
+        if !stateless_cleanups.is_empty() {
+            module_api::trim_heap_memory();
         }
         dh_for_mods.set_visible(has_visible_child(&dh_for_mods));
         sync_pips_notify();
@@ -4038,6 +4443,64 @@ fn build_ui(
     };
     stack.set_visible_child_name(&chosen_tab);
 
+    let unload_stateless_tabs: Rc<dyn Fn()> = {
+        let slots_u = module_slots.clone();
+        let handles_u = loaded_handles.clone();
+        let mods_u = compiled_modules.clone();
+        let dh_u = detail_host.clone();
+        let sync_pips_u = sync_tab_pip_states.clone();
+        Rc::new(move || {
+            let mut panes_to_hide: Vec<gtk4::Widget> = Vec::new();
+            let mut hide_cbs: Vec<Rc<dyn Fn()>> = Vec::new();
+            let mut cleanups: Vec<(&'static str, Option<gtk4::Widget>)> = Vec::new();
+            {
+                let mut handles = handles_u.borrow_mut();
+                let mut to_remove = Vec::new();
+                for desc in &mods_u {
+                    if desc.lifecycle != module_api::ModuleLifecycle::Stateless {
+                        continue;
+                    }
+                    if let Some(h) = handles.get(desc.id) {
+                        if let Some(ref dp) = h.detail_pane {
+                            panes_to_hide.push(dp.clone());
+                        }
+                        if let Some(ref hide_cb) = h.on_hide {
+                            hide_cbs.push(hide_cb.clone());
+                        }
+                        cleanups.push((desc.id, h.detail_pane.clone()));
+                        to_remove.push(desc.id.to_string());
+                    }
+                }
+                for id in to_remove {
+                    handles.remove(&id);
+                }
+            }
+            if cleanups.is_empty() {
+                return;
+            }
+            for dp in panes_to_hide {
+                dp.set_visible(false);
+            }
+            for hide_cb in hide_cbs {
+                hide_cb();
+            }
+            for (mod_id, dp_opt) in cleanups {
+                if let Some(slot) = slots_u.get(mod_id) {
+                    module_api::popdown_all_popovers(slot.upcast_ref());
+                    while let Some(child) = slot.first_child() {
+                        slot.remove(&child);
+                    }
+                }
+                if let Some(ref dp) = dp_opt {
+                    dh_u.remove(dp);
+                }
+            }
+            dh_u.set_visible(has_visible_child(&dh_u));
+            sync_pips_u();
+            module_api::trim_heap_memory();
+        })
+    };
+
     let shell_slide_gen = Rc::new(Cell::new(0u64));
     let set_open_cb: Rc<dyn Fn(bool)> = {
         let btn_o = trigger_btn.clone();
@@ -4047,6 +4510,8 @@ fn build_ui(
         let events_o = module_events.clone();
         let stk_o = stack.clone();
         let handles_o = loaded_handles.clone();
+        let build_slot_o = build_tab_into_slot.clone();
+        let unload_o = unload_stateless_tabs.clone();
         let sgen_o = shell_slide_gen.clone();
         Rc::new(move |next_open: bool| {
             let shell_active = ACTIVE_SHELL_GLOBAL.with(|slot| slot.borrow().is_some());
@@ -4081,13 +4546,7 @@ fn build_ui(
                 shaders::set_drawer_transition(true, anim_ms);
                 shaders::trigger_event_pulse();
                 if let Some(cur) = stk_o.visible_child_name() {
-                    let show_cb_opt = handles_o
-                        .borrow()
-                        .get(cur.as_str())
-                        .and_then(|h| h.on_show.clone());
-                    if let Some(show_cb) = show_cb_opt {
-                        show_cb();
-                    }
+                    build_slot_o(cur.as_str());
                 }
             } else {
                 let shell_wins: Vec<gtk4::Window> = ACTIVE_SHELL_GLOBAL.with(|slot| {
@@ -4120,9 +4579,18 @@ fn build_ui(
                 shaders::set_drawer_transition(false, anim_ms);
                 let sgen_chk = sgen_o.clone();
                 let open_chk = open_o.clone();
+                let unload_idle = unload_o.clone();
                 glib::timeout_add_local_once(Duration::from_millis(anim_ms), move || {
                     if sgen_chk.get() == cur_gen && !open_chk.get() {
                         shaders::notify_drawer_closed_idle();
+                        module_api::trim_heap_memory();
+                        let sgen_un = sgen_chk.clone();
+                        let open_un = open_chk.clone();
+                        glib::timeout_add_local_once(Duration::from_secs(30), move || {
+                            if sgen_un.get() == cur_gen && !open_un.get() {
+                                unload_idle();
+                            }
+                        });
                     }
                 });
             }
@@ -5251,6 +5719,8 @@ fn build_ui(
     let stickies_for_toggle = stickies_handle.clone();
     let module_events_for_toggle = module_events.clone();
     let stack_for_open = stack.clone();
+    let build_slot_toggle = build_tab_into_slot.clone();
+    let unload_toggle = unload_stateless_tabs.clone();
     let sidebar_for_open = sidebar_nav_scroll.clone();
     let window_clone = window.clone();
     let hovered_click = is_hovered.clone();
@@ -5299,11 +5769,7 @@ fn build_ui(
             window_clone.present();
 
             if let Some(cur) = stack_for_open.visible_child_name() {
-                if let Some(h) = handles_toggle.borrow().get(cur.as_str()) {
-                    if let Some(ref show_cb) = h.on_show {
-                        show_cb();
-                    }
-                }
+                build_slot_toggle(cur.as_str());
             }
             {
                 let vcfg = config::get().bindings.vim;
@@ -5405,6 +5871,7 @@ fn build_ui(
 
             let close_ms = config::get().layout.anim_duration_ms.max(16);
             shaders::set_drawer_transition(false, close_ms);
+            let unload_idle = unload_toggle.clone();
             glib::timeout_add_local_once(Duration::from_millis(close_ms), move || {
                 if gen_chk.get() == cur_gen {
                     closing_after.set(false);
@@ -5412,6 +5879,15 @@ fn build_ui(
                         btn_after.remove_css_class("riding");
                         update_input_region(&win_after, false, 0);
                         shaders::notify_drawer_closed_idle();
+                        module_api::trim_heap_memory();
+                        let gen_un = gen_chk.clone();
+                        let open_un = open_after.clone();
+                        let unload_un = unload_idle.clone();
+                        glib::timeout_add_local_once(Duration::from_secs(30), move || {
+                            if gen_un.get() == cur_gen && !open_un.get() {
+                                unload_un();
+                            }
+                        });
                     }
                 }
             });
