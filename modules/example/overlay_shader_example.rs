@@ -28,7 +28,7 @@ pub fn build(ctx: &ModuleContext) -> ModuleHandle {
 
     win.init_layer_shell();
     win.set_layer(Layer::Overlay);
-    win.set_namespace(Some("lily-overlay-example"));
+    win.set_namespace("lily-overlay-example");
     win.set_keyboard_mode(KeyboardMode::None);
     win.set_anchor(Edge::Top, true);
     win.set_anchor(Edge::Right, true);

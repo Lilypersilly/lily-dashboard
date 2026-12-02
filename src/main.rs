@@ -1976,27 +1976,41 @@ fn build_ui(
             let clean = badge
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let changed = {
+                let mut map = st_b.borrow_mut();
+                match clean {
+                    Some(ref txt) => {
+                        let diff = map.get(tab_id).map(|s| s.as_str()) != Some(txt.as_str());
+                        map.insert(tab_id.to_string(), txt.clone());
+                        diff
+                    }
+                    None => map.remove(tab_id).is_some(),
+                }
+            };
             match clean {
                 Some(ref txt) => {
-                    st_b.borrow_mut().insert(tab_id.to_string(), txt.clone());
                     if let Some(lbl) = lbls_b.borrow().get(tab_id) {
                         lbl.set_label(txt);
                         lbl.set_visible(true);
                     }
                 }
                 None => {
-                    st_b.borrow_mut().remove(tab_id);
                     if let Some(lbl) = lbls_b.borrow().get(tab_id) {
                         lbl.set_label("");
                         lbl.set_visible(false);
                     }
                 }
             }
-            if let Some(bus) = MODULE_EVENTS_GLOBAL.with(|slot| slot.borrow().clone()) {
-                bus.publish(module_api::CoreEvent::SidebarBadgeChanged {
-                    tab_id: tab_id.to_string(),
-                    badge: clean,
-                });
+            if changed {
+                if let Some(bus) = MODULE_EVENTS_GLOBAL.with(|slot| slot.borrow().clone()) {
+                    let tab_id_ev = tab_id.to_string();
+                    glib::idle_add_local_once(move || {
+                        bus.publish(module_api::CoreEvent::SidebarBadgeChanged {
+                            tab_id: tab_id_ev,
+                            badge: clean,
+                        });
+                    });
+                }
             }
         }));
     }
@@ -2013,7 +2027,7 @@ fn build_ui(
         let guard_nav = popover_guard.clone();
         let kill_slot_nav = kill_tab_slot.clone();
         Rc::new(move || {
-            module_api::popdown_all_popovers(snav.upcast_ref());
+            module_api::cleanup_popovers(snav.upcast_ref());
             while let Some(c) = snav.first_child() {
                 snav.remove(&c);
             }
@@ -2326,7 +2340,10 @@ fn build_ui(
                                 let pw = p.downgrade();
                                 glib::idle_add_local_once(move || {
                                     if let Some(p) = pw.upgrade() {
-                                        p.unparent();
+                                        p.set_child(None::<&gtk4::Widget>);
+                                        if p.parent().is_some() {
+                                            p.unparent();
+                                        }
                                     }
                                 });
                             });
@@ -2376,10 +2393,14 @@ fn build_ui(
                                     kill_btn.connect_clicked(move |_| {
                                         p.popdown();
                                         module_api::play_sound("destructive_click");
-                                        let cb = ks.borrow().clone();
-                                        if let Some(kill_fn) = cb {
-                                            kill_fn(&id_k, false);
-                                        }
+                                        let id_k = id_k.clone();
+                                        let ks = ks.clone();
+                                        glib::idle_add_local_once(move || {
+                                            let cb = ks.borrow().clone();
+                                            if let Some(kill_fn) = cb {
+                                                kill_fn(&id_k, false);
+                                            }
+                                        });
                                     });
                                 }
                                 let restart_btn = Button::builder()
@@ -2392,10 +2413,14 @@ fn build_ui(
                                     let ks = ks_rc.clone();
                                     restart_btn.connect_clicked(move |_| {
                                         p.popdown();
-                                        let cb = ks.borrow().clone();
-                                        if let Some(kill_fn) = cb {
-                                            kill_fn(&id_r, true);
-                                        }
+                                        let id_r = id_r.clone();
+                                        let ks = ks.clone();
+                                        glib::idle_add_local_once(move || {
+                                            let cb = ks.borrow().clone();
+                                            if let Some(kill_fn) = cb {
+                                                kill_fn(&id_r, true);
+                                            }
+                                        });
                                     });
                                 }
                                 menu_box.append(&kill_btn);
@@ -2412,15 +2437,21 @@ fn build_ui(
                                     let ks = ks_rc.clone();
                                     open_btn.connect_clicked(move |_| {
                                         p.popdown();
-                                        if st.visible_child_name().as_deref() == Some(id_o.as_str())
-                                        {
-                                            let cb = ks.borrow().clone();
-                                            if let Some(kill_fn) = cb {
-                                                kill_fn(&id_o, true);
+                                        let id_o = id_o.clone();
+                                        let st = st.clone();
+                                        let ks = ks.clone();
+                                        glib::idle_add_local_once(move || {
+                                            if st.visible_child_name().as_deref()
+                                                == Some(id_o.as_str())
+                                            {
+                                                let cb = ks.borrow().clone();
+                                                if let Some(kill_fn) = cb {
+                                                    kill_fn(&id_o, true);
+                                                }
+                                            } else {
+                                                st.set_visible_child_name(&id_o);
                                             }
-                                        } else {
-                                            st.set_visible_child_name(&id_o);
-                                        }
+                                        });
                                     });
                                 }
                                 menu_box.append(&open_btn);

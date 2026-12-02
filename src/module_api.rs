@@ -312,7 +312,14 @@ impl EventBus {
 
     pub fn publish(&self, event: CoreEvent) {
         emit_event_pulse();
-        for callback in self.inner.core_subscribers.borrow().values() {
+        let subscribers: Vec<_> = self
+            .inner
+            .core_subscribers
+            .borrow()
+            .values()
+            .cloned()
+            .collect();
+        for callback in subscribers {
             callback(&event);
         }
     }
@@ -826,6 +833,28 @@ pub fn popdown_all_popovers(widget: &Widget) {
     while let Some(c) = child {
         let next = c.next_sibling();
         popdown_all_popovers(&c);
+        child = next;
+    }
+}
+
+/// Pops down, clears, and unparents every descendant `gtk4::Popover` under `widget`.
+/// Use right before removing/destroying dynamically built buttons (e.g. sidebar or
+/// custom-shell tab buttons) that host context-menu `Popover`s via `set_parent()`,
+/// so GTK4 never finalizes a parent widget with a live `Popover` child still attached.
+/// Do NOT call on containers holding `MenuButton` / `DropDown` widgets that stay alive.
+pub fn cleanup_popovers(widget: &Widget) {
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        let next = c.next_sibling();
+        if let Ok(pop) = c.clone().downcast::<gtk4::Popover>() {
+            if pop.is_visible() {
+                pop.popdown();
+            }
+            pop.set_child(None::<&Widget>);
+            pop.unparent();
+        } else {
+            cleanup_popovers(&c);
+        }
         child = next;
     }
 }

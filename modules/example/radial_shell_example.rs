@@ -23,8 +23,8 @@
 //!      (or run `lily-dashboard --shell radial_shell` / `lily-dashboard --shell default`)
 
 use crate::module_api::{
-    popdown_all_popovers, CoreEvent, ModuleLifecycle, MonitorInfo, ShellContext, ShellHandle,
-    SubscriptionGuard, TabInfo,
+    cleanup_popovers, popdown_all_popovers, CoreEvent, ModuleLifecycle, MonitorInfo, ShellContext,
+    ShellHandle, SubscriptionGuard, TabInfo,
 };
 use gtk4::cairo::{RectangleInt, Region};
 use gtk4::prelude::*;
@@ -559,6 +559,7 @@ pub fn build_shell(ctx: &ShellContext) -> ShellHandle {
 
             popdown_all_popovers(stage_g.upcast_ref());
             for item in btns_g.borrow_mut().drain(..) {
+                cleanup_popovers(item.btn.upcast_ref());
                 stage_g.remove(&item.btn);
             }
 
@@ -703,7 +704,10 @@ pub fn build_shell(ctx: &ShellContext) -> ShellHandle {
                             let pw = p.downgrade();
                             gtk4::glib::idle_add_local_once(move || {
                                 if let Some(p) = pw.upgrade() {
-                                    p.unparent();
+                                    p.set_child(None::<&Widget>);
+                                    if p.parent().is_some() {
+                                        p.unparent();
+                                    }
                                 }
                             });
                         });
@@ -754,8 +758,13 @@ pub fn build_shell(ctx: &ShellContext) -> ShellHandle {
                                 kill_btn.connect_clicked(move |_| {
                                     p.popdown();
                                     (ck.module_ctx.play_sound)("destructive_click");
-                                    ck.kill_tab(&id_k, false);
-                                    sk(None);
+                                    let id_k = id_k.clone();
+                                    let ck = ck.clone();
+                                    let sk = sk.clone();
+                                    gtk4::glib::idle_add_local_once(move || {
+                                        ck.kill_tab(&id_k, false);
+                                        sk(None);
+                                    });
                                 });
                             }
                             let restart_btn = Button::builder()
@@ -769,8 +778,13 @@ pub fn build_shell(ctx: &ShellContext) -> ShellHandle {
                                 let sr = sync_rc.clone();
                                 restart_btn.connect_clicked(move |_| {
                                     p.popdown();
-                                    cr.kill_tab(&id_r, true);
-                                    sr(None);
+                                    let id_r = id_r.clone();
+                                    let cr = cr.clone();
+                                    let sr = sr.clone();
+                                    gtk4::glib::idle_add_local_once(move || {
+                                        cr.kill_tab(&id_r, true);
+                                        sr(None);
+                                    });
                                 });
                             }
                             menu_box.append(&kill_btn);
@@ -787,12 +801,17 @@ pub fn build_shell(ctx: &ShellContext) -> ShellHandle {
                                 let so = sync_rc.clone();
                                 open_btn.connect_clicked(move |_| {
                                     p.popdown();
-                                    if co.active_tab().as_deref() == Some(id_o.as_str()) {
-                                        co.kill_tab(&id_o, true);
-                                    } else {
-                                        co.switch_tab(&id_o);
-                                    }
-                                    so(None);
+                                    let id_o = id_o.clone();
+                                    let co = co.clone();
+                                    let so = so.clone();
+                                    gtk4::glib::idle_add_local_once(move || {
+                                        if co.active_tab().as_deref() == Some(id_o.as_str()) {
+                                            co.kill_tab(&id_o, true);
+                                        } else {
+                                            co.switch_tab(&id_o);
+                                        }
+                                        so(None);
+                                    });
                                 });
                             }
                             menu_box.append(&open_btn);
@@ -1036,6 +1055,7 @@ pub fn build_shell(ctx: &ShellContext) -> ShellHandle {
     // Subscribe to live dashboard EventBus updates
     let guards: Rc<RefCell<Vec<SubscriptionGuard>>> = Rc::new(RefCell::new(Vec::new()));
     {
+        let pending_ev_geom = Rc::new(Cell::new(false));
         let geom_ev = rebuild_geometry.clone();
         let canvas_ev = arc_canvas.clone();
         let sync_ev = sync_active_visuals.clone();
@@ -1048,7 +1068,14 @@ pub fn build_shell(ctx: &ShellContext) -> ShellHandle {
                     mask_ev();
                 }
                 CoreEvent::MonitorChanged | CoreEvent::SidebarBadgeChanged { .. } => {
-                    geom_ev();
+                    if !pending_ev_geom.replace(true) {
+                        let pg = pending_ev_geom.clone();
+                        let gd = geom_ev.clone();
+                        gtk4::glib::idle_add_local_once(move || {
+                            pg.set(false);
+                            gd();
+                        });
+                    }
                 }
                 CoreEvent::TabChanged(active) => {
                     sync_ev(Some(active.as_str()));
