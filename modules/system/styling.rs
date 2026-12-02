@@ -1168,12 +1168,12 @@ fn append_shader_card(
     top_row.append(&unlink_btn);
     shader_card.append(&top_row);
 
-    // FPS cap selector
-    let fps_row = Box::builder()
+    // FPS cap selector + live FPS/Hz telemetry (stacked vertically so it fits 400px cleanly)
+    let fps_hdr = Box::builder()
         .orientation(Orientation::Horizontal)
         .spacing(6)
         .build();
-    fps_row.append(
+    fps_hdr.append(
         &Label::builder()
             .label("Shader FPS Cap")
             .halign(Align::Start)
@@ -1181,6 +1181,51 @@ fn append_shader_card(
             .css_classes(vec!["plan-body".to_string()])
             .build(),
     );
+    let format_perf = |st: crate::shaders::ShaderPerfStats| -> String {
+        if !st.has_active_gl {
+            "0 GPU surfaces".to_string()
+        } else if st.monitor_hz > 1.0 {
+            format!(
+                "{:.0} FPS · Clk {:.0} · Mon {:.0} Hz",
+                st.render_fps.round(),
+                st.clock_fps.round(),
+                st.monitor_hz.round()
+            )
+        } else {
+            format!(
+                "{:.0} FPS · Clk {:.0} Hz",
+                st.render_fps.round(),
+                st.clock_fps.round()
+            )
+        }
+    };
+    let perf_lbl = Label::builder()
+        .label(&format_perf(crate::shaders::perf_stats()))
+        .halign(Align::End)
+        .css_classes(vec!["fav-score-badge".to_string()])
+        .tooltip_text("Live shader render FPS, GTK FrameClock Hz, and active monitor refresh rate")
+        .build();
+    fps_hdr.append(&perf_lbl);
+    shader_card.append(&fps_hdr);
+
+    {
+        let perf_weak = perf_lbl.downgrade();
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let Some(lbl) = perf_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if lbl.is_mapped() {
+                lbl.set_label(&format_perf(crate::shaders::perf_stats()));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    let fps_row = Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .homogeneous(true)
+        .build();
     let cur_fps = cfg.shader_fps_cap.trim().to_ascii_lowercase();
     for &(fps_key, fps_lbl) in &[
         ("30", "30 FPS"),
@@ -1205,6 +1250,7 @@ fn append_shader_card(
         let rel_t = reload_theme.clone();
         b.connect_clicked(move |_| {
             crate::config::update(|c| c.shader_fps_cap = fk.clone());
+            crate::shaders::set_fps_cap(&fk);
             render_styling_page(&c_box, &rel_t);
         });
         fps_row.append(&b);

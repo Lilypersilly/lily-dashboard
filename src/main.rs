@@ -62,6 +62,12 @@ fn main() {
     #[allow(unused_unsafe)]
     unsafe {
         std::env::set_var("GDK_WAYLAND_DISABLE", new_val);
+        // Default to GTK's GL renderer when unset: GTK 4.24's Vulkan swapchain can cap
+        // gtk4-layer-shell surfaces to 60 Hz on NVIDIA+Wayland and copies GL FBOs across
+        // Vulkan; `gl` unlocks native monitor refresh (e.g. 144 Hz) and shares GL directly.
+        if std::env::var_os("GSK_RENDERER").is_none() {
+            std::env::set_var("GSK_RENDERER", "gl");
+        }
     }
 
     let app = Application::builder()
@@ -1179,6 +1185,39 @@ fn trigger_rect_for_layout(res: &layout::ResolvedLayout) -> Option<layout::Resol
     Some(hit)
 }
 
+fn compute_custom_hitbox_sig(is_open: bool) -> Vec<(layout::SlotId, i32, i32, i32, i32)> {
+    ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(res) = borrow.as_ref() else {
+            return Vec::new();
+        };
+        if res.is_classic_sidebar {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for block in res.blocks.values() {
+            if block.slot == layout::SlotId::Trigger || !block.visible {
+                continue;
+            }
+            if is_open || block.always_visible {
+                let mut w = block.rect.w;
+                let mut h = block.rect.h;
+                SLOT_WRAPPERS_GLOBAL.with(|wraps_slot| {
+                    if let Some(wraps) = wraps_slot.borrow().as_ref() {
+                        if let Some(wrap) = wraps.get(&block.slot) {
+                            w = w.max(wrap.width());
+                            h = h.max(wrap.height());
+                        }
+                    }
+                });
+                out.push((block.slot, block.rect.x, block.rect.y, w, h));
+            }
+        }
+        out.sort_by_key(|item| (item.1, item.2, item.3, item.4));
+        out
+    })
+}
+
 fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i32) {
     if let Some(surface) = window.surface() {
         let custom_region = ACTIVE_RESOLVED_LAYOUT.with(|slot| {
@@ -1205,7 +1244,13 @@ fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i3
                             }
                         }
                     });
-                    let _ = region.union_rectangle(&rect.to_cairo());
+                    let pad = RectangleInt::new(
+                        (rect.x - 2).max(0),
+                        (rect.y - 2).max(0),
+                        rect.w.max(1) + 4,
+                        rect.h.max(1) + 4,
+                    );
+                    let _ = region.union_rectangle(&pad);
                 }
             }
             Some(region)
@@ -1237,17 +1282,17 @@ fn update_input_region(window: &ApplicationWindow, is_open: bool, dash_width: i3
                 _ => ((height - trig_h) / 2).max(0),
             };
             let x = if is_right { (win_w - 10).max(0) } else { 0 };
-            Region::create_rectangle(&RectangleInt::new(x, y, 10, trig_h + 12))
+            Region::create_rectangle(&RectangleInt::new(x, y, 10, (trig_h + 12).max(1)))
         } else {
             let base_w = metrics.panel_w;
             let w = if dash_width > 0 { dash_width } else { base_w };
-            let total_w = w + TRIGGER_WIDTH;
+            let total_w = (w + TRIGGER_WIDTH).max(1);
             let x = if is_right {
                 (win_w - total_w).max(0)
             } else {
                 0
             };
-            Region::create_rectangle(&RectangleInt::new(x, 0, total_w, height))
+            Region::create_rectangle(&RectangleInt::new(x, 0, total_w, height.max(1)))
         };
         surface.set_input_region(&region);
     }
@@ -3085,6 +3130,8 @@ fn build_ui(
         let open_g = is_open.clone();
         let dyn_prov = dynamic_offset_provider.clone();
         let last_detail_vis = Rc::new(Cell::new(false));
+        let last_custom_sig: Rc<RefCell<Vec<(layout::SlotId, i32, i32, i32, i32)>>> =
+            Rc::new(RefCell::new(Vec::new()));
 
         Rc::new(move || {
             burst_frames.set(5);
@@ -3101,6 +3148,7 @@ fn build_ui(
             let lhw = last_hitbox_width.clone();
             let lho = last_hitbox_open.clone();
             let ldv = last_detail_vis.clone();
+            let lcs = last_custom_sig.clone();
             let db = db_g.clone();
             let dh = dh_g.clone();
             let dw = dw_g.clone();
@@ -3151,16 +3199,27 @@ fn build_ui(
                     ));
                 }
 
+                let cur_custom_sig = if is_custom {
+                    compute_custom_hitbox_sig(open_now)
+                } else {
+                    Vec::new()
+                };
+                let custom_sig_changed = is_custom && cur_custom_sig != *lcs.borrow();
+
                 if h > 0
                     && (h != lwh.get()
                         || w != lhw.get()
                         || open_now != lho.get()
-                        || det_vis != ldv.get())
+                        || det_vis != ldv.get()
+                        || custom_sig_changed)
                 {
                     lwh.set(h);
                     lhw.set(w);
                     lho.set(open_now);
                     ldv.set(det_vis);
+                    if is_custom {
+                        *lcs.borrow_mut() = cur_custom_sig;
+                    }
                     if let Some(app_win) = win.downcast_ref::<ApplicationWindow>() {
                         update_input_region(app_win, open_now, w);
                     }
@@ -3664,15 +3723,21 @@ fn build_ui(
                 detach_widget(slots_l.reload_btn.upcast_ref());
 
                 // Reset horizontal/custom sizing back to Classic Sidebar defaults
+                fn clamp_scrolled_size(sw: &gtk4::ScrolledWindow, w: i32, h: i32) {
+                    sw.set_min_content_width(-1);
+                    sw.set_min_content_height(-1);
+                    sw.set_max_content_width(w);
+                    sw.set_max_content_height(h);
+                    sw.set_min_content_width(w);
+                    sw.set_min_content_height(h);
+                }
+
                 slots_l
                     .tab_list
                     .set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
                 slots_l.tab_list.set_propagate_natural_width(false);
                 slots_l.tab_list.set_propagate_natural_height(false);
-                slots_l.tab_list.set_min_content_width(-1);
-                slots_l.tab_list.set_max_content_width(-1);
-                slots_l.tab_list.set_min_content_height(-1);
-                slots_l.tab_list.set_max_content_height(-1);
+                clamp_scrolled_size(&slots_l.tab_list, -1, -1);
                 slots_l.tab_list.set_vexpand(true);
                 slots_l.tab_list.set_hexpand(false);
 
@@ -3795,15 +3860,17 @@ fn build_ui(
                     .trigger
                     .set_margin_bottom(if lay.trigger_align == "bottom" { 16 } else { 0 });
 
-                sbc_l.set_min_content_width(metrics.sidebar_w);
+                sbc_l.set_min_content_width(-1);
                 sbc_l.set_max_content_width(metrics.sidebar_w);
+                sbc_l.set_min_content_width(metrics.sidebar_w);
                 sbc_l.set_width_request(metrics.sidebar_w);
                 db_l.set_width_request(metrics.panel_w);
                 mc_l.set_width_request(metrics.panel_w - 2);
-                slots_l.main_panel.set_min_content_width(metrics.stack_w);
-                slots_l.main_panel.set_max_content_width(metrics.stack_w);
+                slots_l.main_panel.set_min_content_width(-1);
                 slots_l.main_panel.set_min_content_height(-1);
+                slots_l.main_panel.set_max_content_width(metrics.stack_w);
                 slots_l.main_panel.set_max_content_height(-1);
+                slots_l.main_panel.set_min_content_width(metrics.stack_w);
                 slots_l.main_panel.set_width_request(metrics.stack_w);
                 slots_l.main_panel.set_height_request(-1);
                 slots_l.stack.set_size_request(metrics.stack_w, -1);
@@ -4008,19 +4075,23 @@ fn build_ui(
                                 slots_l.tab_list.set_vexpand(true);
                                 slots_l.tab_list.set_hexpand(true);
                             }
-                            slots_l.tab_list.set_min_content_width(inner_w);
+                            slots_l.tab_list.set_min_content_width(-1);
+                            slots_l.tab_list.set_min_content_height(-1);
                             slots_l.tab_list.set_max_content_width(inner_w);
-                            slots_l.tab_list.set_min_content_height(inner_h);
                             slots_l.tab_list.set_max_content_height(inner_h);
+                            slots_l.tab_list.set_min_content_width(inner_w);
+                            slots_l.tab_list.set_min_content_height(inner_h);
                             slots_l.tab_list.set_visible(eff_visible);
                             wrap.append(&slots_l.tab_list);
                             wrap.set_visible(eff_visible);
                         }
                         layout::SlotId::MainPanel => {
-                            slots_l.main_panel.set_min_content_width(inner_w);
+                            slots_l.main_panel.set_min_content_width(-1);
+                            slots_l.main_panel.set_min_content_height(-1);
                             slots_l.main_panel.set_max_content_width(inner_w);
-                            slots_l.main_panel.set_min_content_height(inner_h);
                             slots_l.main_panel.set_max_content_height(inner_h);
+                            slots_l.main_panel.set_min_content_width(inner_w);
+                            slots_l.main_panel.set_min_content_height(inner_h);
                             slots_l.main_panel.set_width_request(inner_w);
                             slots_l.main_panel.set_height_request(inner_h);
                             slots_l.stack.set_size_request(inner_w, inner_h);
@@ -4333,6 +4404,7 @@ fn build_ui(
     let dash_box_btn = dash_box.clone();
     let sidebar_col_btn = sidebar_column.clone();
     let ws_widget_btn = workspaces_widget.clone();
+    let geom_open = schedule_geometry_sync.clone();
     let slide_gen = Rc::new(Cell::new(0u64));
 
     trigger_btn.connect_clicked(move |btn| {
@@ -4368,6 +4440,7 @@ fn build_ui(
             // (Hyprland follow_mouse won't steal it back). Closing resets to None.
             window_clone.set_keyboard_mode(KeyboardMode::Exclusive);
             update_input_region(&window_clone, true, dash_box_btn.width());
+            geom_open();
             window_clone.present();
 
             if let Some(cur) = stack_for_open.visible_child_name() {
@@ -4654,11 +4727,21 @@ fn build_ui(
             .build();
         let win_c = window.clone();
         let open_c = is_open.clone();
+        let geom_c = schedule_geometry_sync.clone();
         click_snd.connect_pressed(move |_, _, x, y| {
             if !open_c.get() {
                 return;
             }
             shaders::trigger_event_pulse();
+            let is_custom = ACTIVE_RESOLVED_LAYOUT.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|r| !r.is_classic_sidebar)
+                    .unwrap_or(false)
+            });
+            if is_custom {
+                geom_c();
+            }
             let Some(w) = find_interactive_widget(win_c.upcast_ref(), x, y) else {
                 return;
             };

@@ -94,18 +94,23 @@ FEATURE 3: OPTIONAL GLSL SHADERS & GSK COLOR GRADING FOR STYLE PACKAGES
     `Monochrome`, `Cyber Cool`, `Warm Film`) plus `shaders/grade.conf` support
     (`preset`, `contrast`, `brightness`, `saturation`, `tint`, `tint_strength`).
 
-- **Zero-Idle Performance & `System -> Styling` Controls**
+- **Zero-Idle Performance, Native High-Refresh & `System -> Styling` Controls**
   (`src/main.rs`, `src/media_popout.rs`, `modules/system/styling.rs`):
   - Integrated `ColorGradeBin` + `GtkOverlay` shader hosts into both Classic
     Sidebar and Custom `.layout` stages while guaranteeing zero GPU surfaces
     when unused/disabled and a `0 Hz` idle frame clock when the drawer is closed.
+  - Defaulted `GSK_RENDERER=gl` when unset in `main()` so GTK 4.24 unlocks
+    full monitor refresh (e.g. 144 Hz+) on NVIDIA + Wayland layer-shell
+    surfaces instead of capping `GdkFrameClock` to 60 Hz, and shares OpenGL
+    directly with `GtkGLArea` shaders (override anytime via `GSK_RENDERER`).
   - Wired `media_popout.rs` to inherit Style Package `.layout-block` CSS and
-    native Vulkan GSK color grading via `shaders::register_aux_grade_bin()`.
+    native Vulkan/GL GSK color grading via `shaders::register_aux_grade_bin()`.
   - Added **STYLE SHADERS & COLOR GRADING** card in `System -> Styling` with
     master enable switch, **Linked to Style** / **Unlinked** toggle, FPS cap
-    (`30 FPS`, `60 FPS`, `Monitor Refresh`), unlinked shader pack picker,
-    starter `backdrop.frag`/`overlay.frag`/`grade.conf` generators, color-grading
-    presets, and live compile/parse error diagnostics.
+    (`30 FPS`, `60 FPS`, `Monitor Refresh`) + live `FPS · Clk · Mon Hz`
+    readout, unlinked shader pack picker, starter `backdrop.frag` /
+    `overlay.frag` / `grade.conf` generators, color-grading presets, and live
+    compile/parse error diagnostics.
 
 DOCUMENTATION
 ================================================================================

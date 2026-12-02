@@ -74,7 +74,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "system/mod.rs",
-        "9d33ad82ad6fc436cea1172480c74d2081a8a0fcd6cc555cb026ba38effdf368",
+        "50f6f94214ff9ce5ef34745ff7708dc486e069d4ff489bfb319463a00cdacb9d",
     ),
     (
         "tasks.rs",

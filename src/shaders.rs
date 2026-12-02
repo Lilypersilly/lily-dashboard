@@ -843,6 +843,14 @@ pub struct ShaderDiagnostics {
     pub grade_error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShaderPerfStats {
+    pub has_active_gl: bool,
+    pub render_fps: f32,
+    pub clock_fps: f32,
+    pub monitor_hz: f32,
+}
+
 fn parse_hex_rgb(raw: &str) -> Option<[f32; 3]> {
     let clean = raw.trim().trim_start_matches('#');
     if clean.len() < 6 {
@@ -959,6 +967,12 @@ struct ShaderRuntime {
     elapsed_time_s: f64,
     last_tick_us: Option<i64>,
     last_render_us: Option<i64>,
+    fps_cap_us: i64,
+    perf_window_start_us: i64,
+    perf_render_frames: u32,
+    measured_render_fps: f32,
+    measured_clock_fps: f32,
+    monitor_hz: f32,
     needs_immediate_frame: bool,
     tick_id: Option<TickCallbackId>,
 }
@@ -988,6 +1002,12 @@ impl Default for ShaderRuntime {
             elapsed_time_s: 0.0,
             last_tick_us: None,
             last_render_us: None,
+            fps_cap_us: 15_500,
+            perf_window_start_us: 0,
+            perf_render_frames: 0,
+            measured_render_fps: 0.0,
+            measured_clock_fps: 0.0,
+            monitor_hz: 0.0,
             needs_immediate_frame: false,
             tick_id: None,
         }
@@ -1448,6 +1468,10 @@ fn ensure_tick_running_locked(r: &mut ShaderRuntime) {
         }
         r.last_tick_us = None;
         r.last_render_us = None;
+        r.perf_window_start_us = 0;
+        r.perf_render_frames = 0;
+        r.measured_render_fps = 0.0;
+        r.measured_clock_fps = 0.0;
         return;
     }
 
@@ -1459,13 +1483,13 @@ fn ensure_tick_running_locked(r: &mut ShaderRuntime) {
         return;
     };
     let win = hosts.window.clone();
-    let tid = win.add_tick_callback(|_w, clock| {
+    let tid = win.add_tick_callback(|w, clock| {
         let now_us = clock.frame_time();
-        let cap_us = fps_cap_interval_us(&config::get().shader_fps_cap);
 
         let mut render_bd: Option<GLArea> = None;
         let mut render_ov: Option<GLArea> = None;
         let mut keep_running = false;
+        let mut need_mon_hz = false;
 
         RUNTIME.with(|rt| {
             let mut r = rt.borrow_mut();
@@ -1474,6 +1498,10 @@ fn ensure_tick_running_locked(r: &mut ShaderRuntime) {
                 r.tick_id = None;
                 r.last_tick_us = None;
                 r.last_render_us = None;
+                r.perf_window_start_us = 0;
+                r.perf_render_frames = 0;
+                r.measured_render_fps = 0.0;
+                r.measured_clock_fps = 0.0;
                 return;
             }
             keep_running = true;
@@ -1500,6 +1528,7 @@ fn ensure_tick_running_locked(r: &mut ShaderRuntime) {
                 }
             }
 
+            let cap_us = r.fps_cap_us;
             let due = r.needs_immediate_frame
                 || cap_us <= 0
                 || r.last_render_us
@@ -1509,6 +1538,7 @@ fn ensure_tick_running_locked(r: &mut ShaderRuntime) {
             if due {
                 r.last_render_us = Some(now_us);
                 r.needs_immediate_frame = false;
+                r.perf_render_frames = r.perf_render_frames.saturating_add(1);
                 if let Some(ref bd) = r.backdrop {
                     render_bd = Some(bd.area.clone());
                 }
@@ -1516,7 +1546,41 @@ fn ensure_tick_running_locked(r: &mut ShaderRuntime) {
                     render_ov = Some(ov.area.clone());
                 }
             }
+
+            if r.perf_window_start_us == 0 {
+                r.perf_window_start_us = now_us;
+                need_mon_hz = true;
+            } else if now_us - r.perf_window_start_us >= 500_000 {
+                let elapsed_s = (now_us - r.perf_window_start_us) as f32 / 1_000_000.0;
+                if elapsed_s > 0.0 {
+                    r.measured_render_fps = r.perf_render_frames as f32 / elapsed_s;
+                }
+                r.measured_clock_fps = clock.fps() as f32;
+                r.perf_render_frames = 0;
+                r.perf_window_start_us = now_us;
+                need_mon_hz = true;
+            }
         });
+
+        if need_mon_hz {
+            let mon_hz = w
+                .surface()
+                .and_then(|s| gtk4::prelude::WidgetExt::display(w).monitor_at_surface(&s))
+                .map(|m| m.refresh_rate())
+                .filter(|&r| r > 0)
+                .map(|r| r as f32 / 1000.0)
+                .unwrap_or_else(|| {
+                    let (_, ri) = clock.refresh_info(now_us);
+                    if ri > 0 {
+                        1_000_000.0 / ri as f32
+                    } else {
+                        0.0
+                    }
+                });
+            RUNTIME.with(|rt| {
+                rt.borrow_mut().monitor_hz = mon_hz;
+            });
+        }
 
         if let Some(a) = render_bd {
             a.queue_render();
@@ -1579,11 +1643,14 @@ fn reload_internal(force: bool) {
             .unwrap_or_else(|| "none".to_string()),
     );
 
+    let cap_us = fps_cap_interval_us(&cfg.shader_fps_cap);
+
     let mut queue_bd: Option<GLArea> = None;
     let mut queue_ov: Option<GLArea> = None;
 
     RUNTIME.with(|rt| {
         let mut r = rt.borrow_mut();
+        r.fps_cap_us = cap_us;
         if !force && r.loaded_fingerprint == fp {
             return;
         }
@@ -1758,11 +1825,46 @@ pub fn set_mouse_pos(x: f64, y: f64, width: f64, height: f64) {
     if width <= 1.0 || height <= 1.0 {
         return;
     }
-    let nx = (x / width).clamp(0.0, 1.0) as f32;
-    let ny = (1.0 - (y / height)).clamp(0.0, 1.0) as f32;
     RUNTIME.with(|rt| {
-        rt.borrow_mut().mouse_norm = (nx, ny);
+        let mut r = rt.borrow_mut();
+        let (nx, ny) = if r.is_classic_mode {
+            (
+                (x / width).clamp(0.0, 1.0) as f32,
+                (1.0 - (y / height)).clamp(0.0, 1.0) as f32,
+            )
+        } else {
+            let (bx, by, bw, bh) = r.custom_bounds;
+            let w = bw.max(1) as f64;
+            let h = bh.max(1) as f64;
+            (
+                ((x - bx as f64) / w).clamp(0.0, 1.0) as f32,
+                (1.0 - ((y - by as f64) / h)).clamp(0.0, 1.0) as f32,
+            )
+        };
+        r.mouse_norm = (nx, ny);
     });
+}
+
+pub fn set_fps_cap(cap: &str) {
+    let cap_us = fps_cap_interval_us(cap);
+    RUNTIME.with(|rt| {
+        let mut r = rt.borrow_mut();
+        r.fps_cap_us = cap_us;
+        r.last_render_us = None;
+        r.needs_immediate_frame = true;
+    });
+}
+
+pub fn perf_stats() -> ShaderPerfStats {
+    RUNTIME.with(|rt| {
+        let r = rt.borrow();
+        ShaderPerfStats {
+            has_active_gl: r.backdrop.is_some() || r.overlay.is_some(),
+            render_fps: r.measured_render_fps,
+            clock_fps: r.measured_clock_fps,
+            monitor_hz: r.monitor_hz,
+        }
+    })
 }
 
 pub fn trigger_event_pulse() {
