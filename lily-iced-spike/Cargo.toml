@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "lily-iced-spike"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+iced = { version = "0.14.0", default-features = false, features = ["advanced", "smol", "wayland", "wgpu"] }
+iced_exwlshell = "0.21.4"
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+notify = "6.1"
+souvlaki = { version = "0.7", default-features = false, features = ["use_zbus"] }
+zbus = "5"
+naga = { version = "27", features = ["glsl-in", "wgsl-out"] }
+# --- BEGIN MODULE DEPENDENCIES (managed by lily-dashboard) ---
+aead = { version = "0.5", features = ["stream"] }
+aes-gcm = "0.10"
+argon2 = "0.5"
+hkdf = "0.12"
+sha2 = "0.10"
+# --- END MODULE DEPENDENCIES ---
+
+[profile.release]
+lto = "thin"
+strip = true

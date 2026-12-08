@@ -1,0 +1,890 @@
+================================================================================
+              LILY-ICED-SPIKE — MODULE, SHELL & STYLE AUTHORING GUIDE
+================================================================================
+
+`lily-iced-spike` is modular by design: every sidebar tab, overlay service,
+compiled theme pack, and `@dash-kind: shell` override lives as either a
+single self-contained Rust file (`modules/<name>.rs`) or a folder module
+(`modules/<name>/mod.rs` plus submodules) inside `lily-iced-spike/modules/`.
+
+When you drop a `.rs` file or `<name>/mod.rs` folder into `modules/` and press
+"Reload Dashboard":
+  1. `core::module_loader` hashes every `.rs` file (and recursively hashes every
+     `.rs` file inside folder modules) with SHA-256.
+  2. Official stock modules are verified automatically against
+     `OFFICIAL_MODULE_HASHES`. Any new or modified third-party module triggers
+     an inline `stack!` security confirmation modal before compiling.
+  3. Any `// Dashpendencies:` comments in the top 40 lines of the entry file
+     (or top 40 lines of any `.rs` file inside a folder module) are merged into
+     `lily-iced-spike/Cargo.toml` automatically.
+  4. `src/modules_gen.rs` is regenerated, `cargo build --release` compiles the
+     new binary while tracking live `/proc` process-tree `VmRSS` progress
+     (`ReloadProgressTracker`), and `exec_replace_process()` replaces the
+     running process cleanly (`LILY_ICED_RELOAD=1`).
+  5. If compilation fails, `Cargo.toml`, `Cargo.lock`, and `src/modules_gen.rs`
+     are rolled back automatically so your running dashboard stays up. Check
+     `/tmp/lily-reload.log` for compiler diagnostics.
+
+
+--------------------------------------------------------------------------------
+1. QUICK START: ADDING A NEW TAB OR `System` SUB-TAB
+--------------------------------------------------------------------------------
+
+A. Adding a new sidebar tab:
+  1. Create `modules/hello.rs` (single-file module) or `modules/hello/mod.rs`
+     (multi-file folder module — e.g. `modules/system/mod.rs`).
+  2. Add header metadata comments (`@dash-id`, `@dash-title`, `@dash-icon`,
+     `@dash-lifecycle`), implement `crate::core::module::TabModule`, and
+     export `pub fn build() -> Box<dyn DynTabModule>` (see Section 5).
+  3. Click "Reload Dashboard" in the footer, approve the trust prompt, and
+     your tab appears in the sidebar.
+
+B. Adding a new `System` sub-tab (two supported approaches):
+
+  Option 1 — Drop-in `@dash-system-tab` module (no core `system/` edits):
+    1. Add `// @dash-system-tab: My Settings` in the top 40 lines of your
+       module (or add `system_tab` to `// @dash-hooks:`).
+    2. Export `pub fn build_system_tab() -> Box<dyn DynTabModule>` either in
+       your main `.rs` file or in a sibling `modules/<name>/system_tab.rs`
+       (for folder modules). If omitted, `SystemTab::new()` falls back to
+       your module's `build()` tab builder.
+    3. `modules/system/mod.rs` discovers every registered `@dash-system-tab`
+       via `crate::modules_gen::all_modules()` and mounts it under the
+       `MODULE SETTINGS` section in `System`, rendering it in the 400px
+       slide-out detail pane (`SystemSection::ModuleTab(id)`).
+
+  Option 2 — Built-in `modules/system/` sub-tab:
+    1. Create `modules/system/<name>.rs` with `<Name>State` and `<Name>Msg`
+       implementing `update`, `view`, and optional `subscription`.
+    2. Declare `pub mod <name>;` in `modules/system/mod.rs`, add a variant to
+       `SystemSection` and `SystemMsg`, and wire it in `SystemTab::update`,
+       `SystemTab::view_detail_body`, and `SystemTab::subscription` (remember
+       to return `Subscription::none()` when `!drawer_open || !self.is_visible`).
+
+
+--------------------------------------------------------------------------------
+2. CLI COMMANDS & HYPRLAND IPC (`core::config::is_hyprlua()`)
+--------------------------------------------------------------------------------
+
+The built-in OSD, native notification center, and Alt+Tab window switcher are
+controlled via `com.lily.dashboard.iced` (`zbus 5` in `src/core/dbus.rs`):
+
+  lily-iced-spike --toggle
+  lily-iced-spike --open
+  lily-iced-spike --close
+  lily-iced-spike --tab <id>
+  lily-iced-spike --shell <id|default>
+  lily-iced-spike --theme <key> [--dash-only]
+  lily-iced-spike --osd volume 45
+  lily-iced-spike --osd brightness 70
+  lily-iced-spike --osd mic muted
+  lily-iced-spike --osd capslock on
+  lily-iced-spike --notifications
+  lily-iced-spike --dnd
+  lily-iced-spike --switcher [next|prev|close]
+  lily-iced-spike --switcher-prev
+
+Hyprland IPC rules for modules & surfaces:
+  - Always check `crate::core::config::is_hyprlua()` when issuing Hyprland IPC,
+    or use the shared helpers in `crate::core::config`:
+      `hypr_focus_workspace`, `hypr_focus_window`, `hypr_close_window`,
+      `hypr_focus_monitor`, `hypr_exec_with_rules`, `hypr_set_keyword`,
+      `hypr_set_device_option`, `hypr_set_monitor_scale`,
+      `hypr_active_border_value`, `hypr_active_border_lua_literal`.
+  - Under Hyprlua (`hl.config(...)` / `hyprctl eval`), active border gradients
+    use `{ colors = { "rgba(...)", "rgba(...)" }, angle = <deg> }`, whereas
+    classic Hyprland (`hyprctl keyword`) uses `"rgba(...) rgba(...) <deg>deg"`.
+  - Never rewrite `~/.config/hypr/*.lua` or `hyprland.conf`. Dashboard-managed
+    overrides live in `~/.config/lily-dashboard/config.json`.
+  - Runtime layer-shell blur is applied automatically by
+    `crate::core::blur::apply_surface_blur(namespace)` alongside rounded-strip
+    `ext-background-effect-v1` (`BlurOption::Region`).
+
+
+--------------------------------------------------------------------------------
+3. HEADER METADATA COMMENTS (TOP 40 LINES OF YOUR .rs FILE)
+--------------------------------------------------------------------------------
+
+All header tags are optional (defaults derive from the filename), but explicit
+headers are recommended:
+
+  // @dash-id: hello
+      Unique tab ID (lowercase, no spaces). Used by CLI `--tab <id>`, config,
+      and `ctx.switch_tab("hello")`. Defaults to sanitized filename stem.
+
+  // @dash-title: Hello
+      Label shown in the sidebar navigation button. Defaults to Title Case of
+      the filename.
+
+  // @dash-icon: 󰀻
+      Monochrome `MesloLGL Nerd Font` glyph (or ASCII/Unicode text) rendered on
+      the sidebar tab button. Never use color emojis. Defaults to `󰀻`.
+
+  // @dash-lifecycle: stateful
+      Controls RAM usage and tab instance lifetime:
+        - `stateless`    : Built on open, dropped when switching away (0 idle RAM).
+        - `stateful`     : Built lazily on first visit and kept alive for the
+                           session (use for timers, playback, transfers, vaults).
+                           Sidebar buttons show a `.sidebar-stateful-pip`
+                           indicator and support right-click Kill / Restart.
+        - `visible_only` : Built lazily, with `on_show` / `on_hide` called
+                           every time you enter or leave the tab.
+
+  // @dash-kind: tab
+      Module type (default: `tab`):
+        - `tab`     : Normal sidebar tab implementing `TabModule` (`pub fn build`).
+        - `overlay` : Startup background/overlay service implementing
+                      `OverlayModule` (`pub fn build`), hidden from sidebar.
+        - `shell`   : Opt-in escape-hatch shell implementing `ShellModule`
+                      (`pub fn build_shell`).
+        - `theme`   : Compiled Tier 2 style pack implementing `ThemeModule`
+                      (`pub fn build_theme`).
+
+  // @dash-headless: true
+      Shorthand for `@dash-kind: overlay`.
+
+  // @dash-system-tab: My Settings
+      Registers a settings panel inside `System` (`MODULE SETTINGS`). Uses
+      `pub fn build_system_tab() -> Box<dyn DynTabModule>` (in the same file
+      or sibling `system_tab.rs`), or falls back to `build()`.
+
+  // @dash-hooks: search, system_tab, init
+      Optional comma-separated hooks. Note that `module_loader` also detects
+      `pub fn register_search`, `pub fn build_system_tab`, and `pub fn init(`
+      automatically when present.
+        - `init`       -> `pub fn init()` (called once on dashboard startup)
+        - `search`     -> `register_search(&self, &SearchRegistry)` on `TabModule`
+                          / `OverlayModule`, or `pub fn register_search(&SearchRegistry)`
+        - `system_tab` -> `pub fn build_system_tab() -> Box<dyn DynTabModule>`
+
+  // Dashpendencies: rand = "0.8", chrono = { version = "0.4", features = ["serde"] }
+      Extra crates.io dependencies (`// @dash-deps:` also accepted). Supports
+      TOML key-value pairs, inline tables, and shorthand (`rand 0.8`).
+
+      Already included in core (do NOT duplicate in Dashpendencies):
+        `iced`, `iced_exwlshell`, `bytemuck`, `serde`, `serde_json`, `notify`,
+        `souvlaki`, `zbus`, `naga`
+
+
+--------------------------------------------------------------------------------
+4. MODULE API CONTRACT (`crate::core::module`) & `0 Hz` / FONT-SCALING RULES
+--------------------------------------------------------------------------------
+
+A `tab` module implements `crate::core::module::TabModule` and exports:
+
+  pub fn build() -> Box<dyn crate::core::module::DynTabModule>
+
+Note the message bound: `Self::Message` must be `Clone + Send + Sync + 'static`
+(required by the blanket `impl<T> DynTabModule for T`).
+
+`TabModule` methods:
+  - `fn meta(&self) -> TabMeta` (required)
+  - `fn update(&mut self, msg: Self::Message, ctx: &mut ModuleContext<'_>) -> Task<Self::Message>` (required)
+  - `fn view<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, Self::Message>` (required)
+  - `fn view_detail<'a>(&'a self, _tokens: &'a StyleTokens) -> Option<Element<'a, Self::Message>>`
+        Optional 400px slide-out detail pane (`Plans`, `SciCalc`, `Services`,
+        `System`). Return `Some(...)` when the detail pane should be active and
+        report `has_detail_pane(&self) -> bool`.
+  - `fn view_system_tab<'a>(&'a self, _tokens: &'a StyleTokens) -> Option<Element<'a, Self::Message>>`
+  - `fn view_standalone<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, Self::Message>`
+        Presentation when detached via right-click "Pop Out Tab" or
+        `ShellContext::mount_tab_standalone` (defaults to `self.view(tokens)`).
+  - `fn on_show(&mut self, _ctx: &mut ModuleContext<'_>) -> Task<Self::Message>`
+  - `fn on_hide(&mut self, _ctx: &mut ModuleContext<'_>) -> Task<Self::Message>`
+  - `fn on_event(&mut self, _event: &BusEvent, _ctx: &mut ModuleContext<'_>) -> Task<Self::Message>`
+  - `fn subscription(&self, _drawer_open: bool) -> Subscription<Self::Message>`
+  - `fn register_search(&self, _registry: &SearchRegistry)`
+  - `fn badge(&self) -> Option<String>`
+  - `fn primary_input_id(&self, _search_first: bool) -> Option<&'static str>`
+  - `fn shutdown(&mut self)`
+
+What `ModuleContext<'a>` provides inside `update` / `on_show` / `on_hide` / `on_event`:
+  - `ctx.events: &mut EventBus`
+  - `ctx.tokens: &StyleTokens`
+  - `ctx.search: &SearchRegistry`
+  - `ctx.monitor: MonitorInfo` (`logical_width`, `logical_height`, `scale_factor`, `connector`)
+  - `ctx.drawer_open: bool`, `ctx.shaders_enabled: bool`, `ctx.shader_fps: u32`
+  - `ctx.storage(module_id)` / `ctx.sensitive_storage(module_id) -> ModuleStorage`
+  - `ctx.play_sound(name)` (publishes `CoreEvent::PlaySound`)
+  - `ctx.switch_tab(tab_id)` (publishes `CoreEvent::TabChanged`)
+  - `ctx.close_drawer()` (publishes `CoreEvent::DrawerToggled(false)`)
+  - `ctx.reload_theme()` (publishes `CoreEvent::ThemeChanged`)
+  - `ctx.register_search_provider(provider)`
+
+Mandatory `0 Hz` Idle & Async Rules:
+  - Never block the Iced UI thread or `smol` executor with synchronous `Command`
+    or network calls inside `update()`. Offload blocking work with
+    `crate::chrome::spawn_blocking_task(|| ...)` (returns `Task<T>`).
+  - Obey strict `0 Hz` idle in `subscription(&self, drawer_open: bool)`:
+    always return `Subscription::none()` when `!drawer_open` or when no timer,
+    stream, or background job is active. For visible-only polling (like `Tasks`
+    or `System -> Overview`), track `visible: bool` via `on_show` / `on_hide`
+    and gate on `drawer_open && self.visible`.
+
+Mandatory Global Font Scaling & Monochrome Chrome Rules:
+  - Always scale font sizes and fixed row heights through `StyleTokens`:
+      * `tokens.fs(base_px)` scales `base_px` by `cfg.font_scale` (`0.75..=1.50`,
+        rounded and clamped `>= 8.0`). Never hardcode bare `.size(12.0)`!
+      * `tokens.row_h(base_px)` scales row/container heights by
+        `font_scale.max(1.0)` so scaled text never clips.
+      * Use `tokens.ui_font_regular()`, `tokens.ui_font_bold()`,
+        `tokens.mono_font_face()`, and `tokens.mono_font_bold()` instead of
+        hardcoded font names.
+  - Prefer shared builders in `crate::style::widgets`:
+      `section_header`, `heading`, `subheading`, `subnote`, `icon_text`,
+      `score_badge`, `kbd_pill`, `sys_card`, `fav_item_btn`, `primary_btn`,
+      `plan_fmt_btn`, `plan_close_btn`, `line_del_btn`, `destructive_btn`,
+      `themed_input`, `themed_scrollable`, `search_bar`, `popover_card`.
+    All of these automatically use `tokens.fs()`, `tokens.row_h()`, live
+    CSS rules, color grading, and theme colors.
+  - Monochrome Icons vs. Content Images:
+      * All UI chrome (tab buttons, section headers, action buttons, badges,
+        popout pins, notifications, and OSD) MUST use monochrome
+        `MesloLGL Nerd Font` glyphs (`icon_text(tokens, "󰔟", 14.0)`) or plain
+        ASCII/Unicode (`▸`, `▾`, `×`, `●`, `○`). Never use color emojis.
+      * Full-color images are strictly for `.desktop` app icons
+        (`crate::core::icons`), D-Bus SNI tray icons, notification `image-data`
+        / `app_icon`, and media/wallpaper thumbnails
+        (`crate::style::frame::rgba_image`).
+
+
+--------------------------------------------------------------------------------
+5. COMPLETE MINIMAL EXAMPLE (`modules/hello.rs`)
+--------------------------------------------------------------------------------
+
+```rust
+// @dash-id: hello
+// @dash-title: Hello
+// @dash-icon: 󰙨
+// @dash-lifecycle: stateful
+// Dashpendencies: rand = "0.8"
+
+use iced::widget::{column, row, text, Space};
+use iced::{Alignment, Element, Length, Subscription, Task};
+use serde::{Deserialize, Serialize};
+
+use crate::chrome::spawn_blocking_task;
+use crate::core::events::{BusEvent, CoreEvent};
+use crate::core::module::{
+    DynTabModule, ModuleContext, ModuleKind, ModuleLifecycle, TabMeta, TabModule,
+};
+use crate::core::storage::ModuleStorage;
+use crate::style::widgets::{
+    fav_item_btn, icon_text, line_del_btn, plan_fmt_btn, primary_btn, score_badge,
+    section_header, subheading, subnote, sys_card,
+};
+use crate::style::StyleTokens;
+
+#[derive(Serialize, Deserialize, Default)]
+struct HelloState {
+    last_roll: Option<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub enum HelloMsg {
+    Roll,
+    AsyncPing,
+    AsyncDone(String),
+    ToggleDetail,
+    CloseDrawer,
+}
+
+pub struct HelloTab {
+    storage: ModuleStorage,
+    last_roll: Option<u8>,
+    status: String,
+    show_detail: bool,
+    visible: bool,
+}
+
+impl HelloTab {
+    pub fn new() -> Self {
+        let storage = ModuleStorage::new("hello", false);
+        let saved: HelloState = storage.load().unwrap_or_default();
+        Self {
+            storage,
+            last_roll: saved.last_roll,
+            status: "Press Roll or Async Ping.".to_string(),
+            show_detail: false,
+            visible: false,
+        }
+    }
+}
+
+impl TabModule for HelloTab {
+    type Message = HelloMsg;
+
+    fn meta(&self) -> TabMeta {
+        TabMeta {
+            id: "hello",
+            title: "Hello",
+            icon: "󰙨",
+            lifecycle: ModuleLifecycle::Stateful,
+            kind: ModuleKind::Tab,
+            system_tab_title: None,
+            has_detail_pane: self.show_detail,
+        }
+    }
+
+    fn has_detail_pane(&self) -> bool {
+        self.show_detail
+    }
+
+    fn on_show(&mut self, _ctx: &mut ModuleContext<'_>) -> Task<Self::Message> {
+        self.visible = true;
+        Task::none()
+    }
+
+    fn on_hide(&mut self, _ctx: &mut ModuleContext<'_>) -> Task<Self::Message> {
+        self.visible = false;
+        Task::none()
+    }
+
+    fn on_event(&mut self, event: &BusEvent, _ctx: &mut ModuleContext<'_>) -> Task<Self::Message> {
+        if let BusEvent::Core(CoreEvent::ThemeChanged) = event {
+            self.status = "Theme updated!".to_string();
+        }
+        Task::none()
+    }
+
+    fn update(&mut self, msg: Self::Message, ctx: &mut ModuleContext<'_>) -> Task<Self::Message> {
+        match msg {
+            HelloMsg::Roll => {
+                let n = (rand::random::<u8>() % 100) + 1;
+                self.last_roll = Some(n);
+                self.status = format!("Rolled {}", n);
+                self.storage.save(&HelloState { last_roll: Some(n) });
+                ctx.play_sound("button_click");
+                Task::none()
+            }
+            HelloMsg::AsyncPing => {
+                self.status = "Running off-thread task...".to_string();
+                spawn_blocking_task(|| {
+                    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "wayland".into());
+                    HelloMsg::AsyncDone(format!("Host: {}", host))
+                })
+            }
+            HelloMsg::AsyncDone(note) => {
+                self.status = note;
+                Task::none()
+            }
+            HelloMsg::ToggleDetail => {
+                self.show_detail = !self.show_detail;
+                Task::none()
+            }
+            HelloMsg::CloseDrawer => {
+                ctx.close_drawer();
+                Task::none()
+            }
+        }
+    }
+
+    fn view<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, Self::Message> {
+        let roll_str = self
+            .last_roll
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "--".to_string());
+
+        let header = row![
+            icon_text(tokens, "󰙨", 15.0).color(tokens.accent2(1.0)),
+            section_header(tokens, "HELLO MODULE"),
+            Space::new().width(Length::Fill),
+            score_badge(tokens, format!("#{}", roll_str)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let card = sys_card(
+            tokens,
+            column![
+                subheading(tokens, &self.status),
+                subnote(tokens, "Uses tokens.fs() so Font Scale applies globally."),
+                row![
+                    primary_btn(tokens, "Roll 1..100", HelloMsg::Roll),
+                    plan_fmt_btn(
+                        tokens,
+                        text("Async Ping").size(tokens.fs(12.0)),
+                        false,
+                        HelloMsg::AsyncPing,
+                    ),
+                    plan_fmt_btn(
+                        tokens,
+                        text(if self.show_detail { "Hide Detail" } else { "Show Detail" })
+                            .size(tokens.fs(12.0)),
+                        self.show_detail,
+                        HelloMsg::ToggleDetail,
+                    ),
+                ]
+                .spacing(6),
+            ]
+            .spacing(8),
+        );
+
+        let close_row = fav_item_btn(
+            tokens,
+            text("Close Dashboard").size(tokens.fs(12.0)),
+            false,
+            HelloMsg::CloseDrawer,
+        );
+
+        column![header, card, close_row]
+            .spacing(10)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn view_detail<'a>(&'a self, tokens: &'a StyleTokens) -> Option<Element<'a, Self::Message>> {
+        if !self.show_detail {
+            return None;
+        }
+        Some(
+            column![
+                row![
+                    subheading(tokens, "HELLO DETAIL PANE"),
+                    Space::new().width(Length::Fill),
+                    line_del_btn(tokens, "×", HelloMsg::ToggleDetail),
+                ]
+                .align_y(Alignment::Center),
+                sys_card(
+                    tokens,
+                    text(format!("Last persisted roll: {:?}", self.last_roll))
+                        .size(tokens.fs(12.0))
+                        .color(tokens.fg_main()),
+                ),
+            ]
+            .spacing(10)
+            .width(Length::Fill)
+            .into(),
+        )
+    }
+
+    fn subscription(&self, drawer_open: bool) -> Subscription<Self::Message> {
+        // Strict 0 Hz idle: return Subscription::none() whenever no work is running.
+        let _ = (drawer_open, self.visible);
+        Subscription::none()
+    }
+
+    fn shutdown(&mut self) {
+        self.storage.flush();
+    }
+}
+
+pub fn build() -> Box<dyn DynTabModule> {
+    Box::new(HelloTab::new())
+}
+```
+
+
+--------------------------------------------------------------------------------
+6. `EventBus`, `ModuleStorage` & `SearchRegistry`
+--------------------------------------------------------------------------------
+
+A. `EventBus` (Elm-queued pub/sub in `src/core/events.rs`):
+  Publish inside `update()` via `ctx.events.publish(CoreEvent::...)` or
+  `ctx.events.publish_custom("my_topic", "payload")`. The main loop drains the
+  queue deterministically and fans events out to every module's `on_event`.
+
+  Available `CoreEvent` variants:
+    - `ThemeChanged`
+    - `WallpaperChanged`
+    - `MonitorChanged`
+    - `LockerLocked`
+    - `DrawerToggled(bool)`
+    - `StyleReloaded`
+    - `LayoutChanged`
+    - `LayoutModeChanged(String)`
+    - `TabChanged(String)`
+    - `SidebarBadgeChanged { tab_id: String, badge: Option<String> }`
+    - `PlaySound(String)`
+    - `ReloadRequested`
+
+B. `ModuleStorage` (`~/.config/lily-dashboard/modules/<id>.json`):
+  - `ModuleStorage::new("my_id", false)` (or `ctx.storage("my_id")`)
+  - `ctx.sensitive_storage("my_id")` enforces Unix `0600` file permissions.
+  - `.load::<T>()`, `.save(&state)` (900ms debounced atomic tmp+rename write to
+    protect SSDs), `.save_immediate(&state)`, and `.flush()` (call in `shutdown()`).
+
+C. `SearchRegistry` (`Run` omnibar in `src/core/module.rs`):
+  Register fast, synchronous, in-memory providers in `register_search`:
+    - `SearchProvider::new("id", "Title", ["prefix"], query_fn, exec_fn)`
+    - `.global(false)` restricts a provider to explicit prefix queries only.
+    - Capped at 8 results per provider and 32 results total (`SearchResult::new`
+      with `.subtitle(...)`, `.icon(...)`, `.score(...)`).
+
+
+--------------------------------------------------------------------------------
+7. OVERLAYS (`stack!` & `@dash-kind: overlay`), POP-OUTS & UI RULES
+--------------------------------------------------------------------------------
+
+A. NEVER use Wayland `xdg_popup`:
+  Do NOT use experimental Wayland `xdg_popup` (`NewPopUp` / `NewMenu`). Render
+  every context menu, dropdown, identity picker, or popover inside your view
+  using Iced's `stack!` layered over a full-area dismiss `mouse_area`. If you
+  add a stage-level overlay popover in `src/main.rs` or a `ShellModule`,
+  include its rect in `input_rects()` and `blur_rects()`.
+
+B. `@dash-kind: overlay` modules (`OverlayModule`):
+  Mounted at startup without taking sidebar space (`// @dash-kind: overlay` or
+  `// @dash-headless: true`), implementing `crate::core::module::OverlayModule`
+  and exporting `pub fn build() -> Box<dyn DynOverlayModule>`:
+    - `id(&self) -> &'static str`
+    - `on_drawer_state(&mut self, open: bool, ctx: &mut ModuleContext<'_>) -> Task<Self::Message>`
+    - `on_event(&mut self, event: &BusEvent, ctx: &mut ModuleContext<'_>) -> Task<Self::Message>`
+    - `update(&mut self, msg: Self::Message, ctx: &mut ModuleContext<'_>) -> Task<Self::Message>`
+    - `view<'a>(&'a self, tokens: &'a StyleTokens) -> Option<Element<'a, Self::Message>>`
+    - `subscription(&self) -> Subscription<Self::Message>` (`Subscription::none()` when idle)
+    - `register_search(&self, registry: &SearchRegistry)`
+    - `shutdown(&mut self)`
+
+C. Movable & pinnable pop-out windows (`src/surfaces/popout.rs`):
+  All detached/floating pop-outs (`WindowKind::StandaloneTabPopout`,
+  `media_popout`, `stickies`) share the unified `popout.rs` contract:
+    1. Visibility state machine (`PopoutVisibility`):
+       Effective visibility is:
+         `user_open && (pinned || dashboard_open)`
+       - Unpinned (`pinned == false`): hides when the dashboard closes and
+         restores automatically at its saved `(x, y)` when the dashboard reopens.
+       - Pinned (`pinned == true`): stays open across dashboard close/reopen.
+       - Explicit close (`close_explicit()`): sets `user_open = false` so it
+         stays closed until explicitly re-opened.
+    2. State & persistence (`PopoutWindowState` + `PopoutStore`):
+       - `PopoutStore` persists `{ pos: Option<(i32, i32)>, pinned: bool }`
+         per key to `~/.config/lily-dashboard/popouts.json` (900ms debounced).
+       - `resolved_pos(default_pos, win_size, monitor_bounds)` and
+         `clamp_saved_pos(...)` guarantee the window stays inside the monitor.
+    3. Header drag & pin controls:
+       - Wrap the pop-out title/header row in `popout_drag_handle(header, dragging, on_start)`.
+         Nested interactive buttons inside the header still receive clicks normally;
+         dragging only starts on empty header space (`PopoutDragHandle`).
+       - Place `popout_pin_btn(tokens, pinned, on_toggle_pin)` (`󰐃` / `󰤰`)
+         beside the close button (`×`).
+       - Drag motion reads `popout::hypr_cursor_pos()` over Hyprland's
+         `.socket.sock` (`cursorpos`) with surface-local delta fallback, and
+         `listen_popout_drag_events` is only subscribed while `is_dragging()` (`0 Hz` idle).
+    4. Layer-shell spawning & blur/shaders:
+       - Spawn via `iced::window::Id::unique()` + `Message::NewLayerShell { settings, id }`
+         using `Anchor::Top | Anchor::Left` and `popout::top_left_margin(x, y)`.
+       - Call `crate::core::blur::apply_surface_blur(namespace)` and submit
+         `blur::blur_option_for_rects_with_radius(...)` (paired with
+         `wrap_element_with_style_shaders` / `wrap_popover_with_style_shaders`).
+       - Close/hide via `Message::RemoveWindow(id)`.
+
+
+--------------------------------------------------------------------------------
+8. CUSTOM LAYOUTS (`.layout`) & `@dash-kind: shell` ESCAPE-HATCH MODULES
+--------------------------------------------------------------------------------
+
+A. Custom `.layout` files (`src/core/layout.rs`):
+  Style packages (`~/.config/lily-dashboard/styles/<stylename>/`) can ship an
+  optional `<stylename>.layout` file using `[Block]` headers and `Key: value`
+  lines (no semicolons). Edits hot-reload live via `notify`. Users can toggle
+  **Linked to Style** / **Unlinked** in `System -> Styling` or choose from 4
+  built-in presets: `Classic Sidebar`, `Top Command Bar`, `Centered Dossier`,
+  and `Floating HUD`.
+
+  Core addressable slots:
+    - `Trigger`       (optional; `Visible: false` for keybind-only setups)
+    - `Tab list`      (required, visible; adapts to horizontal/vertical)
+    - `Main panel`    (required, visible; hosts active tab view)
+    - `Detail pane`   (optional; opens dynamically for `Plans`, `SciCalc`, `Services`, `System`)
+    - `Workspaces`    (workspace pills + top capture/sticky/color-picker tools)
+    - `Tray`          (SNI system tray + battery/notification status strip)
+    - `Weather`       (weather badge + clock)
+    - `Power row`     (session Load/Save/Auto + 1–3 power buttons)
+    - `Reload button` (dashboard rebuild/restart button; `Footer` alias supported)
+
+  Supported keys & units:
+    - `[Layout]`: `Name: <label>`, `Mode: classic|custom`,
+      `Slide: left|right|top|bottom|fade|none`
+    - `Position:` / `Anchor:`:
+        * Relative: `below <Slot>`, `above <Slot>`, `left of <Slot>`,
+          `right of <Slot>` with optional alignment (`start`, `center`, `end`, `stretch`)
+        * Floating: `floating, <top|center|bottom> <left|center|right>, <x> <y>`
+        * Docked:   `docked <left|right|top|bottom>, <start|center|end>`
+    - `Gap:` / `Offset:` / `Width:` / `Height:` / `Size: <w> <h>`:
+        units `px`, `%`, `auto`, `fill`
+    - `Orientation: horizontal|vertical|auto`
+    - `Visible: true|false`
+    - `Always visible: true|false` (`Persistent:`) — stays visible when closed
+    - `Class: <css-class>` — adds an extra CSS class to that block's frame
+
+  Minimal `.layout` example:
+    [Layout]
+    Name: Spotlight HUD
+    Slide: fade
+
+    [Trigger]
+    Visible: false
+
+    [Workspaces]
+    Position: floating, top left, 24px 18px
+    Width: 340px
+    Height: 40px
+    Always visible: true
+
+    [Tab list]
+    Position: floating, top center, 0px 20px
+    Orientation: horizontal
+    Width: 46%
+    Height: 44px
+
+    [Main panel]
+    Position: below Tab list, center
+    Gap: 12px
+    Width: 580px
+    Height: 62%
+
+    [Detail pane]
+    Position: right of Main panel, stretch
+    Gap: 12px
+    Width: 400px
+
+  Parse errors, anchor cycles, or missing/hidden `Tab list` / `Main panel`
+  automatically fall back to `Classic Sidebar` with diagnostics in `System -> Styling`.
+
+B. `@dash-kind: shell` modules (`ShellModule` / `ShellContext` / `ShellHandle`):
+  When `.layout` is not expressive enough (radial launchers, custom `WlRegion`
+  shapes, or standalone floating tab layouts), author a `@dash-kind: shell`
+  module implementing `crate::core::module::ShellModule` and exporting:
+
+    // @dash-id: my_shell
+    // @dash-title: My Custom Shell
+    // @dash-kind: shell
+
+    pub fn build_shell() -> Box<dyn crate::core::module::DynShellModule>
+
+  `ShellModule` hooks:
+    - `id(&self)`, `title(&self)`
+    - `on_mount(&mut self, ctx: &ShellContext<'_>) -> Result<Task<Self::Message>, String>`
+    - `on_open_changed`, `on_tab_changed`, `on_monitor_changed`, `on_layout_refresh`, `on_event`
+    - `update(&mut self, msg: Self::Message, ctx: &ShellContext<'_>) -> Task<Self::Message>`
+    - `view<'a>(&'a self, ctx: &ShellContext<'a>) -> Element<'a, Self::Message>`
+    - `input_rects(&self, ctx)` / `blur_rects(&self, ctx) -> Option<Vec<ShellBlurRect>>`
+      (used for `SetInputRegion` and rounded-strip `BlurOption::Region`)
+    - `active_tab_rect`, `detail_pane_rect`, `wants_keyboard(open)`, `subscription(open)`, `on_teardown`
+
+  `ShellContext<'a>` / `ShellHandle` capabilities:
+    - `ctx.tabs()`, `ctx.active_tab()`, `ctx.is_open()`, `ctx.sidebar_badge(id)`
+    - `ctx.switch_tab(id)`, `ctx.ensure_tab_loaded(id)`, `ctx.kill_tab(id, reopen)`
+    - `ctx.mount_tab_standalone(id)` / `ctx.mount_tab_standalone_sized(id, w, h)`
+      (spawns a `WindowKind::StandaloneTabPopout` layer-shell window with `apply_surface_blur`)
+    - `ctx.set_open(bool)`, `ctx.toggle()`, `ctx.play_sound(name)`, `ctx.publish_custom_event(topic, payload)`
+    - `ctx.request_reload()`, `ctx.refresh_regions()`, `ctx.fallback_to_standard_shell()`
+    - `ctx.panel_style(classes)` and `ctx.wrap_with_style_shaders(content, style, padding, w, h, slot)`
+
+  Shell overrides are opt-in in `System -> Styling` or via CLI:
+    `lily-iced-spike --shell <id>` / `lily-iced-spike --shell default`
+
+
+--------------------------------------------------------------------------------
+9. STYLE PACKS (`.css`, `.sounds`, `.layout`, `tokens.json`, `ThemeModule`)
+--------------------------------------------------------------------------------
+
+Each Style Package lives in `~/.config/lily-dashboard/styles/<stylename>/`:
+
+  styles/<stylename>/
+    assets/
+      sounds/           Audio clips (.wav, .ogg, .flac, .mp3, .opus)
+      images/           Local images usable via url("assets/images/file.png")
+    shaders/
+      backdrop.wgsl     Optional WGSL backdrop shader (takes precedence over .frag)
+      backdrop.frag     Optional GLSL backdrop shader (translated via naga)
+      overlay.wgsl      Optional click-through WGSL foreground shader
+      overlay.frag      Optional click-through GLSL foreground shader
+      grade.conf        Optional color-grading preset/tweaks
+    <stylename>.css     Pure-Rust CSS subset rules
+    <stylename>.sounds  Event sound manifest (12 events)
+    <stylename>.layout  Optional plain-English layout definition
+    tokens.json         Optional numeric token overrides (panel_radius, card_radius,
+                        button_radius, border_width, surface_alpha)
+
+The entire `styles/` directory is watched recursively via `notify` (`src/style/watcher.rs`)
+so CSS, images, `.layout`, `shaders/`, and `.sounds` changes hot-reload live.
+
+A. Supported Pure-Rust CSS Subset (`src/style/css.rs`):
+  - 17 live `@define-color` variables (auto-recolored by active theme + color grade):
+      `@bg_main`, `@bg_pill`, `@bg_recessed`, `@bg_contrast`, `@fg_main`,
+      `@fg_muted`, `@accent`, `@accent2` (`@magenta`), `@selection`,
+      `@accent_15`, `@accent_24`, `@accent_38`, `@accent_55`,
+      `@fg_04`, `@fg_06`, `@fg_08`, `@fg_15`
+    (Custom `@define-color name expr;` declarations inside `.css` are also supported.)
+  - Color syntax: `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`,
+    `alpha(c, a)`, `transparent`, `white`, `black`.
+  - Properties: `background-color`, `background`, `background-image`
+    (`linear-gradient(...)`, `repeating-linear-gradient(...)`, `url(...)`, `none`),
+    `color`, `border`, `border-top`, `border-right`, `border-bottom`, `border-left`,
+    `border-color`, `border-*-color`, `border-width`, `border-radius` (1–4 corners),
+    `box-shadow` (outer glow and `inset`), `padding` (1–4 sides + per-side),
+    `opacity`, `font-weight`.
+  - Semantic classes: `.dash-box`, `.layout-block`, `.plan-detail-pane`,
+    `.sys-card`, `.fav-item-btn`, `.primary-btn`, `.plan-fmt-btn`,
+    `.plan-close-btn`, `.plan-line-del-btn`, `.plan-delete-menu-btn`,
+    `.sidebar-nav-btn`, `.sidebar-stateful-pip`, `.sidebar-folder-btn`,
+    `.sidebar-footer-btn`, `.power-btn`, `.ws-pill-btn`, `.top-tool-btn`,
+    `.popout-pin-btn`, `.floating-surface`, `.osd-card`, `.polkit-card`,
+    `.switcher-card`, `.notif-toast`, `.notif-center-card`, `.media-popout-card`,
+    `.sticky-card`.
+  - Pseudo/modifier states: `:hover`, `:focus`, `:focus-within`, `:active`,
+    `.active`, `.selected`, `.pinned`, `.armed`, `.loaded`, `.unloaded`.
+
+B. Live Per-Pack CSS Previews (`build_style_pack_preview`):
+  In `System -> Styling`, every style pack's selector button is rendered with
+  `style_pack_preview_btn`, which parses that pack's `<stylename>.css` (and
+  optional `tokens.json` `button_radius`) using `.plan-fmt-btn` rules across
+  idle, `:hover`, and `.active` states (falling back to `.primary-btn` for
+  custom packs). Style `.plan-fmt-btn` (and `.plan-fmt-btn.active` / `:hover`)
+  in your `.css` so your pack's live preview button matches its look.
+
+C. `.sounds` Event Manifest (`src/core/sounds.rs`):
+  Maps any of the 12 events to relative audio paths (comma-separated for random
+  variation, with optional `@ <gain>` multiplier):
+    `dash_open`, `dash_close`, `button_hover`, `button_click`, `tab_switch`,
+    `pane_open`, `pane_close`, `destructive_click`, `vim_mode`,
+    `notif_low`, `notif_normal`, `notif_critical`
+  Playback caches resolved paths in RAM and spawns non-blocking audio via
+  `pw-play` -> `paplay` -> `ffplay`.
+
+D. Tier 2 Compiled Style Packs (`@dash-kind: theme` / `ThemeModule`):
+  Advanced Rust style packs can declare `// @dash-kind: theme` and export
+  `pub fn build_theme() -> Box<dyn ThemeModule>` to override `patch_tokens`,
+  `override_frame_style`, `decorate_panel`, and `decorate_button`.
+
+
+--------------------------------------------------------------------------------
+10. WGSL & GLSL SHADERS + COLOR GRADING (`shaders/` DIRECTORY)
+--------------------------------------------------------------------------------
+
+Style packages can include a `shaders/` directory watched live via `notify`:
+  - `shaders/backdrop.wgsl` or `shaders/backdrop.frag`: Rendered behind
+    semi-transparent islands and pop-out/floating surfaces (`BackdropShader`).
+    `.wgsl` takes precedence over `.frag`. If neither exists, `lily-iced-spike`
+    uses the built-in rounded-SDF Aurora Grid shader.
+  - `shaders/overlay.wgsl` or `shaders/overlay.frag`: Click-through foreground
+    shader (`OverlayShader`) composited above widgets via `stack!`. `.wgsl`
+    takes precedence over `.frag`.
+  - `shaders/grade.conf`: Zero-extra-pass `ColorGradeMatrix` applied directly to
+    `StyleTokens` and shader palette uniforms when Color Grading is `Style Default`.
+  (Note: whole-UI offscreen `post.frag` / `post.wgsl` post-processing is deferred.)
+
+Built-in 128-byte std140 `ShaderUniforms` (`@group(0) @binding(0)`):
+  - `u_resolution` (`vec2<f32>` / `vec2`)    : Physical pixel size (`bounds * scale`)
+  - `u_mouse` (`vec2<f32>` / `vec2`)         : Local `[0..1]` cursor UV relative to
+                                               the shaded pane (bottom-left origin)
+  - `u_time` (`f32` / `float`)               : Elapsed active seconds
+  - `u_scale` (`f32` / `float`)              : Viewport scale factor
+  - `u_drawer_progress` (`f32` / `float`)    : Eased `0.0 -> 1.0` drawer transition
+  - `u_event_pulse` (`f32` / `float`)        : `1.0 -> 0.0` pulse decay (`dt * 2.2`)
+  - `u_bg_main`, `u_bg_pill`, `u_fg_main`,
+    `u_accent`, `u_accent2`, `u_selection`   : Live color-graded palette (`vec4`)
+
+Global Click-Reactive Ripples & Pacing:
+  - Whenever shaders are active on the main window or any shaded secondary/pop-out
+    window, `listen_shader_click` emits `Message::ShaderClickPulse(win_id)` on
+    left mouse presses, pulsing `u_event_pulse` to `1.0`. Combine `u_event_pulse`
+    with `u_mouse` inside your shader to drive click-reactive ripples across all
+    surfaces (there is no separate `u_click` uniform).
+  - `BackdropShader::update` ticks `ShaderClock` on `RedrawRequested` and
+    schedules `Action::request_redraw_at` without rebuilding `view()`. `System ->
+    Styling` exposes `30 FPS`, `60 FPS`, and `Monitor` (`cfg.shader_fps_cap`;
+    `ShaderClock` currently caps at `30` or `60` FPS), while drawer/handle/tab/
+    detail animations run at native monitor refresh via `iced::window::frames()`.
+  - When shaders are disabled, unlinked to `None`, or the drawer and all shaded
+    secondary windows are closed, no shader widget is mounted (`0 Hz` idle).
+
+Automatic Composite Wrapper & Rules for Writing Shaders:
+  - Output **premultiplied alpha**: `vec4<f32>(rgb * alpha, alpha)`.
+  - **Do NOT declare `@group(0) @binding(1)`**: `wrap_wgsl_composite`
+    automatically injects `@group(0) @binding(1) var<uniform> lily_comp` to
+    apply per-corner rounded SDF island masking, `Surface Opacity` alpha
+    attenuation, and sRGB-to-linear brightness parity across main islands and
+    floating surfaces.
+  - Native WGSL shaders must provide `@vertex fn vs_main` and `@fragment fn fs_main`.
+  - GLSL `.frag` shaders are preprocessed (`preprocess_glsl_fragment`: strips
+    `#version`, `precision`, standalone `v_uv`/`fragColor`, and bare built-in
+    uniforms; injects `#version 450` + `Uniforms` block; auto-wraps Shadertoy
+    `void mainImage(out vec4, in vec2)`) and translated to WGSL via `naga`.
+  - Compile/translation errors fall back cleanly and display exact diagnostics
+    in `System -> Styling`.
+
+Minimal WGSL backdrop starter (`shaders/backdrop.wgsl`):
+```wgsl
+struct Uniforms {
+    u_resolution: vec2<f32>,
+    u_mouse: vec2<f32>,
+    u_time: f32,
+    u_scale: f32,
+    u_drawer_progress: f32,
+    u_event_pulse: f32,
+    u_bg_main: vec4<f32>,
+    u_bg_pill: vec4<f32>,
+    u_fg_main: vec4<f32>,
+    u_accent: vec4<f32>,
+    u_accent2: vec4<f32>,
+    u_selection: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VertexOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
+    let x = f32(i32(idx & 1u) * 4 - 1);
+    let y = f32(i32(idx & 2u) * 2 - 1);
+    var out: VertexOut;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let res = max(u.u_resolution, vec2<f32>(1.0, 1.0));
+    let aspect = res.x / res.y;
+    let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
+    let m = vec2<f32>((u.u_mouse.x - 0.5) * aspect, (1.0 - u.u_mouse.y) - 0.5);
+    let d = length(p - m);
+    let ripple = sin(d * 24.0 - u.u_time * 10.0) * 0.5 + 0.5;
+    let pulse = u.u_event_pulse * exp(-d * 3.4) * (0.24 + 0.16 * ripple);
+    let col = mix(u.u_bg_main.rgb, u.u_accent.rgb, clamp(0.18 + pulse, 0.0, 0.75));
+    let alpha = clamp(0.38 + pulse * 0.35, 0.25, 0.65) * u.u_drawer_progress;
+    return vec4<f32>(col * alpha, alpha);
+}
+```
+
+`shaders/grade.conf` keys & presets (`src/shader/grade.rs`):
+  - `preset`        : `style`, `none`, `phosphor-green`, `amber-crt`, `sepia`,
+                      `high-contrast`, `monochrome`, `cyber-cool`, `warm-film`
+  - `contrast`      : float (`0.2..2.5`, default `1.0`)
+  - `brightness`    : float (`-0.6..0.6`, default `0.0`)
+  - `saturation`    : float (`0.0..2.5`, default `1.0`)
+  - `tint`          : hex `#rrggbb`
+  - `tint_strength` : float (`0.0..1.0`, default `0.16` when `tint` is set)
+
+
+--------------------------------------------------------------------------------
+11. TIPS, BEST PRACTICES & PUBLISHING MANIFEST (`<name>.txt`)
+--------------------------------------------------------------------------------
+
+  - Keep the UI thread responsive: offload subprocesses and I/O via
+    `crate::chrome::spawn_blocking_task` or async `Subscription` streams.
+  - Protect SSD wear: keep ephemeral caches in RAM or `/tmp` / `/dev/shm` /
+    `$XDG_RUNTIME_DIR`, and use `ModuleStorage` (900ms debounced atomic writes)
+    for persistent JSON preferences.
+  - Keep paths portable: use `crate::core::{home_dir, lily_config_dir,
+    xdg_config_dir, xdg_data_dir, bin_exists}` rather than hardcoded paths.
+  - Debug build failures: check `/tmp/lily-reload.log` whenever **Reload Dashboard**
+    reports a build error.
+  - Trust prompt: approved SHA-256 hashes are saved in
+    `~/.config/lily-dashboard/trusted_modules.json`. Type `I am not an idiot.`
+    to trust modified/new modules once, or `I am not an idiot. I am smart!` to
+    trust all future module edits (delete `trusted_modules.json` to re-enable).
+  - Publishing modules: always ship a companion `<name>.txt` manifest next to
+    `<name>.rs` documenting (1) plain-English summary, (2) crate imports &
+    `Dashpendencies`, (3) filesystem paths read/written, and (4) shell commands
+    & network endpoints contacted.

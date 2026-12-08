@@ -37,4 +37,18 @@ AGENTS.md
 
 .vscode/
 
-/lily-iced-spike/
+# Rust build output & isolated agent CARGO_HOME / TMPDIR / XDG dirs
+lily-iced-spike/target/
+lily-iced-spike/.cargo-home/
+lily-iced-spike/.tmp/
+
+# Rust/editor/profiling scratch files
+lily-iced-spike/**/*.rs.bk
+lily-iced-spike/**/*.log
+lily-iced-spike/**/*.profraw
+
+# Optional: uncomment if you want to keep AI workflow notes out of git
+lily-iced-spike/GEMINI.md
+.antigravity/
+.gemini/
+deferred_polish_post_parity_items.md
