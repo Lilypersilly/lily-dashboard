@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use iced::widget::{button, container, progress_bar, scrollable, slider, text_input, toggler};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::css::{with_alpha, CssPalette, CssShadow, ResolvedCssStyle, StyleSheet, WidgetState};
 use super::frame::{FrameStyle, PerSideBorders, SideBorder};
+use super::motion::{clamp_alpha, darken_color, lerp_color, scale_color_alpha};
 use crate::core::config::{self, AppConfig};
 use crate::core::themes;
 use crate::shader::{
@@ -261,18 +263,167 @@ fn css_palette_and_grade(
         bg_recessed: grade.apply_color(ThemePalette::parse_hex(&palette.bg_recessed, 1.0)),
         bg_contrast: grade.apply_color(ThemePalette::parse_hex(&palette.bg_contrast, 1.0)),
         fg_main: grade.apply_color(ThemePalette::parse_hex(&palette.fg_main, 1.0)),
-        fg_muted: grade.apply_color(ThemePalette::parse_hex(&palette.fg_muted, 0.92)),
+        fg_muted: grade.apply_color(ThemePalette::parse_hex(&palette.fg_muted, 1.0)),
         accent: grade.apply_color(ThemePalette::parse_hex(&palette.accent, 1.0)),
         accent2: grade.apply_color(ThemePalette::parse_hex(&palette.magenta, 1.0)),
         selection: grade.apply_color(ThemePalette::parse_hex(&palette.selection, 1.0)),
     };
-    let r_scale = (cfg.hyprland.rounding_scale as f32).clamp(0.0, 1.5);
+    let r_scale = (cfg.hyprland.rounding_scale as f32).clamp(0.0, 1.0);
     (palette, grade, grade_error, css_palette, r_scale)
 }
 
 pub fn css_palette_from_config(cfg: &AppConfig) -> (CssPalette, f32) {
     let (_, _, _, css_palette, r_scale) = css_palette_and_grade(cfg);
     (css_palette, r_scale)
+}
+
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn srgb_lerp(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color::from_rgba(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t,
+    )
+}
+
+#[inline]
+fn relative_luminance(c: Color) -> f32 {
+    0.2126 * srgb_to_linear(c.r) + 0.7152 * srgb_to_linear(c.g) + 0.0722 * srgb_to_linear(c.b)
+}
+
+#[inline]
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Computes an `(r, g, b, a)` color for wgpu's linear-space alpha blending over `bg`
+/// so the resulting composited sRGB pixel matches GTK4's sRGB-space blend `lerp(bg, fg, srgb_alpha)`.
+pub fn srgb_tint_for_linear_blend(bg: Color, fg: Color, srgb_alpha: f32) -> Color {
+    let a = srgb_alpha.clamp(0.0, 1.0);
+    if a <= 0.001 {
+        return Color::TRANSPARENT;
+    }
+    if a >= 0.999 {
+        return Color { a: 1.0, ..fg };
+    }
+    let t_srgb = [
+        bg.r * (1.0 - a) + fg.r * a,
+        bg.g * (1.0 - a) + fg.g * a,
+        bg.b * (1.0 - a) + fg.b * a,
+    ];
+    let t_lin = [
+        srgb_to_linear(t_srgb[0]),
+        srgb_to_linear(t_srgb[1]),
+        srgb_to_linear(t_srgb[2]),
+    ];
+    let d_lin = [
+        srgb_to_linear(bg.r),
+        srgb_to_linear(bg.g),
+        srgb_to_linear(bg.b),
+    ];
+
+    let mut a_eff = a;
+    for i in 0..3 {
+        if t_lin[i] < d_lin[i] && d_lin[i] > 1e-6 {
+            a_eff = a_eff.max((d_lin[i] - t_lin[i]) / d_lin[i]);
+        } else if t_lin[i] > d_lin[i] && (1.0 - d_lin[i]) > 1e-6 {
+            a_eff = a_eff.max((t_lin[i] - d_lin[i]) / (1.0 - d_lin[i]));
+        }
+    }
+    let a_eff = a_eff.clamp(0.001, 1.0);
+    let c_lin = [
+        (d_lin[0] + (t_lin[0] - d_lin[0]) / a_eff).clamp(0.0, 1.0),
+        (d_lin[1] + (t_lin[1] - d_lin[1]) / a_eff).clamp(0.0, 1.0),
+        (d_lin[2] + (t_lin[2] - d_lin[2]) / a_eff).clamp(0.0, 1.0),
+    ];
+    Color::from_rgba(
+        linear_to_srgb(c_lin[0]),
+        linear_to_srgb(c_lin[1]),
+        linear_to_srgb(c_lin[2]),
+        a_eff,
+    )
+}
+
+fn contrast_fg_against_palette(
+    bg: Color,
+    fg_main: Color,
+    bg_contrast: Color,
+) -> Color {
+    for cand in [fg_main, bg_contrast] {
+        if contrast_ratio(cand, bg) >= 4.5 {
+            return cand;
+        }
+    }
+    [
+        fg_main,
+        bg_contrast,
+        Color::WHITE,
+        Color::from_rgb8(0x11, 0x0d, 0x13),
+    ]
+    .into_iter()
+    .max_by(|a, b| {
+        contrast_ratio(*a, bg)
+            .partial_cmp(&contrast_ratio(*b, bg))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
+    .unwrap_or(Color::WHITE)
+}
+
+fn contrast_accent2_against_palette(
+    bg: Color,
+    accent2: Color,
+    fg_main: Color,
+    bg_contrast: Color,
+) -> Color {
+    if contrast_ratio(accent2, bg) >= 6.0 {
+        return accent2;
+    }
+    let target = contrast_fg_against_palette(bg, fg_main, bg_contrast);
+    for step in 1..=20 {
+        let t = (step as f32) * 0.05;
+        let cand = srgb_lerp(accent2, target, t);
+        if contrast_ratio(cand, bg) >= 6.0 {
+            return cand;
+        }
+    }
+    target
+}
+
+fn compensate_frame_css_bg(frame: &mut FrameStyle, css: &ResolvedCssStyle, ref_bg: Color) {
+    if css.background_gradient.is_none() && css.background_color.is_some() {
+        if let Some(Background::Color(c)) = frame.background {
+            if c.a > 0.001 && c.a < 0.999 {
+                frame.background = Some(Background::Color(srgb_tint_for_linear_blend(
+                    ref_bg, c, c.a,
+                )));
+            }
+        }
+    }
 }
 
 fn resolved_css_has_visuals(css: &ResolvedCssStyle) -> bool {
@@ -298,8 +449,9 @@ pub fn build_style_pack_preview(
 ) -> StylePackPreview {
     let sheet = StyleSheet::parse(raw_css, palette, style_dir);
     let preserve_pill = rounding_scale > 0.01;
-    let r_md = (10.0 * rounding_scale).clamp(0.0, 20.0);
+    let r_md = (7.0 * rounding_scale).clamp(0.0, 16.0);
     let r_chk = (5.0 * rounding_scale).clamp(0.0, 10.0);
+    let ref_bg = palette.bg_recessed;
 
     let mut base_r = r_md;
     if let Some(dir) = style_dir {
@@ -317,32 +469,58 @@ pub fn build_style_pack_preview(
         }
     }
 
+    let active_preview_fg = contrast_accent2_against_palette(
+        srgb_lerp(ref_bg, palette.accent, 0.24),
+        palette.accent2,
+        palette.fg_main,
+        palette.bg_contrast,
+    );
     let mut idle = FrameStyle {
-        background: Some(Background::Color(with_alpha(palette.fg_main, 0.08))),
+        background: Some(Background::Color(srgb_tint_for_linear_blend(
+            ref_bg,
+            palette.fg_main,
+            0.08,
+        ))),
         text_color: Some(palette.fg_main),
         borders: PerSideBorders::default(),
         radius: border::Radius::from(base_r),
         ..FrameStyle::default()
     };
     let mut hover = FrameStyle {
-        background: Some(Background::Color(with_alpha(palette.fg_main, 0.15))),
+        background: Some(Background::Color(srgb_tint_for_linear_blend(
+            ref_bg,
+            palette.fg_main,
+            0.15,
+        ))),
         ..idle.clone()
     };
     let mut pressed = FrameStyle {
-        background: Some(Background::Color(with_alpha(palette.accent, 0.24))),
-        text_color: Some(palette.accent2),
+        background: Some(Background::Color(srgb_tint_for_linear_blend(
+            ref_bg,
+            palette.accent,
+            0.24,
+        ))),
+        text_color: Some(active_preview_fg),
         ..idle.clone()
     };
 
     let mut active_idle = FrameStyle {
-        background: Some(Background::Color(with_alpha(palette.accent, 0.24))),
-        text_color: Some(palette.accent2),
+        background: Some(Background::Color(srgb_tint_for_linear_blend(
+            ref_bg,
+            palette.accent,
+            0.24,
+        ))),
+        text_color: Some(active_preview_fg),
         borders: PerSideBorders::default(),
         radius: border::Radius::from(base_r),
         ..FrameStyle::default()
     };
     let mut active_hover = FrameStyle {
-        background: Some(Background::Color(with_alpha(palette.accent, 0.38))),
+        background: Some(Background::Color(srgb_tint_for_linear_blend(
+            ref_bg,
+            palette.accent,
+            0.38,
+        ))),
         ..active_idle.clone()
     };
     let mut active_pressed = active_hover.clone();
@@ -373,11 +551,17 @@ pub fn build_style_pack_preview(
             hover_css = sheet.resolve_interactive(&["primary-btn"], active_hover_state);
         }
         idle.apply_css(&idle_css, rounding_scale, preserve_pill);
+        compensate_frame_css_bg(&mut idle, &idle_css, ref_bg);
         hover.apply_css(&hover_css, rounding_scale, preserve_pill);
+        compensate_frame_css_bg(&mut hover, &hover_css, ref_bg);
         pressed.apply_css(&hover_css, rounding_scale, preserve_pill);
+        compensate_frame_css_bg(&mut pressed, &hover_css, ref_bg);
         active_idle.apply_css(&idle_css, rounding_scale, preserve_pill);
+        compensate_frame_css_bg(&mut active_idle, &idle_css, ref_bg);
         active_hover.apply_css(&hover_css, rounding_scale, preserve_pill);
+        compensate_frame_css_bg(&mut active_hover, &hover_css, ref_bg);
         active_pressed.apply_css(&hover_css, rounding_scale, preserve_pill);
+        compensate_frame_css_bg(&mut active_pressed, &hover_css, ref_bg);
         if let Some(w) = idle_css.font_weight {
             font_weight = w;
             active_font_weight = w;
@@ -389,11 +573,17 @@ pub fn build_style_pack_preview(
                 let solid_hover_css =
                     sheet.resolve_interactive(&["plan-fmt-btn"], active_hover_state);
                 idle.apply_css(&solid_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut idle, &solid_css, ref_bg);
                 hover.apply_css(&solid_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut hover, &solid_hover_css, ref_bg);
                 pressed.apply_css(&solid_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut pressed, &solid_hover_css, ref_bg);
                 active_idle.apply_css(&solid_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_idle, &solid_css, ref_bg);
                 active_hover.apply_css(&solid_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_hover, &solid_hover_css, ref_bg);
                 active_pressed.apply_css(&solid_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_pressed, &solid_hover_css, ref_bg);
                 if hover.background == idle.background {
                     hover.background = Some(Background::Color(palette.accent));
                     active_hover.background = Some(Background::Color(palette.accent));
@@ -409,19 +599,25 @@ pub fn build_style_pack_preview(
                 let neon_active_hover_css =
                     sheet.resolve_interactive(&["plan-fmt-btn"], active_hover_state);
                 idle.apply_css(&neon_idle_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut idle, &neon_idle_css, ref_bg);
                 idle.text_color = Some(neon_idle_css.color.unwrap_or(palette.accent2));
                 hover.apply_css(&neon_active_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut hover, &neon_active_css, ref_bg);
                 hover.text_color = Some(neon_active_css.color.unwrap_or(palette.accent2));
                 pressed.apply_css(&neon_active_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut pressed, &neon_active_hover_css, ref_bg);
                 pressed.text_color =
                     Some(neon_active_hover_css.color.unwrap_or(palette.accent2));
 
                 active_idle.apply_css(&neon_active_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_idle, &neon_active_css, ref_bg);
                 active_idle.text_color = Some(neon_active_css.color.unwrap_or(palette.accent2));
                 active_hover.apply_css(&neon_active_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_hover, &neon_active_hover_css, ref_bg);
                 active_hover.text_color =
                     Some(neon_active_hover_css.color.unwrap_or(palette.accent2));
                 active_pressed.apply_css(&neon_active_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_pressed, &neon_active_hover_css, ref_bg);
                 active_pressed.text_color =
                     Some(neon_active_hover_css.color.unwrap_or(palette.accent2));
 
@@ -450,21 +646,29 @@ pub fn build_style_pack_preview(
                     ..FrameStyle::default()
                 };
                 hover = FrameStyle {
-                    background: Some(Background::Color(with_alpha(palette.fg_main, 0.08))),
+                    background: Some(Background::Color(srgb_tint_for_linear_blend(
+                        ref_bg,
+                        palette.fg_main,
+                        0.08,
+                    ))),
                     ..idle.clone()
                 };
                 let ghost_active_css = sheet.resolve_interactive(&["plan-fmt-btn"], active_state);
                 let ghost_active_hover_css =
                     sheet.resolve_interactive(&["plan-fmt-btn"], active_hover_state);
                 pressed.apply_css(&ghost_active_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut pressed, &ghost_active_css, ref_bg);
                 pressed.text_color = Some(ghost_active_css.color.unwrap_or(palette.accent2));
 
                 active_idle.apply_css(&ghost_active_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_idle, &ghost_active_css, ref_bg);
                 active_idle.text_color = Some(ghost_active_css.color.unwrap_or(palette.accent2));
                 active_hover.apply_css(&ghost_active_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_hover, &ghost_active_hover_css, ref_bg);
                 active_hover.text_color =
                     Some(ghost_active_hover_css.color.unwrap_or(palette.accent2));
                 active_pressed.apply_css(&ghost_active_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_pressed, &ghost_active_hover_css, ref_bg);
                 active_pressed.text_color =
                     Some(ghost_active_hover_css.color.unwrap_or(palette.accent2));
 
@@ -479,11 +683,17 @@ pub fn build_style_pack_preview(
                 let active_hover_css =
                     sheet.resolve_interactive(&["plan-fmt-btn"], active_hover_state);
                 idle.apply_css(&idle_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut idle, &idle_css, ref_bg);
                 hover.apply_css(&hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut hover, &hover_css, ref_bg);
                 pressed.apply_css(&active_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut pressed, &active_hover_css, ref_bg);
                 active_idle.apply_css(&active_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_idle, &active_css, ref_bg);
                 active_hover.apply_css(&active_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_hover, &active_hover_css, ref_bg);
                 active_pressed.apply_css(&active_hover_css, rounding_scale, preserve_pill);
+                compensate_frame_css_bg(&mut active_pressed, &active_hover_css, ref_bg);
                 if key_lower == "pill" && !preserve_pill {
                     let zero = border::Radius::from(0.0);
                     idle.radius = zero;
@@ -549,12 +759,12 @@ pub fn resolve_tokens_from_config(cfg: &AppConfig) -> StyleTokens {
 
     let (mut panel_radius, mut card_radius, mut button_radius, mut border_width) =
         match variant {
-            ButtonVariant::Tonal => (16.0, 12.0, 10.0, 1.5),
-            ButtonVariant::Outlined => (16.0, 12.0, 10.0, 1.5),
+            ButtonVariant::Tonal => (16.0, 12.0, 7.0, 1.5),
+            ButtonVariant::Outlined => (16.0, 12.0, 7.0, 1.5),
             ButtonVariant::Pill => (16.0, 12.0, 999.0, 1.5),
-            ButtonVariant::Solid => (14.0, 10.0, 8.0, 1.5),
-            ButtonVariant::Neon => (16.0, 12.0, 10.0, 1.8),
-            ButtonVariant::Ghost => (16.0, 12.0, 10.0, 1.0),
+            ButtonVariant::Solid => (14.0, 10.0, 7.0, 1.5),
+            ButtonVariant::Neon => (16.0, 12.0, 7.0, 1.8),
+            ButtonVariant::Ghost => (16.0, 12.0, 7.0, 1.0),
         };
 
     let mut style_dir = None;
@@ -579,13 +789,6 @@ pub fn resolve_tokens_from_config(cfg: &AppConfig) -> StyleTokens {
                     }
                     if let Some(b) = parsed.border_width {
                         border_width = b;
-                    }
-                }
-            } else {
-                let css_path = config::style_css_path(&pkg.key);
-                if let Ok(css) = fs::read_to_string(&css_path) {
-                    if let Some(r) = extract_css_px(&css, "border-radius:") {
-                        button_radius = r.clamp(2.0, 999.0);
                     }
                 }
             }
@@ -617,7 +820,7 @@ pub fn resolve_tokens_from_config(cfg: &AppConfig) -> StyleTokens {
     if let Some(r) = card_css.border_radius {
         card_radius = r.top_left;
     }
-    let btn_css = css.resolve(&["primary-btn", "sidebar-nav-btn"], WidgetState::default());
+    let btn_css = css.resolve(&["plan-fmt-btn", "primary-btn", "sidebar-nav-btn"], WidgetState::default());
     if let Some(r) = btn_css.border_radius {
         button_radius = r.top_left.clamp(0.0, 999.0);
     }
@@ -824,8 +1027,65 @@ impl StyleTokens {
     }
 
     pub fn fg_muted(&self) -> Color {
-        self.grade
-            .apply_color(ThemePalette::parse_hex(&self.palette.fg_muted, 0.92))
+        let raw = self
+            .grade
+            .apply_color(ThemePalette::parse_hex(&self.palette.fg_muted, 1.0));
+        let fg = self.fg_main();
+        let bg = self.bg_main(1.0);
+        let base = srgb_lerp(raw, fg, 0.30);
+        if contrast_ratio(base, bg) >= 5.5 {
+            return base;
+        }
+        let mut t = 0.32_f32;
+        while t <= 0.90 {
+            let cand = srgb_lerp(raw, fg, t);
+            if contrast_ratio(cand, bg) >= 5.5 {
+                return cand;
+            }
+            t += 0.02;
+        }
+        srgb_lerp(raw, fg, 0.90)
+    }
+
+    pub fn srgb_tint(&self, fg: Color, srgb_alpha: f32) -> Color {
+        srgb_tint_for_linear_blend(self.bg_recessed(1.0), fg, srgb_alpha)
+    }
+
+    pub fn fg_tint(&self, srgb_alpha: f32) -> Color {
+        self.srgb_tint(self.fg_main(), srgb_alpha)
+    }
+
+    pub fn accent_tint(&self, srgb_alpha: f32) -> Color {
+        self.srgb_tint(self.accent(1.0), srgb_alpha)
+    }
+
+    pub fn contrast_fg_for(&self, bg: Color) -> Color {
+        contrast_fg_against_palette(bg, self.fg_main(), self.bg_contrast(1.0))
+    }
+
+    pub fn on_accent_fg(&self) -> Color {
+        self.contrast_fg_for(self.accent(1.0))
+    }
+
+    pub fn on_selection_fg(&self) -> Color {
+        self.contrast_fg_for(self.selection(1.0))
+    }
+
+    pub fn contrast_accent2_on(&self, bg: Color) -> Color {
+        contrast_accent2_against_palette(
+            bg,
+            self.accent2(1.0),
+            self.fg_main(),
+            self.bg_contrast(1.0),
+        )
+    }
+
+    pub fn contrast_accent2(&self) -> Color {
+        self.contrast_accent2_on(self.bg_recessed(1.0))
+    }
+
+    pub fn subnote_color(&self) -> Color {
+        self.contrast_accent2_on(self.bg_recessed(1.0))
     }
 
     pub fn fg_alpha(&self, alpha: f32) -> Color {
@@ -971,22 +1231,141 @@ impl StyleTokens {
             self.panel_radius
         };
 
-        let mut frame = FrameStyle {
-            background: Some(Background::Color(bg)),
-            text_color: Some(self.fg_main()),
-            borders: PerSideBorders::uniform(bw, border_color),
-            radius: border::Radius::from(radius),
-            outer_shadows: vec![CssShadow {
+        let outer_shadows = if is_floating {
+            vec![self.floating_elevation_shadow()]
+        } else {
+            vec![CssShadow {
                 inset: false,
                 offset_x: 0.0,
                 offset_y: 2.0,
                 blur: 8.0,
                 spread: 0.0,
                 color: Color::from_rgba(0.0, 0.0, 0.0, 0.22),
-            }],
+            }]
+        };
+        let inset_shadows = if is_floating {
+            vec![self.floating_top_highlight()]
+        } else {
+            Vec::new()
+        };
+
+        let mut frame = FrameStyle {
+            background: Some(Background::Color(bg)),
+            text_color: Some(self.fg_main()),
+            borders: PerSideBorders::uniform(bw, border_color),
+            radius: border::Radius::from(radius),
+            outer_shadows,
+            inset_shadows,
             ..FrameStyle::default()
         };
         let css = self.css.resolve(classes, WidgetState::default());
+        frame.apply_css(&css, self.rounding_scale, false);
+        frame
+    }
+
+    pub fn is_light_theme(&self) -> bool {
+        relative_luminance(self.bg_main(1.0)) > 0.45
+    }
+
+    /// Grounded drop shadow for floating popups, context menus, and movable pop-out windows.
+    pub fn floating_elevation_shadow(&self) -> CssShadow {
+        let a = clamp_alpha(0.32 + 0.16 * clamp_alpha(self.surface_alpha));
+        CssShadow {
+            inset: false,
+            offset_x: 0.0,
+            offset_y: 6.0,
+            blur: 18.0,
+            spread: 0.0,
+            color: Color::from_rgba(0.0, 0.0, 0.0, a),
+        }
+    }
+
+    /// Whisper-subtle 1px top inset highlight (`~4-7%` white alpha on dark themes) scaled smoothly
+    /// across the active style pack and `surface_alpha`.
+    pub fn floating_top_highlight(&self) -> CssShadow {
+        let a = if self.is_light_theme() {
+            clamp_alpha(0.10 + 0.04 * clamp_alpha(self.surface_alpha))
+        } else {
+            let base = match self.button_variant {
+                ButtonVariant::Tonal | ButtonVariant::Ghost => 0.052,
+                ButtonVariant::Outlined | ButtonVariant::Pill | ButtonVariant::Solid => 0.062,
+                ButtonVariant::Neon => 0.068,
+            };
+            (base * (0.80 + 0.20 * clamp_alpha(self.surface_alpha))).clamp(0.04, 0.07)
+        };
+        CssShadow {
+            inset: true,
+            offset_x: 0.0,
+            offset_y: 1.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: Color::from_rgba(1.0, 1.0, 1.0, a),
+        }
+    }
+
+    /// Slightly deeper charcoal fill than surrounding cards for recessed wells (inputs, slider tracks, sunken cards).
+    pub fn recessed_well_bg(&self, alpha: f32) -> Color {
+        let a = clamp_alpha(alpha);
+        if self.is_light_theme() {
+            darken_color(self.bg_recessed(a), 0.04)
+        } else {
+            darken_color(self.bg_contrast(a), 0.14)
+        }
+    }
+
+    pub fn recessed_well_edge(&self) -> Color {
+        if self.is_light_theme() {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.08)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+        }
+    }
+
+    /// Sunken card style (e.g. `QUICK STATUS`) with a slightly deeper charcoal well and subtle inner depth.
+    pub fn recessed_card_frame_style(&self) -> FrameStyle {
+        let bg = self.recessed_well_bg((self.surface_alpha + 0.16).clamp(0.68, 0.94));
+        let borders = if self.style_key.eq_ignore_ascii_case("tonal") {
+            PerSideBorders::default()
+        } else {
+            let border_color = match self.button_variant {
+                ButtonVariant::Neon => self.accent(0.55),
+                ButtonVariant::Outlined => self.accent(0.42),
+                ButtonVariant::Ghost => self.accent(0.24),
+                _ => self.selection(0.40),
+            };
+            PerSideBorders::uniform(1.0, border_color)
+        };
+        let card_r = (10.0 * self.rounding_scale).clamp(0.0, 20.0);
+        let top_shadow_a = if self.is_light_theme() { 0.08 } else { 0.22 };
+        let bottom_catch_a = if self.is_light_theme() { 0.14 } else { 0.035 };
+        let mut frame = FrameStyle {
+            background: Some(Background::Color(bg)),
+            text_color: Some(self.fg_main()),
+            borders,
+            radius: border::Radius::from(card_r),
+            inset_shadows: vec![
+                CssShadow {
+                    inset: true,
+                    offset_x: 0.0,
+                    offset_y: 1.0,
+                    blur: 0.0,
+                    spread: 0.0,
+                    color: Color::from_rgba(0.0, 0.0, 0.0, top_shadow_a),
+                },
+                CssShadow {
+                    inset: true,
+                    offset_x: 0.0,
+                    offset_y: -1.0,
+                    blur: 0.0,
+                    spread: 0.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, bottom_catch_a),
+                },
+            ],
+            ..FrameStyle::default()
+        };
+        let css = self
+            .css
+            .resolve(&["sys-card", "plan-check-row"], WidgetState::default());
         frame.apply_css(&css, self.rounding_scale, false);
         frame
     }
@@ -1096,21 +1475,27 @@ impl StyleTokens {
     }
 
     pub fn context_menu_frame_style(&self) -> FrameStyle {
+        let (bw, border_col) = match self.button_variant {
+            ButtonVariant::Tonal => {
+                let col = if self.is_light_theme() {
+                    self.fg_alpha(0.08)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.065)
+                };
+                (1.0, col)
+            }
+            ButtonVariant::Ghost => (1.0, self.accent(0.35)),
+            _ => (1.2, self.accent(0.55)),
+        };
         let mut frame = FrameStyle {
             background: Some(Background::Color(
                 self.bg_main(self.surface_alpha.clamp(0.30, 1.0)),
             )),
             text_color: Some(self.fg_main()),
-            borders: PerSideBorders::uniform(1.2, self.accent(0.65)),
+            borders: PerSideBorders::uniform(bw, border_col),
             radius: border::Radius::from(self.card_radius),
-            outer_shadows: vec![CssShadow {
-                inset: false,
-                offset_x: 0.0,
-                offset_y: 6.0,
-                blur: 16.0,
-                spread: 0.0,
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.60),
-            }],
+            outer_shadows: vec![self.floating_elevation_shadow()],
+            inset_shadows: vec![self.floating_top_highlight()],
             ..FrameStyle::default()
         };
         let css = self
@@ -1122,21 +1507,23 @@ impl StyleTokens {
 
     pub fn primary_btn_frame_styles(&self) -> (FrameStyle, FrameStyle, FrameStyle) {
         let radius = border::Radius::from(self.button_radius);
+        let eff_idle = srgb_lerp(self.bg_recessed(1.0), self.accent(1.0), 0.24);
+        let eff_hover = srgb_lerp(self.bg_recessed(1.0), self.accent(1.0), 0.38);
         let base = FrameStyle {
-            background: Some(Background::Color(self.accent(0.24))),
-            text_color: Some(self.accent2(1.0)),
+            background: Some(Background::Color(self.accent_tint(0.24))),
+            text_color: Some(self.contrast_accent2_on(eff_idle)),
             borders: PerSideBorders::default(),
             radius,
             ..FrameStyle::default()
         };
         let hover = FrameStyle {
-            background: Some(Background::Color(self.accent(0.38))),
-            text_color: Some(self.fg_main()),
+            background: Some(Background::Color(self.accent_tint(0.38))),
+            text_color: Some(self.contrast_fg_for(eff_hover)),
             ..base.clone()
         };
         let pressed = FrameStyle {
             background: Some(Background::Color(self.selection(0.85))),
-            text_color: Some(self.fg_main()),
+            text_color: Some(self.on_selection_fg()),
             ..base.clone()
         };
         self.apply_css_interactive(&["primary-btn"], WidgetState::default(), base, hover, pressed)
@@ -1159,7 +1546,11 @@ impl StyleTokens {
 
         let (base, hover, pressed) = if is_nav {
             let radius = border::Radius::from(self.button_radius);
-            let idle_bg = None;
+            let idle_bg = if selected {
+                Some(Background::Color(self.accent_tint(0.11)))
+            } else {
+                None
+            };
             let fg = if selected {
                 self.fg_main()
             } else {
@@ -1173,12 +1564,12 @@ impl StyleTokens {
                 ..FrameStyle::default()
             };
             let hover = FrameStyle {
-                background: Some(Background::Color(self.accent(0.15))),
+                background: Some(Background::Color(self.accent_tint(0.15))),
                 text_color: Some(self.fg_main()),
                 ..base.clone()
             };
             let pressed = FrameStyle {
-                background: Some(Background::Color(self.accent(0.24))),
+                background: Some(Background::Color(self.accent_tint(0.24))),
                 text_color: Some(self.fg_main()),
                 ..base.clone()
             };
@@ -1186,14 +1577,14 @@ impl StyleTokens {
         } else if is_folder {
             let radius = border::Radius::from(self.button_radius);
             let idle_bg = if selected {
-                Some(Background::Color(self.accent(0.15)))
+                Some(Background::Color(self.accent_tint(0.15)))
             } else {
                 None
             };
             let fg = if selected {
                 self.fg_main()
             } else {
-                self.accent2(0.95)
+                self.contrast_accent2()
             };
             let base = FrameStyle {
                 background: idle_bg,
@@ -1203,12 +1594,12 @@ impl StyleTokens {
                 ..FrameStyle::default()
             };
             let hover = FrameStyle {
-                background: Some(Background::Color(self.accent(0.15))),
+                background: Some(Background::Color(self.accent_tint(0.15))),
                 text_color: Some(self.fg_main()),
                 ..base.clone()
             };
             let pressed = FrameStyle {
-                background: Some(Background::Color(self.accent(0.24))),
+                background: Some(Background::Color(self.accent_tint(0.24))),
                 text_color: Some(self.fg_main()),
                 ..base.clone()
             };
@@ -1223,11 +1614,11 @@ impl StyleTokens {
                 ..FrameStyle::default()
             };
             let hover = FrameStyle {
-                background: Some(Background::Color(self.accent(0.15))),
+                background: Some(Background::Color(self.accent_tint(0.15))),
                 ..base.clone()
             };
             let pressed = FrameStyle {
-                background: Some(Background::Color(self.accent(0.24))),
+                background: Some(Background::Color(self.accent_tint(0.24))),
                 ..base.clone()
             };
             (base, hover, pressed)
@@ -1238,24 +1629,27 @@ impl StyleTokens {
             } else {
                 None
             };
+            let sel_fg = self.on_selection_fg();
             let hover_bg = if selected {
                 self.selection(1.0)
             } else {
-                self.accent(0.15)
+                self.accent_tint(0.15)
             };
             let base = FrameStyle {
                 background: idle_bg,
-                text_color: Some(self.fg_main()),
+                text_color: Some(if selected { sel_fg } else { self.fg_main() }),
                 borders: PerSideBorders::default(),
                 radius,
                 ..FrameStyle::default()
             };
             let hover = FrameStyle {
                 background: Some(Background::Color(hover_bg)),
+                text_color: Some(if selected { sel_fg } else { self.fg_main() }),
                 ..base.clone()
             };
             let pressed = FrameStyle {
                 background: Some(Background::Color(self.selection(1.0))),
+                text_color: Some(sel_fg),
                 ..base.clone()
             };
             (base, hover, pressed)
@@ -1269,48 +1663,46 @@ impl StyleTokens {
                 ..FrameStyle::default()
             };
             let hover = FrameStyle {
-                background: Some(Background::Color(self.fg_alpha(0.15))),
+                background: Some(Background::Color(self.fg_tint(0.15))),
                 ..base.clone()
             };
             let pressed = FrameStyle {
-                background: Some(Background::Color(self.accent(0.24))),
+                background: Some(Background::Color(self.accent_tint(0.24))),
                 ..base.clone()
             };
             (base, hover, pressed)
         } else {
-            let radius_val = if is_top_tool && self.button_variant != ButtonVariant::Pill {
-                (9.0 * self.rounding_scale).max(0.0)
+            let radius_val = if (is_ws || is_top_tool) && self.button_variant != ButtonVariant::Pill {
+                self.button_radius.min((6.0 * self.rounding_scale).max(0.0))
             } else {
                 self.button_radius
             };
             let radius = border::Radius::from(radius_val);
             let idle_bg = if selected {
-                self.accent(0.24)
+                self.accent_tint(0.24)
             } else {
-                self.fg_alpha(0.08)
+                self.fg_tint(0.08)
             };
             let hover_bg = if selected {
-                self.accent(0.38)
+                self.accent_tint(0.38)
             } else {
-                self.fg_alpha(0.15)
+                self.fg_tint(0.15)
             };
+            let eff_active_bg = srgb_lerp(self.bg_recessed(1.0), self.accent(1.0), 0.24);
+            let active_fg = self.contrast_accent2_on(eff_active_bg);
             let fg = if is_ws {
                 if selected {
-                    self.accent2(1.0)
+                    active_fg
                 } else {
                     self.fg_muted()
                 }
-            } else if is_power || is_top_tool {
-                self.accent2(1.0)
-            } else if selected {
-                self.accent2(1.0)
+            } else if is_power || is_top_tool || selected {
+                active_fg
             } else {
                 self.fg_main()
             };
-            let hover_fg = if is_ws || selected {
-                self.accent2(1.0)
-            } else if is_power || is_top_tool {
-                self.accent2(1.0)
+            let hover_fg = if is_ws || is_power || is_top_tool || selected {
+                active_fg
             } else {
                 self.fg_main()
             };
@@ -1328,7 +1720,7 @@ impl StyleTokens {
                 ..base.clone()
             };
             let pressed = FrameStyle {
-                background: Some(Background::Color(self.accent(0.38))),
+                background: Some(Background::Color(self.accent_tint(0.38))),
                 text_color: Some(hover_fg),
                 ..base.clone()
             };
@@ -1377,8 +1769,24 @@ impl StyleTokens {
         mut hover: FrameStyle,
         mut pressed: FrameStyle,
     ) -> (FrameStyle, FrameStyle, FrameStyle) {
+        let ref_bg = self.bg_recessed(1.0);
+        let guard_opaque_fg = |frame: &mut FrameStyle, css: &ResolvedCssStyle| {
+            if css.color.is_none() {
+                if let Some(Background::Color(c)) = frame.background {
+                    if c.a >= 0.85 {
+                        let cur_fg = frame.text_color.unwrap_or_else(|| self.fg_main());
+                        if contrast_ratio(cur_fg, c) < 4.5 {
+                            frame.text_color = Some(self.contrast_fg_for(c));
+                        }
+                    }
+                }
+            }
+        };
+
         let idle_css = self.css.resolve_interactive(classes, state);
         idle.apply_css(&idle_css, self.rounding_scale, true);
+        compensate_frame_css_bg(&mut idle, &idle_css, ref_bg);
+        guard_opaque_fg(&mut idle, &idle_css);
 
         let hover_state = WidgetState {
             hover: true,
@@ -1386,6 +1794,16 @@ impl StyleTokens {
         };
         let hover_css = self.css.resolve_interactive(classes, hover_state);
         hover.apply_css(&hover_css, self.rounding_scale, true);
+        compensate_frame_css_bg(&mut hover, &hover_css, ref_bg);
+        if state.active
+            && hover_css.background_color == idle_css.background_color
+            && hover_css.background_color.is_some()
+            && idle.background == hover.background
+            && self.button_variant == ButtonVariant::Tonal
+        {
+            hover.background = Some(Background::Color(self.accent_tint(0.38)));
+        }
+        guard_opaque_fg(&mut hover, &hover_css);
 
         let active_state = WidgetState {
             hover: true,
@@ -1394,6 +1812,8 @@ impl StyleTokens {
         };
         let active_css = self.css.resolve_interactive(classes, active_state);
         pressed.apply_css(&active_css, self.rounding_scale, true);
+        compensate_frame_css_bg(&mut pressed, &active_css, ref_bg);
+        guard_opaque_fg(&mut pressed, &active_css);
 
         (idle, hover, pressed)
     }
@@ -1425,8 +1845,9 @@ impl StyleTokens {
     }
 
     pub fn pill_badge_style(&self) -> impl Fn(&Theme) -> container::Style {
-        let bg = self.accent(0.24);
-        let fg = self.accent2(1.0);
+        let bg = self.accent_tint(0.24);
+        let eff_bg = srgb_lerp(self.bg_recessed(1.0), self.accent(1.0), 0.24);
+        let fg = self.contrast_accent2_on(eff_bg);
         let r = (6.0 * self.rounding_scale).max(4.0);
         move |_theme| container::Style {
             text_color: Some(fg),
@@ -1601,6 +2022,13 @@ impl StyleTokens {
     }
 
     pub fn input_style(&self) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+        self.animated_input_style(Arc::new(AtomicU32::new(0)))
+    }
+
+    pub fn animated_input_style(
+        &self,
+        focus_t: Arc<AtomicU32>,
+    ) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
         let entry_idle = self
             .css
             .resolve_with_context(Some("entry"), &[], &[], WidgetState::default());
@@ -1613,37 +2041,65 @@ impl StyleTokens {
                 ..WidgetState::default()
             },
         );
-        let bg = entry_idle
-            .background_color
-            .unwrap_or_else(|| self.bg_recessed(0.94));
+        let is_tonal = self.button_variant == ButtonVariant::Tonal
+            && self.style_key.eq_ignore_ascii_case("tonal");
+        let bg_idle = entry_idle.background_color.unwrap_or_else(|| {
+            if is_tonal {
+                self.recessed_well_bg(0.86)
+            } else {
+                self.recessed_well_bg(0.94)
+            }
+        });
+        let bg_focus = entry_focus.background_color.unwrap_or_else(|| {
+            if is_tonal {
+                self.recessed_well_bg(0.94)
+            } else {
+                bg_idle
+            }
+        });
         let fg = entry_idle.color.unwrap_or_else(|| self.fg_main());
         let placeholder = self.fg_muted();
         let selection = self.selection(0.55);
-        let border_idle = entry_idle
-            .border_top
-            .map(|b| b.color)
-            .unwrap_or_else(|| self.accent(0.35));
-        let border_hover = self.accent(0.65);
+        let border_idle = entry_idle.border_top.map(|b| b.color).unwrap_or_else(|| {
+            if is_tonal {
+                Color::TRANSPARENT
+            } else {
+                self.accent_tint(0.35)
+            }
+        });
+        let border_hover = if is_tonal {
+            self.fg_tint(0.18)
+        } else {
+            self.accent_tint(0.55)
+        };
         let border_focus = entry_focus
             .border_top
             .map(|b| b.color)
-            .unwrap_or_else(|| self.accent(1.0));
+            .unwrap_or_else(|| self.accent(0.78));
         let bw = entry_idle.border_top.map(|b| b.width).unwrap_or(1.0);
         let radius = entry_idle
             .border_radius
             .map(|r| (r.top_left * self.rounding_scale).max(0.0))
-            .unwrap_or_else(|| (9.0 * self.rounding_scale).max(0.0));
+            .unwrap_or_else(|| (7.0 * self.rounding_scale).max(0.0));
         move |_theme, status| {
-            let border_col = match status {
-                text_input::Status::Focused { .. } => border_focus,
-                text_input::Status::Hovered => border_hover,
-                _ => border_idle,
+            let t = clamp_alpha(f32::from_bits(focus_t.load(Ordering::Relaxed)));
+            let is_focused = matches!(status, text_input::Status::Focused { .. });
+            let is_hovered = matches!(status, text_input::Status::Hovered);
+            let eff_t = if t > 0.005 {
+                t
+            } else if is_focused {
+                1.0
+            } else {
+                0.0
             };
+            let rest_border = if is_hovered { border_hover } else { border_idle };
+            let bg = lerp_color(bg_idle, bg_focus, eff_t);
+            let border_col = lerp_color(rest_border, border_focus, eff_t);
             text_input::Style {
                 background: Background::Color(bg),
                 border: Border {
                     color: border_col,
-                    width: bw,
+                    width: bw + 0.35 * eff_t,
                     radius: border::Radius::from(radius),
                 },
                 icon: placeholder,
@@ -1669,7 +2125,7 @@ impl StyleTokens {
     }
 
     pub fn progress_style(&self) -> impl Fn(&Theme) -> progress_bar::Style {
-        let bg = self.fg_alpha(0.08);
+        let bg = self.fg_tint(0.08);
         let bar = self.accent2(1.0);
         let r = (6.0 * self.rounding_scale).max(0.0);
         move |_theme| progress_bar::Style {
@@ -1685,13 +2141,19 @@ impl StyleTokens {
 
     pub fn slider_style(&self) -> impl Fn(&Theme, slider::Status) -> slider::Style {
         let rail_active = self.accent2(1.0);
-        let rail_bg = self.fg_alpha(0.08);
-        let handle_bg = self.bg_main(1.0);
-        let border_col = self.accent2(1.0);
+        let rail_bg = self.recessed_well_bg(0.94);
+        let rail_border = self.recessed_well_edge();
+        let handle_idle = self.bg_main(1.0);
+        let handle_hover = self.bg_pill(1.0);
+        let handle_drag = self.accent_tint(0.34);
+        let border_idle = self.accent2(0.92);
+        let border_hover = self.accent2(1.0);
+        let border_drag = lerp_color(self.accent2(1.0), self.fg_main(), 0.35);
         move |_theme, status| {
-            let radius = match status {
-                slider::Status::Hovered | slider::Status::Dragged => 7.0,
-                slider::Status::Active => 6.0,
+            let (radius, border_width, handle_bg, border_color) = match status {
+                slider::Status::Dragged => (8.4, 2.5, handle_drag, border_drag),
+                slider::Status::Hovered => (7.4, 2.2, handle_hover, border_hover),
+                slider::Status::Active => (6.0, 2.0, handle_idle, border_idle),
             };
             slider::Style {
                 rail: slider::Rail {
@@ -1701,15 +2163,69 @@ impl StyleTokens {
                     ),
                     width: 6.0,
                     border: Border {
+                        color: rail_border,
+                        width: 1.0,
                         radius: border::Radius::from(999.0),
-                        ..Border::default()
                     },
                 },
                 handle: slider::Handle {
                     shape: slider::HandleShape::Circle { radius },
                     background: Background::Color(handle_bg),
-                    border_width: 2.0,
-                    border_color: border_col,
+                    border_width,
+                    border_color,
+                },
+            }
+        }
+    }
+
+    pub fn animated_slider_style(
+        &self,
+        motion_bits: Arc<AtomicU64>,
+    ) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+        let rail_active = self.accent2(1.0);
+        let rail_bg = self.recessed_well_bg(0.94);
+        let rail_border = self.recessed_well_edge();
+        let handle_idle = self.bg_main(1.0);
+        let handle_hover = self.bg_pill(1.0);
+        let handle_drag = self.accent_tint(0.34);
+        let border_idle = self.accent2(0.92);
+        let border_hover = self.accent2(1.0);
+        let border_drag = lerp_color(self.accent2(1.0), self.fg_main(), 0.35);
+        move |_theme, status| {
+            let bits = motion_bits.load(Ordering::Relaxed);
+            let mut hover_t = clamp_alpha(f32::from_bits((bits & 0xFFFF_FFFF) as u32));
+            let mut drag_t = clamp_alpha(f32::from_bits(((bits >> 32) & 0xFFFF_FFFF) as u32));
+            if matches!(status, slider::Status::Hovered | slider::Status::Dragged)
+                && hover_t < 0.01
+            {
+                hover_t = 1.0;
+            }
+            if matches!(status, slider::Status::Dragged) && drag_t < 0.01 {
+                drag_t = 1.0;
+            }
+            let radius = 6.0 + 1.4 * hover_t + 1.0 * drag_t;
+            let border_width = 2.0 + 0.25 * hover_t + 0.45 * drag_t;
+            let handle_bg = lerp_color(lerp_color(handle_idle, handle_hover, hover_t), handle_drag, drag_t);
+            let border_color =
+                lerp_color(lerp_color(border_idle, border_hover, hover_t), border_drag, drag_t);
+            slider::Style {
+                rail: slider::Rail {
+                    backgrounds: (
+                        Background::Color(rail_active),
+                        Background::Color(rail_bg),
+                    ),
+                    width: 6.0,
+                    border: Border {
+                        color: rail_border,
+                        width: 1.0,
+                        radius: border::Radius::from(999.0),
+                    },
+                },
+                handle: slider::Handle {
+                    shape: slider::HandleShape::Circle { radius },
+                    background: Background::Color(handle_bg),
+                    border_width,
+                    border_color,
                 },
             }
         }
@@ -1717,7 +2233,7 @@ impl StyleTokens {
 
     pub fn eq_fader_style(&self) -> impl Fn(&Theme, slider::Status) -> slider::Style {
         let rail_active = self.accent2(1.0);
-        let rail_bg = self.bg_main(0.92);
+        let rail_bg = self.recessed_well_bg(0.94);
         let rail_border = self.accent(0.24);
         let r_sliv = (4.0 * self.rounding_scale).max(0.0);
         let handle_idle_bg = self.bg_pill(1.0);
@@ -1757,10 +2273,10 @@ impl StyleTokens {
     }
 
     pub fn toggler_style(&self) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
-        let bg_off = self.fg_alpha(0.10);
-        let bg_off_hover = self.fg_alpha(0.16);
-        let bg_on = self.accent(0.45);
-        let bg_on_hover = self.accent(0.58);
+        let bg_off = self.fg_tint(0.10);
+        let bg_off_hover = self.fg_tint(0.16);
+        let bg_on = self.accent_tint(0.45);
+        let bg_on_hover = self.accent_tint(0.58);
         let fg_off = self.fg_muted();
         let fg_on = self.accent2(1.0);
         let border_on = self.accent(0.55);
@@ -1797,15 +2313,22 @@ impl StyleTokens {
     }
 
     pub fn scrollable_style(&self) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
-        let scroller_idle = Color::TRANSPARENT;
-        let scroller_pane_hover = self.accent2(0.18);
-        let scroller_hover = self.accent2(0.68);
-        let scroller_drag = self.accent2(0.85);
+        self.fading_scrollable_style(Arc::new(AtomicU32::new(1.0_f32.to_bits())))
+    }
+
+    pub fn fading_scrollable_style(
+        &self,
+        fade_alpha: Arc<AtomicU32>,
+    ) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+        let scroller_base = lerp_color(self.fg_alpha(0.45), self.accent2(0.55), 0.35);
+        let scroller_hover = self.accent2(0.75);
+        let scroller_drag = self.accent2(0.92);
         let fg_text = self.fg_main();
         let auto_bg = self.bg_recessed(0.92);
         let auto_border = self.accent(0.45);
         move |_theme, status| {
-            let (v_col, h_col) = match status {
+            let alpha = clamp_alpha(f32::from_bits(fade_alpha.load(Ordering::Relaxed)));
+            let (v_base, h_base) = match status {
                 scrollable::Status::Hovered {
                     is_vertical_scrollbar_hovered,
                     is_horizontal_scrollbar_hovered,
@@ -1814,12 +2337,12 @@ impl StyleTokens {
                     if is_vertical_scrollbar_hovered {
                         scroller_hover
                     } else {
-                        scroller_pane_hover
+                        scroller_base
                     },
                     if is_horizontal_scrollbar_hovered {
                         scroller_hover
                     } else {
-                        scroller_pane_hover
+                        scroller_base
                     },
                 ),
                 scrollable::Status::Dragged {
@@ -1830,15 +2353,25 @@ impl StyleTokens {
                     if is_vertical_scrollbar_dragged {
                         scroller_drag
                     } else {
-                        scroller_pane_hover
+                        scroller_base
                     },
                     if is_horizontal_scrollbar_dragged {
                         scroller_drag
                     } else {
-                        scroller_pane_hover
+                        scroller_base
                     },
                 ),
-                scrollable::Status::Active { .. } => (scroller_idle, scroller_idle),
+                scrollable::Status::Active { .. } => (scroller_base, scroller_base),
+            };
+            let v_col = if alpha <= 0.002 {
+                Color::TRANSPARENT
+            } else {
+                scale_color_alpha(v_base, alpha)
+            };
+            let h_col = if alpha <= 0.002 {
+                Color::TRANSPARENT
+            } else {
+                scale_color_alpha(h_base, alpha)
             };
             let mk_rail = |col: Color| scrollable::Rail {
                 background: None,
@@ -2003,14 +2536,14 @@ mod tests {
             include_str!("../../../assets/css/ghost.css"),
         );
 
-        assert_eq!(tonal.idle.radius.top_left, 10.0);
+        assert_eq!(tonal.idle.radius.top_left, 7.0);
         assert_eq!(tonal.idle.effective_border().width, 0.0);
 
         assert_eq!(outlined.idle.effective_border().width, 1.0);
         assert!(outlined.idle.effective_border().color.a > 0.2);
 
         assert_eq!(pill.idle.radius.top_left, 999.0);
-        assert_eq!(tonal.idle.radius.top_left, 10.0);
+        assert_eq!(tonal.idle.radius.top_left, 7.0);
 
         assert_eq!(solid.idle.background, Some(Background::Color(pal.accent2)));
         assert_eq!(solid.idle.text_color, Some(pal.bg_contrast));
@@ -2074,6 +2607,138 @@ mod tests {
             assert!(row28 >= prev_row);
             prev_fs = fs14;
             prev_row = row28;
+        }
+    }
+
+    #[test]
+    fn srgb_tint_matches_gtk4_srgb_blend_on_dark_and_light_themes() {
+        let simulate_wgpu = |bg: Color, src: Color| -> (u8, u8, u8) {
+            let a = src.a.clamp(0.0, 1.0);
+            let r_lin = srgb_to_linear(bg.r) * (1.0 - a) + srgb_to_linear(src.r) * a;
+            let g_lin = srgb_to_linear(bg.g) * (1.0 - a) + srgb_to_linear(src.g) * a;
+            let b_lin = srgb_to_linear(bg.b) * (1.0 - a) + srgb_to_linear(src.b) * a;
+            (
+                (linear_to_srgb(r_lin) * 255.0).round() as u8,
+                (linear_to_srgb(g_lin) * 255.0).round() as u8,
+                (linear_to_srgb(b_lin) * 255.0).round() as u8,
+            )
+        };
+        let gtk_srgb = |bg: Color, fg: Color, a: f32| -> (u8, u8, u8) {
+            (
+                ((bg.r * (1.0 - a) + fg.r * a) * 255.0).round() as u8,
+                ((bg.g * (1.0 - a) + fg.g * a) * 255.0).round() as u8,
+                ((bg.b * (1.0 - a) + fg.b * a) * 255.0).round() as u8,
+            )
+        };
+
+        let dark_bg = Color::from_rgb8(0x14, 0x10, 0x16);
+        let dark_fg = Color::from_rgb8(0xfe, 0xe4, 0xff);
+        let dark_acc = Color::from_rgb8(0xe9, 0x75, 0xca);
+
+        let fg08 = srgb_tint_for_linear_blend(dark_bg, dark_fg, 0.08);
+        assert_eq!(simulate_wgpu(dark_bg, fg08), gtk_srgb(dark_bg, dark_fg, 0.08));
+        assert_eq!(simulate_wgpu(dark_bg, fg08), (39, 33, 41));
+
+        let acc24 = srgb_tint_for_linear_blend(dark_bg, dark_acc, 0.24);
+        assert_eq!(simulate_wgpu(dark_bg, acc24), gtk_srgb(dark_bg, dark_acc, 0.24));
+        assert_eq!(simulate_wgpu(dark_bg, acc24), (71, 40, 65));
+
+        let light_bg = Color::from_rgb8(0xf3, 0xc6, 0xfb);
+        let light_fg = Color::from_rgb8(0x33, 0x29, 0x36);
+        let light_fg08 = srgb_tint_for_linear_blend(light_bg, light_fg, 0.08);
+        assert_eq!(
+            simulate_wgpu(light_bg, light_fg08),
+            gtk_srgb(light_bg, light_fg, 0.08)
+        );
+    }
+
+    #[test]
+    fn tonal_buttons_and_inputs_have_moderate_radius_and_no_idle_pink_border() {
+        let tokens = tokens_with_css("tonal", include_str!("../../../assets/css/tonal.css"));
+        assert_eq!(tokens.button_radius, 7.0);
+        assert!(tokens.button_radius < 9.0);
+
+        let (ws_idle, _, _) =
+            tokens.secondary_btn_frame_styles(&["ws-pill-btn"], WidgetState::default(), false);
+        assert!(ws_idle.radius.top_left <= 6.0);
+
+        let style_fn = tokens.input_style();
+        let idle_input = style_fn(&tokens.iced_theme(), text_input::Status::Active);
+        assert_eq!(idle_input.border.color, Color::TRANSPARENT);
+    }
+
+    #[test]
+    fn text_contrast_tokens_and_on_accent_fg_meet_wcag_floors() {
+        for preset in [
+            "marshmellow-dark",
+            "tokyo-night",
+            "one-dark",
+            "marshmellow-light",
+            "catppuccin-mocha",
+            "catppuccin-latte",
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.theme_preset = preset.to_string();
+            let tokens = resolve_tokens_from_config(&cfg);
+            let muted = tokens.fg_muted();
+            assert_eq!(muted.a, 1.0, "fg_muted alpha should be 1.0 for {}", preset);
+            assert!(
+                contrast_ratio(muted, tokens.bg_main(1.0)) >= 5.5,
+                "fg_muted contrast too low on {}",
+                preset
+            );
+            assert!(
+                contrast_ratio(tokens.subnote_color(), tokens.bg_recessed(1.0)) >= 6.0,
+                "subnote_color contrast too low on {}",
+                preset
+            );
+            assert!(
+                contrast_ratio(tokens.on_selection_fg(), tokens.selection(1.0)) >= 4.5,
+                "on_selection_fg contrast too low on {}",
+                preset
+            );
+            assert!(
+                contrast_ratio(tokens.on_accent_fg(), tokens.accent(1.0)) >= 4.5,
+                "on_accent_fg contrast too low on {}",
+                preset
+            );
+        }
+    }
+
+    #[test]
+    fn floating_elevation_and_recessed_wells_scale_safely_across_opacity_and_packs() {
+        let mut prev_shadow_a = 0.0_f32;
+        for alpha in [0.30_f64, 0.65, 0.99] {
+            let mut cfg = AppConfig::default();
+            cfg.theme_preset = "marshmellow-dark".to_string();
+            cfg.hyprland.glass_opacity = alpha;
+            for style_key in ["tonal", "outlined", "pill", "solid", "neon", "ghost"] {
+                cfg.button_style = style_key.to_string();
+                let tokens = resolve_tokens_from_config(&cfg);
+                let hl = tokens.floating_top_highlight();
+                assert!(
+                    (0.04..=0.07).contains(&hl.color.a),
+                    "dark top highlight alpha {} out of 4-7% band for {} at {}",
+                    hl.color.a,
+                    style_key,
+                    alpha
+                );
+                let well = tokens.recessed_well_bg(0.90);
+                let main_bg = tokens.bg_main(1.0);
+                assert!(
+                    relative_luminance(well) <= relative_luminance(main_bg),
+                    "recessed well should be deeper than main bg for {}",
+                    style_key
+                );
+                if style_key == "tonal" {
+                    assert_eq!(tokens.recessed_card_frame_style().effective_border().width, 0.0);
+                }
+            }
+            let tokens = resolve_tokens_from_config(&cfg);
+            let sh = tokens.floating_elevation_shadow();
+            assert!(sh.color.a >= prev_shadow_a);
+            assert!(sh.offset_y > 0.0 && sh.blur > 0.0);
+            prev_shadow_a = sh.color.a;
         }
     }
 }

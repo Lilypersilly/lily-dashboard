@@ -40,7 +40,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "calendar",
             title: "Calendar",
-            icon: "󰃭",
+            icon: "\u{f00ed}",
             lifecycle: ModuleLifecycle::Stateless,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -56,7 +56,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "clipboard",
             title: "Clipboard",
-            icon: "󰅌",
+            icon: "\u{f014c}",
             lifecycle: ModuleLifecycle::Stateless,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -72,7 +72,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "drive",
             title: "Drive",
-            icon: "󰕒",
+            icon: "\u{f0552}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -88,7 +88,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "favs",
             title: "Favorites",
-            icon: "󰓎",
+            icon: "\u{f04ce}",
             lifecycle: ModuleLifecycle::VisibleOnly,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -104,7 +104,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "run",
             title: "Run",
-            icon: "󰀻",
+            icon: "\u{f003b}",
             lifecycle: ModuleLifecycle::Stateless,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -120,7 +120,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "locker",
             title: "Locker",
-            icon: "󰌾",
+            icon: "\u{f033e}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -136,7 +136,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "music",
             title: "Music",
-            icon: "󰝚",
+            icon: "\u{f075a}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -152,7 +152,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "passwords",
             title: "Passwords",
-            icon: "󰌋",
+            icon: "\u{f030b}",
             lifecycle: ModuleLifecycle::Stateless,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -168,7 +168,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "plans",
             title: "Plans",
-            icon: "󰠮",
+            icon: "\u{f082e}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -184,7 +184,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "scicalc",
             title: "SciCalc",
-            icon: "󰪚",
+            icon: "\u{f0a9a}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -200,7 +200,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "services",
             title: "Services",
-            icon: "󰒓",
+            icon: "\u{f0493}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -216,7 +216,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "system",
             title: "System",
-            icon: "󰒓",
+            icon: "\u{f0493}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -232,7 +232,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "tasks",
             title: "Tasks",
-            icon: "󰍛",
+            icon: "\u{f035b}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -248,7 +248,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "timers",
             title: "Timers",
-            icon: "󰔟",
+            icon: "\u{f051f}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,
@@ -264,7 +264,7 @@ pub fn all_modules() -> Vec<ModuleDescriptor> {
         ModuleDescriptor {
             id: "usb",
             title: "USB Drives",
-            icon: "󱊟",
+            icon: "\u{f129f}",
             lifecycle: ModuleLifecycle::Stateful,
             kind: ModuleKind::Tab,
             is_headless: false,

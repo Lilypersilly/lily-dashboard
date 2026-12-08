@@ -43,6 +43,7 @@ use crate::core::sounds::{self, SoundEvent};
 use crate::shader::{BackdropShader, OverlayShader};
 use crate::style::frame::StyledFrame;
 use crate::style::widgets::{icon_text, line_del_btn, plan_fmt_btn, primary_btn, themed_scrollable};
+use crate::style::PopupEntrance;
 use crate::style::StyleTokens;
 
 pub const POLKIT_NAMESPACE: &str = "lily-iced-polkit";
@@ -1904,7 +1905,7 @@ impl PolkitState {
                     .style(container::transparent),
             )
             .on_press(PolkitMsg::CloseIdentityMenu);
-            let menu_layer = container(menu_card)
+            let menu_layer = container(PopupEntrance::new(9, menu_card))
                 .padding(iced::Padding {
                     top: 132.0,
                     left: 52.0,

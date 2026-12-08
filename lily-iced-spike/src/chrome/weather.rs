@@ -20,7 +20,7 @@ use crate::style::widgets::{
     sidebar_footer_btn, subheading, subnote, sys_card, themed_input, themed_scrollable,
     top_tool_btn,
 };
-use crate::style::StyleTokens;
+use crate::style::{PopupEntrance, StyleTokens};
 
 pub const WEATHER_SEARCH_INPUT_ID: &str = "weather-city-search";
 
@@ -442,19 +442,25 @@ impl WeatherState {
         if !self.popover_open {
             return None;
         }
-        Some(wrap_popover_with_style_shaders(
-            container(self.view_content(tokens))
-                .height(Length::Fixed(376.0))
-                .into(),
-            tokens.context_menu_frame_style(),
-            8,
-            328.0,
-            slot,
-            shaders_active,
-            tokens,
-            backdrop,
-            overlay,
-        ))
+        Some(
+            PopupEntrance::new(
+                8,
+                wrap_popover_with_style_shaders(
+                    container(self.view_content(tokens))
+                        .height(Length::Fixed(376.0))
+                        .into(),
+                    tokens.context_menu_frame_style(),
+                    8,
+                    328.0,
+                    slot,
+                    shaders_active,
+                    tokens,
+                    backdrop,
+                    overlay,
+                ),
+            )
+            .into(),
+        )
     }
 
     fn view_content<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, WeatherMsg> {
@@ -665,21 +671,34 @@ impl WeatherState {
                 let lo = data.daily.temperature_2m_min[i];
                 let rain = data.daily.precipitation_probability_max[i];
 
+                let selected = i == idx;
                 let mut r = row![
                     text(d_lbl).size(tokens.fs(12.0)).width(Length::Fixed(42.0)),
-                    icon_text(tokens, dg, 12.0).color(tokens.accent2(1.0)),
+                    icon_text(tokens, dg, 12.0).color(if selected {
+                        tokens.on_selection_fg()
+                    } else {
+                        tokens.contrast_accent2()
+                    }),
                     text(dd).size(tokens.fs(12.0)).width(Length::Fill),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
 
                 if rain > 0 {
-                    r = r.push(subnote(tokens, format!("{}%", rain)));
+                    if selected {
+                        r = r.push(
+                            text(format!("{}%", rain))
+                                .size(tokens.fs(12.0))
+                                .color(tokens.on_selection_fg()),
+                        );
+                    } else {
+                        r = r.push(subnote(tokens, format!("{}%", rain)));
+                    }
                 }
                 r = r.push(text(format!("{:.0}°/{:.0}°", hi, lo)).size(tokens.fs(12.0)));
 
                 days_col = days_col.push(
-                    fav_item_btn(tokens, r, i == idx, WeatherMsg::SelectDay(i))
+                    fav_item_btn(tokens, r, selected, WeatherMsg::SelectDay(i))
                         .width(Length::Fill),
                 );
             }

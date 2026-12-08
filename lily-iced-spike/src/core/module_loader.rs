@@ -61,7 +61,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "launcher.rs",
-        "9fcb9721f39b1a258948e0747fb4826bfa26b14fda6e4a22cbccdf990ed8bb42",
+        "ab4ded9b79d6666602287c038f1c47d3ea129acce39abd3c7546a9a2549f1b4d",
     ),
     (
         "locker.rs",
@@ -69,7 +69,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "music.rs",
-        "3e922859b187a1fb1bab40dad321f0e5112bc0f32abf1851d66f9b54e19636a3",
+        "016e69713400d9561cb334f5d55c76e6a66ed3ce255a8948318358376e1d196c",
     ),
     (
         "passwords.rs",
@@ -85,11 +85,11 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "services.rs",
-        "b72267ba9c24128e69c660161e0560514171e52f19d9aa68c421b0441e4def4a",
+        "76bd838a8124242b87f22ac19a22a80b1daf60e70a026351acc4eb45af4f10d8",
     ),
     (
         "system/mod.rs",
-        "a8dc647de5488d2d0b6201b2127b03b2f4bc919f53415c4cfe48f78a3f6ab221",
+        "13f4a58643f266f41c790fe8397b764e5aad384880073885a402112bebfcffaf",
     ),
     (
         "tasks.rs",

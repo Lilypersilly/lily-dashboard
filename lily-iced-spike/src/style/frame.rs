@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::mouse;
@@ -27,12 +27,17 @@ use iced::border::Radius;
 use iced::touch;
 use iced::wgpu;
 use iced::widget::shader::{Pipeline, Primitive, Program, Viewport};
+use iced::window;
 use iced::{
-    alignment, Alignment, Background, Border, Color, Element, Event, Length, Padding, Rectangle,
-    Shadow, Size, Vector,
+    alignment, Alignment, Background, Border, Color, Element, Event, Gradient, Length, Padding,
+    Rectangle, Shadow, Size, Vector,
 };
 
 use super::css::{with_alpha, CssShadow, ResolvedCssStyle};
+use super::motion::{
+    clamp_alpha, current_popup_opacity, darken_color, lerp_color, scale_color_alpha,
+    scale_shadow, MotionValue,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SideBorder {
@@ -284,10 +289,57 @@ impl FrameStyle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveIndicatorEdge {
+    Left,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveIndicator {
+    pub edge: ActiveIndicatorEdge,
+    pub color: Color,
+    pub active: bool,
+}
+
+impl ActiveIndicator {
+    pub fn left_pill(color: Color, active: bool) -> Self {
+        Self {
+            edge: ActiveIndicatorEdge::Left,
+            color,
+            active,
+        }
+    }
+
+    pub fn bottom_pill(color: Color, active: bool) -> Self {
+        Self {
+            edge: ActiveIndicatorEdge::Bottom,
+            color,
+            active,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct FrameState {
     hovered: bool,
     pressed: bool,
+    hover_progress: MotionValue,
+    press_depth: MotionValue,
+    indicator_progress: MotionValue,
+}
+
+impl FrameState {
+    fn new(indicator_active: bool) -> Self {
+        let ind = if indicator_active { 1.0 } else { 0.0 };
+        Self {
+            hovered: false,
+            pressed: false,
+            hover_progress: MotionValue::new(0.0, Duration::from_millis(90)),
+            press_depth: MotionValue::new(0.0, Duration::from_millis(95)),
+            indicator_progress: MotionValue::new(ind, Duration::from_millis(110)),
+        }
+    }
 }
 
 pub struct StyledFrame<'a, Message> {
@@ -296,6 +348,7 @@ pub struct StyledFrame<'a, Message> {
     style: FrameStyle,
     hover_style: Option<FrameStyle>,
     pressed_style: Option<FrameStyle>,
+    active_indicator: Option<ActiveIndicator>,
     width: Length,
     height: Length,
     max_width: f32,
@@ -315,6 +368,7 @@ impl<'a, Message: Clone + 'a> StyledFrame<'a, Message> {
             style: FrameStyle::default(),
             hover_style: None,
             pressed_style: None,
+            active_indicator: None,
             width: Length::Shrink,
             height: Length::Shrink,
             max_width: f32::INFINITY,
@@ -340,6 +394,11 @@ impl<'a, Message: Clone + 'a> StyledFrame<'a, Message> {
 
     pub fn pressed_style(mut self, style: FrameStyle) -> Self {
         self.pressed_style = Some(style);
+        self
+    }
+
+    pub fn active_indicator(mut self, indicator: ActiveIndicator) -> Self {
+        self.active_indicator = Some(indicator);
         self
     }
 
@@ -435,9 +494,198 @@ impl<'a, Message: Clone + 'a> StyledFrame<'a, Message> {
         &self.style
     }
 
+    fn resolve_draw_style(&self, _state: FrameState, hover_t: f32, press_t: f32) -> FrameStyle {
+        let mut out = self.style.clone();
+        if hover_t > 0.001 {
+            if let Some(ref hs) = self.hover_style {
+                out = lerp_frame_style(&out, hs, hover_t);
+            }
+        }
+        if press_t > 0.001 {
+            if let Some(ref ps) = self.pressed_style {
+                out = lerp_frame_style(&out, ps, press_t);
+            }
+            if let Some(Background::Color(c)) = out.background {
+                out.background = Some(Background::Color(darken_color(c, 0.10 * press_t)));
+            }
+            if !out.outer_shadows.is_empty() {
+                for s in &mut out.outer_shadows {
+                    *s = scale_shadow(*s, 1.0 - 0.30 * press_t, 1.0 - 0.55 * press_t);
+                }
+            }
+            out.inset_shadows.push(CssShadow {
+                inset: true,
+                offset_x: 0.0,
+                offset_y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.15 * press_t),
+            });
+        }
+        out
+    }
+
     fn effective_padding(&self, state: FrameState) -> Padding {
         self.active_style(state).padding.unwrap_or(self.padding)
     }
+}
+
+fn lerp_background(a: Option<&Background>, b: Option<&Background>, t: f32) -> Option<Background> {
+    match (a, b) {
+        (Some(Background::Color(ca)), Some(Background::Color(cb))) => {
+            Some(Background::Color(lerp_color(*ca, *cb, t)))
+        }
+        (None, Some(Background::Color(cb))) => {
+            Some(Background::Color(lerp_color(Color::TRANSPARENT, *cb, t)))
+        }
+        (Some(Background::Color(ca)), None) => {
+            Some(Background::Color(lerp_color(*ca, Color::TRANSPARENT, t)))
+        }
+        (Some(ba), Some(bb)) => Some(if t >= 0.5 { bb.clone() } else { ba.clone() }),
+        (None, Some(bb)) => (t >= 0.5).then(|| bb.clone()),
+        (Some(ba), None) => (t < 0.5).then(|| ba.clone()),
+        (None, None) => None,
+    }
+}
+
+fn lerp_side_border(a: SideBorder, b: SideBorder, t: f32) -> SideBorder {
+    SideBorder {
+        width: a.width + (b.width - a.width) * t,
+        color: lerp_color(a.color, b.color, t),
+    }
+}
+
+fn lerp_frame_style(a: &FrameStyle, b: &FrameStyle, t: f32) -> FrameStyle {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        return a.clone();
+    }
+    if t >= 0.999 {
+        return b.clone();
+    }
+    let borders = PerSideBorders {
+        top: lerp_side_border(a.borders.top, b.borders.top, t),
+        right: lerp_side_border(a.borders.right, b.borders.right, t),
+        bottom: lerp_side_border(a.borders.bottom, b.borders.bottom, t),
+        left: lerp_side_border(a.borders.left, b.borders.left, t),
+    };
+    let text_color = match (a.text_color, b.text_color) {
+        (Some(ca), Some(cb)) => Some(lerp_color(ca, cb, t)),
+        (Some(c), None) | (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+    let radius = Radius {
+        top_left: a.radius.top_left + (b.radius.top_left - a.radius.top_left) * t,
+        top_right: a.radius.top_right + (b.radius.top_right - a.radius.top_right) * t,
+        bottom_right: a.radius.bottom_right + (b.radius.bottom_right - a.radius.bottom_right) * t,
+        bottom_left: a.radius.bottom_left + (b.radius.bottom_left - a.radius.bottom_left) * t,
+    };
+    let outer_shadows = if t >= 0.5 {
+        b.outer_shadows.clone()
+    } else {
+        a.outer_shadows.clone()
+    };
+    let inset_shadows = if t >= 0.5 {
+        b.inset_shadows.clone()
+    } else {
+        a.inset_shadows.clone()
+    };
+    FrameStyle {
+        background: lerp_background(a.background.as_ref(), b.background.as_ref(), t),
+        background_image: if t >= 0.5 {
+            b.background_image.clone()
+        } else {
+            a.background_image.clone()
+        },
+        text_color,
+        borders,
+        radius,
+        outer_shadows,
+        inset_shadows,
+        padding: if t >= 0.5 { b.padding } else { a.padding },
+        opacity: a.opacity + (b.opacity - a.opacity) * t,
+        snap: b.snap,
+    }
+}
+
+fn apply_frame_opacity(style: &mut FrameStyle, op: f32) {
+    let op = clamp_alpha(op);
+    if let Some(ref mut bg) = style.background {
+        match bg {
+            Background::Color(c) => *c = scale_color_alpha(*c, op),
+            Background::Gradient(Gradient::Linear(lin)) => {
+                let mut next = *lin;
+                for stop in next.stops.iter_mut().flatten() {
+                    stop.color = scale_color_alpha(stop.color, op);
+                }
+                *bg = Background::Gradient(Gradient::Linear(next));
+            }
+        }
+    }
+    if let Some(ref mut tc) = style.text_color {
+        *tc = scale_color_alpha(*tc, op);
+    }
+    style.borders.top.color = scale_color_alpha(style.borders.top.color, op);
+    style.borders.right.color = scale_color_alpha(style.borders.right.color, op);
+    style.borders.bottom.color = scale_color_alpha(style.borders.bottom.color, op);
+    style.borders.left.color = scale_color_alpha(style.borders.left.color, op);
+    for s in &mut style.outer_shadows {
+        s.color = scale_color_alpha(s.color, op);
+    }
+    for s in &mut style.inset_shadows {
+        s.color = scale_color_alpha(s.color, op);
+    }
+    style.opacity *= op;
+}
+
+fn draw_active_indicator(
+    renderer: &mut iced::Renderer,
+    bounds: Rectangle,
+    ind: ActiveIndicator,
+    t: f32,
+    popup_op: f32,
+    snap: bool,
+) {
+    use iced::advanced::Renderer as _;
+
+    let col = scale_color_alpha(ind.color, t * popup_op);
+    if col.a <= 0.002 {
+        return;
+    }
+    let quad_bounds = match ind.edge {
+        ActiveIndicatorEdge::Left => {
+            let h = (bounds.height - 10.0).max(8.0) * (0.45 + 0.55 * t);
+            let y = bounds.y + (bounds.height - h) * 0.5;
+            Rectangle {
+                x: bounds.x + 3.0,
+                y,
+                width: 3.0,
+                height: h,
+            }
+        }
+        ActiveIndicatorEdge::Bottom => {
+            let w = (bounds.width - 14.0).max(10.0) * (0.45 + 0.55 * t);
+            let x = bounds.x + (bounds.width - w) * 0.5;
+            Rectangle {
+                x,
+                y: bounds.y + bounds.height - 4.5,
+                width: w,
+                height: 2.5,
+            }
+        }
+    };
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: quad_bounds,
+            border: Border {
+                radius: Radius::from(999.0),
+                ..Border::default()
+            },
+            shadow: Shadow::default(),
+            snap,
+        },
+        Background::Color(col),
+    );
 }
 
 impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
@@ -448,7 +696,8 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(FrameState::default())
+        let ind_active = self.active_indicator.is_some_and(|i| i.active);
+        tree::State::new(FrameState::new(ind_active))
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -461,6 +710,12 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
     }
 
     fn diff(&self, tree: &mut Tree) {
+        if let Some(ind) = self.active_indicator {
+            let state = tree.state.downcast_mut::<FrameState>();
+            let _ = state
+                .indicator_progress
+                .set_target(if ind.active { 1.0 } else { 0.0 });
+        }
         if let Some(ref bg) = self.bg_image_el {
             tree.diff_children(&[&self.content, bg]);
         } else {
@@ -567,43 +822,69 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
         let bounds = layout.bounds();
         let interactive =
             self.on_press.is_some() || self.hover_style.is_some() || self.pressed_style.is_some();
-        if !interactive {
+        let has_indicator = self.active_indicator.is_some();
+        if !interactive && !has_indicator {
             return;
         }
 
         let state = tree.state.downcast_mut::<FrameState>();
-        let prev = *state;
+        let prev_hovered = state.hovered;
+        let prev_pressed = state.pressed;
+        let mut needs_redraw = state.indicator_progress.needs_initial_redraw();
 
-        let over = cursor.is_over(bounds);
-        state.hovered = over;
+        if interactive {
+            let over = cursor.is_over(bounds);
+            state.hovered = over;
 
-        match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-            | Event::Touch(touch::Event::FingerPressed { .. }) => {
-                if self.on_press.is_some() && over {
-                    state.pressed = true;
-                    shell.capture_event();
-                }
-            }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-            | Event::Touch(touch::Event::FingerLifted { .. }) => {
-                if let Some(msg) = &self.on_press {
-                    if state.pressed {
-                        state.pressed = false;
-                        if over {
-                            shell.publish(msg.clone());
-                        }
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                    if self.on_press.is_some() && over {
+                        state.pressed = true;
                         shell.capture_event();
                     }
                 }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerLifted { .. }) => {
+                    if let Some(msg) = &self.on_press {
+                        if state.pressed {
+                            state.pressed = false;
+                            if over {
+                                shell.publish(msg.clone());
+                            }
+                            shell.capture_event();
+                        }
+                    }
+                }
+                Event::Touch(touch::Event::FingerLost { .. }) => {
+                    state.pressed = false;
+                }
+                _ => {}
             }
-            Event::Touch(touch::Event::FingerLost { .. }) => {
-                state.pressed = false;
+
+            if state.hover_progress.set_target(if state.hovered { 1.0 } else { 0.0 }) {
+                needs_redraw = true;
             }
-            _ => {}
+            let press_target = if self.on_press.is_some() && state.pressed {
+                1.0
+            } else {
+                0.0
+            };
+            if state.press_depth.set_target(press_target) {
+                needs_redraw = true;
+            }
         }
 
-        if state.hovered != prev.hovered || state.pressed != prev.pressed {
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            let a = state.hover_progress.advance(*now);
+            let b = state.press_depth.advance(*now);
+            let c = state.indicator_progress.advance(*now);
+            if a || b || c {
+                needs_redraw = true;
+            }
+        }
+
+        if state.hovered != prev_hovered || state.pressed != prev_pressed || needs_redraw {
             shell.request_redraw();
         }
     }
@@ -650,13 +931,27 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        use iced::advanced::Renderer as _;
+
         let bounds = layout.bounds();
         let Some(clipped_viewport) = bounds.intersection(viewport) else {
             return;
         };
 
         let state = *tree.state.downcast_ref::<FrameState>();
-        let style = self.active_style(state);
+        let hover_t = clamp_alpha(state.hover_progress.value());
+        let press_t = if self.on_press.is_some() {
+            clamp_alpha(state.press_depth.value())
+        } else {
+            0.0
+        };
+        let popup_op = current_popup_opacity();
+
+        let mut computed_style = self.resolve_draw_style(state, hover_t, press_t);
+        if popup_op < 0.999 {
+            apply_frame_opacity(&mut computed_style, popup_op);
+        }
+        let style = &computed_style;
 
         draw_frame_background_fill(renderer, style, bounds);
 
@@ -677,27 +972,54 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
         }
 
         if let Some(child_layout) = layout.children().next() {
+            let base_tc = style.text_color.unwrap_or(renderer_style.text_color);
             let child_style = renderer::Style {
-                text_color: style.text_color.unwrap_or(renderer_style.text_color),
-            };
-            self.content.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                &child_style,
-                child_layout,
-                cursor,
-                if self.clip {
-                    &clipped_viewport
+                text_color: if popup_op < 0.999 {
+                    scale_color_alpha(base_tc, popup_op)
                 } else {
-                    viewport
+                    base_tc
                 },
-            );
+            };
+            let child_vp = if self.clip {
+                &clipped_viewport
+            } else {
+                viewport
+            };
+            if press_t > 0.001 {
+                renderer.with_translation(Vector::new(0.0, 1.0 * press_t), |renderer| {
+                    self.content.as_widget().draw(
+                        &tree.children[0],
+                        renderer,
+                        theme,
+                        &child_style,
+                        child_layout,
+                        cursor,
+                        child_vp,
+                    );
+                });
+            } else {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    &child_style,
+                    child_layout,
+                    cursor,
+                    child_vp,
+                );
+            }
         }
 
         // Draw borders and inset shadows above children so inner fills/dividers never step on outer rounded corners
         draw_frame_borders(renderer, style, bounds);
         draw_inset_shadows(renderer, style, bounds);
+
+        if let Some(ind) = self.active_indicator {
+            let t = clamp_alpha(state.indicator_progress.value());
+            if t > 0.01 {
+                draw_active_indicator(renderer, bounds, ind, t, popup_op, style.snap);
+            }
+        }
     }
 
     fn overlay<'b>(
@@ -1090,13 +1412,22 @@ fn draw_inset_shadows(renderer: &mut iced::Renderer, style: &FrameStyle, bounds:
             if s.offset_y > 0.0 {
                 let h = (s.offset_y + s.spread.max(0.0) + blur_band * 0.5)
                     .min(inner.height - inset_off);
-                if h > 0.0 {
+                let (trim_l, trim_r) = if s.blur <= 0.5 && step == 0 {
+                    (
+                        (inner_radius.top_left * 0.45).min(inner.width * 0.25),
+                        (inner_radius.top_right * 0.45).min(inner.width * 0.25),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                let strip_w = (inner.width - trim_l - trim_r).max(0.0);
+                if h > 0.0 && strip_w > 0.0 {
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds: Rectangle {
-                                x: inner.x,
+                                x: inner.x + trim_l,
                                 y: inner.y + inset_off,
-                                width: inner.width,
+                                width: strip_w,
                                 height: h,
                             },
                             border: Border::default(),
@@ -1109,13 +1440,22 @@ fn draw_inset_shadows(renderer: &mut iced::Renderer, style: &FrameStyle, bounds:
             } else if s.offset_y < 0.0 {
                 let h = ((-s.offset_y) + s.spread.max(0.0) + blur_band * 0.5)
                     .min(inner.height - inset_off);
-                if h > 0.0 {
+                let (trim_l, trim_r) = if s.blur <= 0.5 && step == 0 {
+                    (
+                        (inner_radius.bottom_left * 0.45).min(inner.width * 0.25),
+                        (inner_radius.bottom_right * 0.45).min(inner.width * 0.25),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                let strip_w = (inner.width - trim_l - trim_r).max(0.0);
+                if h > 0.0 && strip_w > 0.0 {
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds: Rectangle {
-                                x: inner.x,
+                                x: inner.x + trim_l,
                                 y: inner.y + inner.height - h - inset_off,
-                                width: inner.width,
+                                width: strip_w,
                                 height: h,
                             },
                             border: Border::default(),

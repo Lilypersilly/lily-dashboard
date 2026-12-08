@@ -1,5 +1,184 @@
 ================================================================================
                   LILY DASHBOARD — PATCH NOTES
+Version 6 (2026-12-08)
+================================================================================
+
+FEATURE 1: `lily-iced-spike` — NATIVE ICED / `wgpu` / `iced_exwlshell` PORT
+================================================================================
+
+- **Standalone Multi-Window Wayland Layer-Shell Port
+  (`lily-iced-spike/Cargo.toml`, `lily-iced-spike/src/main.rs`,
+  `lily-iced-spike/src/core/dbus.rs`, `lily-iced-spike/src/core/blur.rs`)**:
+  - Built a ground-up Rust rewrite on `iced 0.14.0` (`advanced`, `smol`,
+    `wayland`, `wgpu`), `iced_exwlshell 0.21.4`, `zbus 5`, `notify 6.1`,
+    `souvlaki 0.7`, and `naga 27` (`glsl-in`, `wgsl-out`), running cleanly
+    side-by-side with the legacy GTK4 dashboard under its own layer-shell
+    namespace (`lily-iced-dashboard`) and D-Bus service
+    (`com.lily.dashboard.iced`, `/com/lily/dashboard/Iced`).
+  - Preserves 100% on-disk compatibility with `~/.config/lily-dashboard/`
+    (`config.json`, `themes/*.json`, `styles/<stylename>/`, `modules/*.json`,
+    `popouts.json`, `trusted_modules.json`, and all module/chrome state files)
+    and full CLI flag parity (`--toggle`, `--open`, `--close`, `--tab`,
+    `--shell`, `--theme`, `--dash-only`, `--osd`, `--notifications`, `--dnd`,
+    `--switcher`, `--switcher-prev`).
+  - Enforces strict `0 Hz` idle (`Subscription::none()` when closed/settled,
+    shaders inactive, and idle tabs/surfaces parked on `Condvar`/channels)
+    paired with monitor-Hz `cubic_bezier_ease_out` drawer, tab, and
+    detail-pane transitions.
+  - Applies runtime compositor blur via `core::blur::apply_surface_blur()`
+    (`hl.layer_rule` under Hyprlua, `hyprctl --batch` `layerrule` under classic
+    Hyprland, without modifying `~/.config/hypr/*`) combined unconditionally
+    with rounded-strip `ext-background-effect-v1` `BlurOption::Region`
+    (`rounded_rect_to_region_strips`) for Hyprland 0.56+ and deferred blur
+    while sliding to prevent ghost trails.
+  - Uses exact `WlRegion` click-through input masking (`SetInputRegion` +
+    `KeyboardInteractivity::{OnDemand, None}`) and Iced `stack!` overlays with
+    zero experimental `xdg_popup` usage.
+
+FEATURE 2: TWO-TIER THEMING, `.layout` ENGINE & WGSL/GLSL SHADER PIPELINE
+================================================================================
+
+- **Pure-Rust Style Pack CSS, `StyledFrame` & Visual Parity
+  (`lily-iced-spike/src/style/css.rs`, `frame.rs`, `tokens.rs`, `widgets.rs`,
+  `watcher.rs`)**:
+  - Tier 1 pure-Rust CSS subset parser and `StyledFrame` widget resolve all
+    17 `@define-color` variables, `#hex`/`rgb`/`rgba`/`alpha()`, linear
+    gradients, `url(...)` images, per-side borders, `border-radius`,
+    outer/`inset` `box-shadow`, and hover/pressed/checked states with live
+    `notify` hot-reload; Tier 2 compiled `@dash-kind: theme` (`ThemeModule`)
+    packs can patch `StyleTokens` and wrap panels/buttons directly.
+  - Added `srgb_tint_for_linear_blend` and `compensate_frame_css_bg` so
+    `wgpu`'s linear-space alpha blending matches GTK4's sRGB-space compositing
+    across light and dark themes, plus WCAG contrast-enforced foreground and
+    accent tokens (`contrast_fg_for`, `on_accent_fg`, `on_selection_fg`,
+    `contrast_accent2`).
+  - Supports bundled `Josefin Sans` auto-installation, live installed-font
+    previews, live per-pack CSS button previews in `System -> Styling`, and
+    global `Surface Opacity` (`30%`–`100%`), `Rounding Scale` (`0%`–`150%`),
+    and `Font Scale` (`75%`–`150%`, applied globally via `StyleTokens::fs()` /
+    `row_h()`).
+
+- **`.layout` Solver, `@dash-kind: shell` & WGSL/GLSL Shaders
+  (`lily-iced-spike/src/core/layout.rs`, `lily-iced-spike/src/shader/`)**:
+  - Implements all 4 built-in `.layout` presets (`Classic Sidebar`,
+    `Top Command Bar`, `Centered Dossier`, `Floating HUD`), style-linked or
+    unlinked `<stylename>.layout` hot-reload, and `@dash-kind: shell`
+    (`ShellModule`, `ShellContext`, `ShellHandle`) overrides.
+  - Renders native WGSL (`backdrop.wgsl`, `overlay.wgsl`, built-in Aurora Grid
+    fallback) and runtime `naga`-translated legacy GLSL `.frag` shaders
+    (including Shadertoy `mainImage`) with 128-byte std140 `ShaderUniforms`,
+    rounded-SDF clipping, sRGB brightness parity (`wrap_wgsl_composite`),
+    global click-reactive `u_event_pulse` + `u_mouse` ripples, linked/unlinked
+    shader selection, and zero-extra-pass `ColorGradeMatrix` (`grade.conf` + 9
+    presets) across main islands, popovers, and floating surfaces.
+
+FEATURE 3: CHROME, NAVIGATION & STANDALONE LAYER-SHELL SURFACES
+================================================================================
+
+- **Waybar-Replacing Chrome & Navigation (`lily-iced-spike/src/chrome/`)**:
+  - Ported Hyprland `.socket2.sock` workspaces, custom `WorkspaceMiniMap`,
+    `zbus 5` `StatusNotifierWatcher` system tray, `/sys/class/power_supply`
+    battery, and multi-daemon notification badge (`tray.rs`); minute-boundary
+    clock-to-Calendar + Open-Meteo `stack!` forecast/city-search popover
+    (`weather.rs`); mapped window Save/Load + 30s title-ignoring atomic
+    auto-save (`session.rs`); and 2D Modal Vim navigation + `Ctrl`/`Alt+1..9`
+    tab jumping + cheat-sheet overlay (`vim.rs`).
+
+- **All 7 Floating Surface Classes (`lily-iced-spike/src/surfaces/`)**:
+  - `lily-iced-popout` (`popout.rs`): movable, pinnable detached tab windows
+    with Hyprland `cursorpos` drag, monitor clamping, and `popouts.json`
+    position/pin persistence.
+  - `lily-iced-media-popout` (`media_popout.rs`): bottom-right MPRIS
+    `playerctl --follow` sliver -> hover pill -> cover-art card
+    (`Condvar`-parked when disabled).
+  - `lily-iced-notifications` & `lily-iced-notification-center`
+    (`notifications.rs`): native `org.freedesktop.Notifications` daemon,
+    click-through corner toasts, urgency sounds, RAM-only grouped center,
+    per-app mute/DND, and 2FA/OTP `wl-copy`.
+  - `lily-iced-osd` (`osd.rs`): click-through `Layer::Overlay`
+    volume/brightness/mic/Caps Lock pill with 1400ms auto-dismiss.
+  - `lily-iced-polkit` (`polkit.rs`):
+    `org.freedesktop.PolicyKit1.AuthenticationAgent` via
+    `/run/polkit/agent-helper.socket` + `polkit-agent-helper-1` fallback with
+    immediate password buffer zeroization.
+  - `lily-iced-switcher` (`switcher.rs`): centered `Layer::Overlay` `Alt+Tab`
+    window grid (`KeyboardInteractivity::Exclusive`, type-to-filter,
+    `All WS`/`Current WS`, `Stay Open`/`Release Alt`, `1`–`9`, `Delete`).
+  - `lily-iced-sticky` (`stickies.rs`): floating notes with typing +
+    `StickyDrawCanvas` freehand drawing, 5 pastel tints, and 4-corner resize.
+
+FEATURE 4: FULL 15/15 OFFICIAL MODULE PARITY & DROP-IN LOADER
+================================================================================
+
+- **All 15 Official Tabs & 10 `System` Sub-Tabs
+  (`lily-iced-spike/modules/`)**:
+  - Ported every official module: `Run` (`launcher.rs` — `.desktop` scan, RAM
+    icon decoding via `core::icons`, pins, binary preload, `= math`,
+    `SearchRegistry` omnibar, keyboard selection + scroll tracking, and
+    `RunFollowMouseOverride` in `core::config` to save/restore Hyprland
+    `follow_mouse` & `layers_hog_keyboard_focus` across Hyprlua and classic
+    Hyprland), `Favorites`, `Clipboard` (`wl-paste --watch` RAM history +
+    `c ` search), `Plans` (+ 400px `view_detail`), `Calendar`, `Timers`,
+    `SciCalc` (+ interactive mesh grapher `view_detail`), `Music` (YouTube
+    Music via `yt-dlp`/`mpv` IPC/`souvlaki` MPRIS, Quick Like, local Top 100,
+    stratified shuffle, `m ` omnibar, and virtualized-window
+    `ThumbFetchScheduler` with concurrency limits, retry cooldown, local cover
+    art, and `lh3`/ytimg fallbacks), `Drive` (`rclone`), `USB Drives`
+    (`UDisks2`/`lsblk`/`udisksctl`), `Passwords` (`0600` + RAM-only Locker
+    bridge), `Locker` (Argon2id + HKDF-SHA256 + streaming AES-256-GCM `.lilar`
+    + `/dev/shm/lily-locker`), `Tasks` (`ps` + signals), `Services`
+    (`systemctl`/`pkexec`/cgroup v2 freeze + live `journalctl -f` detail
+    pane), and `System` (`audio` with 6-band PipeWire EQ & `pactl subscribe`
+    per-app sink router, `network`, `bluetooth`, `themes`, `styling`,
+    `wallpapers`, `displays`, `keybinds`, `overview`, `settings`, plus dynamic
+    `@dash-system-tab` hosting).
+
+- **Drop-In Pipeline & RSS-Tracked Reload
+  (`lily-iced-spike/src/core/module.rs`, `module_loader.rs`,
+  `src/modules_gen.rs`)**:
+  - Full `TabModule`, `OverlayModule`, `ShellModule`, and `ThemeModule` traits,
+    `ModuleStorage` (900ms debounced atomic writes + `0600` mode + `flush()`),
+    recursive SHA-256 `OFFICIAL_MODULE_HASHES` trust verification with inline
+    `stack!` approval modal (`trusted_modules.json`), `Dashpendencies` merger
+    + compile-failure rollback (`/tmp/lily-reload.log`), deterministic
+    `modules_gen.rs` codegen, and `/proc/<pid>` `VmRSS`-tracked **Reload
+    Dashboard** with seamless `exec` restart.
+
+CURRENT PARITY STATUS & KNOWN DIFFERENCES
+================================================================================
+
+- **At Full Functional Parity**:
+  - All 15 official tabs, all 10 `System` sub-tabs, all 7 standalone floating
+    surfaces, Waybar-replacing tray/workspaces/minimap/weather/session/Vim
+    chrome, Hyprlua & classic Hyprland IPC, 100% `~/.config/lily-dashboard/`
+    disk compatibility, drop-in module trust/reload pipeline, 6-band PipeWire
+    EQ + per-app sink routing, and `0 Hz` idle / low-SSD-wear guarantees.
+
+- **Iced-Specific Improvements Beyond Legacy GTK4**:
+  - Native `wgpu` rendering with `naga` GLSL-to-WGSL translation, Tier 2
+    compiled `@dash-kind: theme` modules, global `Font Scale` (`75%`–`150%`),
+    sRGB-compensated linear-blend tokens + WCAG contrast enforcement,
+    unconditional `ext-background-effect-v1` rounded blur strips with
+    slide-deferred anti-ghosting, and movable/pinnable detached tab pop-out
+    windows (`popouts.json`).
+
+- **Remaining Deferred / Differing Items**:
+  - Whole-UI offscreen post-processing (`shaders/post.frag` /
+    `shaders/post.wgsl`) is currently deferred as a stretch item (per-island
+    `backdrop` + `overlay` WGSL/GLSL shaders and zero-pass
+    `ColorGradeMatrix` are active).
+  - Style pack CSS uses a pure-Rust practical subset parser
+    (`src/style/css.rs`) covering all 17 `@define-color` variables, gradients,
+    `url(...)`, borders, radii, outer/`inset` shadows, padding, opacity, and
+    states, rather than arbitrary GTK4 CSS selectors or `@keyframes`
+    animations.
+  - Starter `@dash-kind: shell` example module (`radial_shell_example.rs`)
+    has not yet been ported into `lily-iced-spike/modules/`, though the core
+    `ShellModule` / `ShellContext` / `ShellHandle` runtime and loader APIs are
+    complete.
+
+================================================================================
+                  LILY DASHBOARD — PATCH NOTES
 Version 5 (2026-12-02)
 ================================================================================
 

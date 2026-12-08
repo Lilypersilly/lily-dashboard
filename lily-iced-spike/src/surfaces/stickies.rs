@@ -1006,6 +1006,8 @@ impl StickiesState {
         card_style.background = Some(Background::Color(card_bg));
         card_style.borders = PerSideBorders::uniform(1.0, card_border);
         card_style.radius = border::Radius::from(card_r);
+        card_style.outer_shadows = vec![tokens.floating_elevation_shadow()];
+        card_style.inset_shadows = vec![tokens.floating_top_highlight()];
 
         let card_frame = wrap_element_with_style_shaders(
             card_col.into(),

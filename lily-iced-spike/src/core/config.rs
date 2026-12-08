@@ -1633,12 +1633,156 @@ pub fn apply_hyprland_border_config(h: &HyprlandConfig) {
     }
 }
 
+pub fn hypr_keyword_command_args(key: &str, val: &str, hyprlua: bool) -> Vec<String> {
+    if hyprlua {
+        vec!["eval".to_string(), lua_nested_config_expr(key, val)]
+    } else {
+        vec!["keyword".to_string(), key.to_string(), val.to_string()]
+    }
+}
+
 pub fn hypr_set_keyword(key: &str, val: &str) {
     if is_hyprlua() {
         let lua = lua_nested_config_expr(key, val);
         let _ = Command::new("hyprctl").args(["eval", &lua]).spawn();
     } else {
         let _ = Command::new("hyprctl").args(["keyword", key, val]).spawn();
+    }
+}
+
+pub fn hypr_set_keyword_sync(key: &str, val: &str) -> bool {
+    let args = hypr_keyword_command_args(key, val, is_hyprlua());
+    Command::new("hyprctl")
+        .args(&args)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+pub trait HyprFocusIpc {
+    fn get_follow_mouse(&mut self) -> Option<i32>;
+    fn set_follow_mouse(&mut self, value: i32) -> bool;
+    fn get_layers_hog_focus(&mut self) -> Option<bool>;
+    fn set_layers_hog_focus(&mut self, enabled: bool) -> bool;
+}
+
+struct LiveHyprFocusIpc;
+
+impl HyprFocusIpc for LiveHyprFocusIpc {
+    fn get_follow_mouse(&mut self) -> Option<i32> {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            return None;
+        }
+        hypr_get_option_i32("input:follow_mouse")
+    }
+
+    fn set_follow_mouse(&mut self, value: i32) -> bool {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            return false;
+        }
+        hypr_set_keyword_sync("input:follow_mouse", &value.to_string())
+    }
+
+    fn get_layers_hog_focus(&mut self) -> Option<bool> {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            return None;
+        }
+        hypr_get_option_bool("misc:layers_hog_keyboard_focus")
+    }
+
+    fn set_layers_hog_focus(&mut self, enabled: bool) -> bool {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            return false;
+        }
+        hypr_set_keyword_sync(
+            "misc:layers_hog_keyboard_focus",
+            if enabled { "true" } else { "false" },
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct RunFollowMouseOverride {
+    live_ipc: bool,
+    active: bool,
+    saved_follow_mouse: Option<i32>,
+    saved_layers_hog_focus: Option<bool>,
+}
+
+impl RunFollowMouseOverride {
+    pub fn new(live_ipc: bool) -> Self {
+        Self {
+            live_ipc,
+            active: false,
+            saved_follow_mouse: None,
+            saved_layers_hog_focus: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn saved_follow_mouse(&self) -> Option<i32> {
+        self.saved_follow_mouse
+    }
+
+    pub fn sync_with<B: HyprFocusIpc>(&mut self, want_override: bool, ipc: &mut B) -> bool {
+        if want_override && !self.active {
+            self.active = true;
+            if self.saved_follow_mouse.is_none() {
+                if let Some(orig) = ipc.get_follow_mouse() {
+                    if orig != 0 && ipc.set_follow_mouse(0) {
+                        self.saved_follow_mouse = Some(orig);
+                    }
+                }
+            }
+            if self.saved_layers_hog_focus.is_none() {
+                if let Some(false) = ipc.get_layers_hog_focus() {
+                    if ipc.set_layers_hog_focus(true) {
+                        self.saved_layers_hog_focus = Some(false);
+                    }
+                }
+            }
+            true
+        } else if !want_override && self.active {
+            self.restore_with(ipc);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn restore_with<B: HyprFocusIpc>(&mut self, ipc: &mut B) {
+        self.active = false;
+        if let Some(orig) = self.saved_follow_mouse.take() {
+            let _ = ipc.set_follow_mouse(orig);
+        }
+        if let Some(orig_hog) = self.saved_layers_hog_focus.take() {
+            let _ = ipc.set_layers_hog_focus(orig_hog);
+        }
+    }
+
+    pub fn sync_live(&mut self, want_override: bool) -> bool {
+        if !self.live_ipc {
+            let changed = self.active != want_override;
+            self.active = want_override;
+            return changed;
+        }
+        self.sync_with(want_override, &mut LiveHyprFocusIpc)
+    }
+
+    pub fn restore_live(&mut self) {
+        if self.live_ipc {
+            self.restore_with(&mut LiveHyprFocusIpc);
+        } else {
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for RunFollowMouseOverride {
+    fn drop(&mut self) {
+        self.restore_live();
     }
 }
 
@@ -2021,6 +2165,115 @@ mod hypr_control_tests {
             hypr_device_lua_expr("touchpad", "tap_to_click", "true"),
             "hl.device({ name = \"touchpad\", tap_to_click = true })"
         );
+    }
+
+    #[test]
+    fn run_follow_mouse_override_saves_restores_and_supports_hyprlua_and_classic() {
+        assert_eq!(
+            hypr_keyword_command_args("input:follow_mouse", "0", true),
+            vec![
+                "eval".to_string(),
+                "hl.config({ input = { follow_mouse = 0 } })".to_string()
+            ]
+        );
+        assert_eq!(
+            hypr_keyword_command_args("input:follow_mouse", "0", false),
+            vec![
+                "keyword".to_string(),
+                "input:follow_mouse".to_string(),
+                "0".to_string()
+            ]
+        );
+        assert_eq!(
+            hypr_keyword_command_args("misc:layers_hog_keyboard_focus", "true", true),
+            vec![
+                "eval".to_string(),
+                "hl.config({ misc = { layers_hog_keyboard_focus = true } })".to_string()
+            ]
+        );
+
+        struct MockFocusIpc {
+            follow_mouse: i32,
+            layers_hog: bool,
+            writes: Vec<(String, String)>,
+        }
+        impl HyprFocusIpc for MockFocusIpc {
+            fn get_follow_mouse(&mut self) -> Option<i32> {
+                Some(self.follow_mouse)
+            }
+            fn set_follow_mouse(&mut self, value: i32) -> bool {
+                self.follow_mouse = value;
+                self.writes
+                    .push(("input:follow_mouse".to_string(), value.to_string()));
+                true
+            }
+            fn get_layers_hog_focus(&mut self) -> Option<bool> {
+                Some(self.layers_hog)
+            }
+            fn set_layers_hog_focus(&mut self, enabled: bool) -> bool {
+                self.layers_hog = enabled;
+                self.writes.push((
+                    "misc:layers_hog_keyboard_focus".to_string(),
+                    enabled.to_string(),
+                ));
+                true
+            }
+        }
+
+        let mut ipc = MockFocusIpc {
+            follow_mouse: 1,
+            layers_hog: false,
+            writes: Vec::new(),
+        };
+        let mut ov = RunFollowMouseOverride::new(false);
+
+        assert!(ov.sync_with(true, &mut ipc));
+        assert!(ov.is_active());
+        assert_eq!(ov.saved_follow_mouse(), Some(1));
+        assert_eq!(ipc.follow_mouse, 0);
+        assert!(ipc.layers_hog);
+        assert_eq!(
+            ipc.writes,
+            vec![
+                ("input:follow_mouse".to_string(), "0".to_string()),
+                (
+                    "misc:layers_hog_keyboard_focus".to_string(),
+                    "true".to_string()
+                ),
+            ]
+        );
+
+        // Repeated true sync must not clobber saved values or issue redundant writes
+        assert!(!ov.sync_with(true, &mut ipc));
+        assert_eq!(ov.saved_follow_mouse(), Some(1));
+        assert_eq!(ipc.writes.len(), 2);
+
+        // Disabling restores exact prior user settings
+        assert!(ov.sync_with(false, &mut ipc));
+        assert!(!ov.is_active());
+        assert_eq!(ov.saved_follow_mouse(), None);
+        assert_eq!(ipc.follow_mouse, 1);
+        assert!(!ipc.layers_hog);
+        assert_eq!(
+            &ipc.writes[2..],
+            &[
+                ("input:follow_mouse".to_string(), "1".to_string()),
+                (
+                    "misc:layers_hog_keyboard_focus".to_string(),
+                    "false".to_string()
+                ),
+            ]
+        );
+
+        // When user already has follow_mouse = 0 and layers_hog = true, zero writes occur
+        let mut noop_ipc = MockFocusIpc {
+            follow_mouse: 0,
+            layers_hog: true,
+            writes: Vec::new(),
+        };
+        assert!(ov.sync_with(true, &mut noop_ipc));
+        assert!(ov.sync_with(false, &mut noop_ipc));
+        assert!(noop_ipc.writes.is_empty());
     }
 }
 

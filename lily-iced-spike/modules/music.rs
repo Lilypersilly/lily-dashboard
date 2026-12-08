@@ -16,7 +16,7 @@ use iced::alignment;
 use iced::border::Radius;
 use iced::futures::SinkExt;
 use iced::widget::{
-    column, container, mouse_area, row, slider, stack, text, Id as WidgetId, Space,
+    column, container, mouse_area, operation, row, slider, stack, text, Id as WidgetId, Space,
 };
 use iced::{stream, Alignment, Background, Color, Element, Length, Subscription, Task};
 use serde::{Deserialize, Serialize};
@@ -26,11 +26,12 @@ use souvlaki::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::ops::Range;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,7 +49,8 @@ use crate::style::frame::{
 };
 use crate::style::widgets::{
     fav_item_btn, icon_text, line_del_btn, plan_fmt_btn, popover_card, primary_btn, score_badge,
-    search_bar, section_header, subnote, sys_card, themed_input, themed_scrollable,
+    search_bar, section_header, subnote, sys_card, themed_input, themed_scrollable, themed_slider,
+    themed_slider_f64,
 };
 use crate::style::StyleTokens;
 
@@ -60,9 +62,18 @@ const LIKED_MUSIC_URL: &str = "https://music.youtube.com/playlist?list=LM";
 const LOCAL_TOP100_URL: &str = "local://top-100";
 const LOCAL_TOP100_TITLE: &str = "Top 100 (Local)";
 const LOCAL_TOP100_MAX: usize = 100;
-const MAX_CACHED_TEXTURES: usize = 120;
-const MAX_URL_HASH_ENTRIES: usize = 500;
-const MAX_CONCURRENT_THUMB_JOBS: usize = 3;
+const MAX_CACHED_TEXTURES: usize = 180;
+const MAX_URL_HASH_ENTRIES: usize = 4096;
+const MAX_CONCURRENT_THUMB_JOBS: usize = 4;
+const THUMB_RETRY_COOLDOWN: Duration = Duration::from_secs(20);
+const MAX_RECENT_THUMB_FAILURES: usize = 512;
+const TRACK_ROW_HEIGHT: f32 = 58.0;
+const PLAYLIST_ROW_HEIGHT: f32 = 54.0;
+const LIST_ROW_SPACING: f32 = 6.0;
+const TRACK_ROW_PITCH: f32 = TRACK_ROW_HEIGHT + LIST_ROW_SPACING;
+const PLAYLIST_ROW_PITCH: f32 = PLAYLIST_ROW_HEIGHT + LIST_ROW_SPACING;
+const THUMB_OVERSCAN_ROWS: usize = 8;
+const DEFAULT_VIEWPORT_HEIGHT: f32 = 600.0;
 
 fn log_msg(msg: &str) {
     let ts = SystemTime::now()
@@ -88,18 +99,47 @@ import sys
 from urllib.parse import parse_qs, urlparse
 from ytmusicapi import YTMusic
 
+def normalize_thumb_url(url):
+    if not isinstance(url, str):
+        return ""
+    u = url.strip()
+    if u.startswith("//"):
+        return "https:" + u
+    if u.startswith(("http://", "https://", "file://", "/")):
+        return u
+    return ""
+
 def pick_thumb(thumbs, vid=""):
+    candidates = []
+    if isinstance(thumbs, str):
+        u = normalize_thumb_url(thumbs)
+        if u:
+            return u
+    elif isinstance(thumbs, dict):
+        nested = thumbs.get("thumbnails")
+        if isinstance(nested, list):
+            thumbs = nested
+        else:
+            u = normalize_thumb_url(thumbs.get("url") or "")
+            if u:
+                return u
     if isinstance(thumbs, list) and thumbs:
         for t in thumbs:
-            if isinstance(t, dict) and t.get("url"):
-                w = t.get("width") or 0
-                if 100 <= w <= 544:
-                    return t["url"]
-        last = thumbs[-1]
-        if isinstance(last, dict) and last.get("url"):
-            return last["url"]
+            if isinstance(t, str):
+                u = normalize_thumb_url(t)
+                if u:
+                    candidates.append((0, u))
+            elif isinstance(t, dict):
+                u = normalize_thumb_url(t.get("url") or "")
+                if u:
+                    w = t.get("width") or 0
+                    if 100 <= w <= 544:
+                        return u
+                    candidates.append((w, u))
+        if candidates:
+            return candidates[-1][1]
     if vid and len(vid) == 11:
-        return f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg"
+        return f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
     return ""
 
 def extract_artists(item, fallback="YouTube Music"):
@@ -138,7 +178,13 @@ def make_track_dict(t, fallback_artists="YouTube Music", fallback_thumbs=None):
     if title in ("[Deleted video]", "[Private video]"):
         return None
     uploader = extract_artists(t, fallback=fallback_artists)
-    thumb_url = pick_thumb(t.get("thumbnails") or fallback_thumbs, vid)
+    raw_thumbs = (
+        t.get("thumbnails")
+        or t.get("thumbnail")
+        or (t.get("album", {}).get("thumbnails") if isinstance(t.get("album"), dict) else None)
+        or fallback_thumbs
+    )
+    thumb_url = pick_thumb(raw_thumbs, vid)
     return {
         "id": vid,
         "title": title,
@@ -549,7 +595,10 @@ pub fn playlist_cache_path(url: &str) -> PathBuf {
 
 fn load_cached_tracks(url: &str) -> Option<Vec<TrackItem>> {
     let data = fs::read_to_string(playlist_cache_path(url)).ok()?;
-    let tracks: Vec<TrackItem> = serde_json::from_str(&data).ok()?;
+    let mut tracks: Vec<TrackItem> = serde_json::from_str(&data).ok()?;
+    for track in &mut tracks {
+        normalize_loaded_track_thumb(track);
+    }
     (!tracks.is_empty()).then_some(tracks)
 }
 
@@ -614,16 +663,15 @@ fn save_local_top100(tracks: &[TrackItem]) {
 }
 
 fn fallback_playlist_thumb(playlist_url: &str, current_thumb: &str) -> String {
-    if !current_thumb.is_empty() {
-        return current_thumb.to_string();
+    let norm = normalize_thumb_url(current_thumb);
+    if !norm.is_empty() {
+        return norm;
     }
     if let Some(tracks) = load_cached_tracks(playlist_url) {
         if let Some(first) = tracks.first() {
-            if !first.thumb_url.is_empty() {
-                return first.thumb_url.clone();
-            }
-            if first.id.len() == 11 {
-                return format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", first.id);
+            let eff = effective_track_thumb(first);
+            if !eff.is_empty() {
+                return eff;
             }
         }
     }
@@ -1089,7 +1137,101 @@ const THUMB_DECODE_PX: u32 = 64;
 static THUMB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_DOWNLOADS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static URL_TO_PIXEL_HASH: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-static ACTIVE_THUMB_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThumbFetchRequest {
+    key: String,
+    candidates: Vec<String>,
+}
+
+#[derive(Debug)]
+struct ThumbFetchScheduler {
+    max_concurrent: usize,
+    retry_cooldown: Duration,
+    in_flight: HashSet<String>,
+    recent_failures: HashMap<String, Instant>,
+    last_visible_keys: HashSet<String>,
+}
+
+impl ThumbFetchScheduler {
+    fn new(max_concurrent: usize, retry_cooldown: Duration) -> Self {
+        Self {
+            max_concurrent: max_concurrent.max(1),
+            retry_cooldown,
+            in_flight: HashSet::new(),
+            recent_failures: HashMap::new(),
+            last_visible_keys: HashSet::new(),
+        }
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.in_flight.len() < self.max_concurrent
+    }
+
+    fn reset_failures(&mut self) {
+        self.recent_failures.clear();
+    }
+
+    fn plan_batch(
+        &mut self,
+        desired: &[ThumbFetchRequest],
+        cache: &ThumbRamCache,
+        now: Instant,
+    ) -> Vec<ThumbFetchRequest> {
+        let mut current_visible = HashSet::with_capacity(desired.len());
+        for req in desired {
+            if !req.key.is_empty() {
+                current_visible.insert(req.key.clone());
+            }
+        }
+        // Rows scrolled out of view and revisited later should retry immediately.
+        for key in &current_visible {
+            if !self.last_visible_keys.contains(key) {
+                self.recent_failures.remove(key);
+            }
+        }
+        self.last_visible_keys = current_visible;
+
+        let cooldown = self.retry_cooldown;
+        self.recent_failures
+            .retain(|_, failed_at| now.saturating_duration_since(*failed_at) < cooldown);
+
+        let mut batch = Vec::new();
+        for req in desired {
+            if self.in_flight.len() >= self.max_concurrent {
+                break;
+            }
+            if req.key.is_empty()
+                || req.candidates.is_empty()
+                || cache.get(&req.key).is_some()
+                || self.in_flight.contains(&req.key)
+                || self.recent_failures.contains_key(&req.key)
+            {
+                continue;
+            }
+            self.in_flight.insert(req.key.clone());
+            batch.push(req.clone());
+        }
+        batch
+    }
+
+    fn on_finished(&mut self, key: &str, succeeded: bool, now: Instant) {
+        self.in_flight.remove(key);
+        if succeeded {
+            self.recent_failures.remove(key);
+            return;
+        }
+        if self.recent_failures.len() >= MAX_RECENT_THUMB_FAILURES {
+            let cooldown = self.retry_cooldown;
+            self.recent_failures
+                .retain(|_, failed_at| now.saturating_duration_since(*failed_at) < cooldown);
+            if self.recent_failures.len() >= MAX_RECENT_THUMB_FAILURES {
+                self.recent_failures.clear();
+            }
+        }
+        self.recent_failures.insert(key.to_string(), now);
+    }
+}
 
 struct ActiveDownloadGuard {
     url: String,
@@ -1143,39 +1285,32 @@ fn hash_key_bytes(bytes: &[u8]) -> String {
     format!("{:016x}", hash)
 }
 
-fn decode_thumb_rgba(path: &Path) -> Option<Vec<u8>> {
+fn run_ffmpeg_rgba(path: &Path, extra_args: &[&str]) -> Option<Vec<u8>> {
     if !bin_exists("ffmpeg") || !path.is_file() {
-        return None;
-    }
-    let mut header = [0u8; 16];
-    let n = fs::File::open(path).ok()?.read(&mut header).ok()?;
-    if !has_supported_image_magic(&header[..n]) {
         return None;
     }
     let vf = format!(
         "scale={s}:{s}:force_original_aspect_ratio=increase:flags=lanczos,crop={s}:{s}:(iw-{s})/2:(ih-{s})/2,setsar=1,format=rgba",
         s = THUMB_DECODE_PX
     );
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-i",
-            &path.to_string_lossy(),
-            "-vf",
-            &vf,
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let path_str = path.to_string_lossy();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-i", &path_str]);
+    cmd.args(extra_args);
+    cmd.args([
+        "-vf",
+        &vf,
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
+    let out = cmd.output().ok()?;
     if out.status.success() && validate_rgba_thumb(THUMB_DECODE_PX, THUMB_DECODE_PX, &out.stdout) {
         Some(out.stdout)
     } else {
@@ -1183,10 +1318,74 @@ fn decode_thumb_rgba(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-fn fetch_and_decode_thumb(url: &str) -> Option<(String, Arc<CachedBgImage>)> {
-    if url.is_empty() || !bin_exists("curl") || !bin_exists("ffmpeg") {
+fn decode_thumb_rgba(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
         return None;
     }
+    let mut header = [0u8; 16];
+    let n = fs::File::open(path).ok()?.read(&mut header).ok()?;
+    if !has_supported_image_magic(&header[..n]) {
+        return None;
+    }
+    run_ffmpeg_rgba(path, &[])
+}
+
+fn find_local_cover_art(audio_path: &Path) -> Option<PathBuf> {
+    let dir = audio_path.parent()?;
+    for stem in ["cover", "folder", "album", "front"] {
+        for ext in ["jpg", "jpeg", "png", "webp"] {
+            let cand = dir.join(format!("{}.{}", stem, ext));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn decode_local_media_art_rgba(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
+        return None;
+    }
+    if let Some(rgba) = decode_thumb_rgba(path) {
+        return Some(rgba);
+    }
+    if let Some(cover) = find_local_cover_art(path) {
+        if let Some(rgba) = decode_thumb_rgba(&cover) {
+            return Some(rgba);
+        }
+    }
+    run_ffmpeg_rgba(path, &["-an", "-map", "0:v:0"])
+}
+
+fn url_disk_cache_path(cache_hash: &str) -> PathBuf {
+    PathBuf::from(THUMB_RAM_DIR).join(format!("u_{}.img", cache_hash))
+}
+
+fn record_url_pixel_hash(url: &str, pixel_hash: &str) {
+    let url_map = URL_TO_PIXEL_HASH.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut map) = url_map.lock() {
+        if map.len() >= MAX_URL_HASH_ENTRIES {
+            map.clear();
+        }
+        map.insert(url.to_string(), pixel_hash.to_string());
+    }
+}
+
+fn fetch_and_decode_thumb(url: &str) -> Option<(String, Arc<CachedBgImage>)> {
+    if url.is_empty() || !bin_exists("ffmpeg") {
+        return None;
+    }
+    if url.starts_with('/') || url.starts_with("file://") {
+        let local_str = url.strip_prefix("file://").unwrap_or(url);
+        let rgba = decode_local_media_art_rgba(Path::new(local_str))?;
+        let ph = hash_key_bytes(&rgba);
+        return Some((ph, make_cached_bg_image(THUMB_DECODE_PX, THUMB_DECODE_PX, rgba)));
+    }
+    if !bin_exists("curl") {
+        return None;
+    }
+
     let _ = fs::create_dir_all(THUMB_RAM_DIR);
     let url_map = URL_TO_PIXEL_HASH.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(ph) = url_map.lock().ok().and_then(|g| g.get(url).cloned()) {
@@ -1198,6 +1397,17 @@ fn fetch_and_decode_thumb(url: &str) -> Option<(String, Arc<CachedBgImage>)> {
         if let Ok(mut g) = url_map.lock() {
             g.remove(url);
         }
+    }
+
+    let cache_hash = hash_key(url);
+    let url_disk_file = url_disk_cache_path(&cache_hash);
+    if url_disk_file.is_file() {
+        if let Some(rgba) = decode_thumb_rgba(&url_disk_file) {
+            let ph = hash_key_bytes(&rgba);
+            record_url_pixel_hash(url, &ph);
+            return Some((ph, make_cached_bg_image(THUMB_DECODE_PX, THUMB_DECODE_PX, rgba)));
+        }
+        let _ = fs::remove_file(&url_disk_file);
     }
 
     let active_map = ACTIVE_DOWNLOADS.get_or_init(|| Mutex::new(HashSet::new()));
@@ -1231,7 +1441,6 @@ fn fetch_and_decode_thumb(url: &str) -> Option<(String, Arc<CachedBgImage>)> {
         active_map,
     };
 
-    let cache_hash = hash_key(url);
     let seq = THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = PathBuf::from(THUMB_RAM_DIR).join(format!(
         "{}.{}.{}.tmp",
@@ -1241,7 +1450,16 @@ fn fetch_and_decode_thumb(url: &str) -> Option<(String, Arc<CachedBgImage>)> {
     ));
 
     let status = Command::new("curl")
-        .args(["-fsSL", "--max-time", "5", "-o"])
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "8",
+            "-H",
+            "Accept: image/jpeg, image/png, image/webp, image/*;q=0.8",
+            "-o",
+        ])
         .arg(&tmp_path)
         .arg(url)
         .stdin(Stdio::null())
@@ -1261,17 +1479,24 @@ fn fetch_and_decode_thumb(url: &str) -> Option<(String, Arc<CachedBgImage>)> {
         } else {
             let _ = fs::remove_file(&tmp_path);
         }
-        if let Ok(mut map) = url_map.lock() {
-            if map.len() >= MAX_URL_HASH_ENTRIES {
-                map.clear();
-            }
-            map.insert(url.to_string(), pixel_hash.clone());
+        if !url_disk_file.exists() && final_file.exists() {
+            let _ = fs::hard_link(&final_file, &url_disk_file);
         }
+        record_url_pixel_hash(url, &pixel_hash);
         Some((pixel_hash, make_cached_bg_image(THUMB_DECODE_PX, THUMB_DECODE_PX, rgba)))
     } else {
         let _ = fs::remove_file(&tmp_path);
         None
     }
+}
+
+fn fetch_and_decode_thumb_candidates(candidates: &[String]) -> Option<(String, Arc<CachedBgImage>)> {
+    for url in candidates {
+        if let Some(res) = fetch_and_decode_thumb(url) {
+            return Some(res);
+        }
+    }
+    None
 }
 
 // =============================================================================
@@ -1708,7 +1933,7 @@ fn run_ytmusic_tracks(
                 let _ = child.wait();
                 return Ok(count);
             }
-            if let Ok(track) = serde_json::from_str::<TrackItem>(&line) {
+            if let Some(track) = parse_track_json_line(&line) {
                 count += 1;
                 let _ = tx.unbounded_send(MusicMsg::TrackStreamItem { gen_id, track });
             }
@@ -1903,10 +2128,7 @@ fn fetch_tracks_for_queue_sync(auth_opt: Option<&str>, url: &str) -> Vec<TrackIt
         return Vec::new();
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let tracks: Vec<TrackItem> = stdout
-        .lines()
-        .filter_map(|l| serde_json::from_str::<TrackItem>(l).ok())
-        .collect();
+    let tracks: Vec<TrackItem> = stdout.lines().filter_map(parse_track_json_line).collect();
     if !tracks.is_empty() {
         save_cached_tracks(url, &tracks);
     }
@@ -2030,6 +2252,11 @@ pub enum MusicMsg {
         url: String,
         img: Option<Arc<CachedBgImage>>,
     },
+    ListScrolled {
+        view: MusicView,
+        offset_y: f32,
+        viewport_h: f32,
+    },
     MprisEvent(MediaControlEvent),
     OpenYtmBrowser,
 }
@@ -2078,7 +2305,13 @@ pub struct MusicTab {
     last_badge: Option<String>,
     context_menu: Option<ContextMenuKind>,
     thumb_cache: ThumbRamCache,
-    thumbs_in_flight: HashSet<String>,
+    thumb_scheduler: ThumbFetchScheduler,
+    tracks_scroll_y: f32,
+    tracks_viewport_h: f32,
+    playlists_scroll_y: f32,
+    playlists_viewport_h: f32,
+    queue_scroll_y: f32,
+    queue_viewport_h: f32,
     has_mpv: bool,
     has_ytdlp: bool,
 }
@@ -2155,7 +2388,16 @@ impl MusicTab {
             last_badge: None,
             context_menu: None,
             thumb_cache: ThumbRamCache::with_capacity(MAX_CACHED_TEXTURES),
-            thumbs_in_flight: HashSet::new(),
+            thumb_scheduler: ThumbFetchScheduler::new(
+                MAX_CONCURRENT_THUMB_JOBS,
+                THUMB_RETRY_COOLDOWN,
+            ),
+            tracks_scroll_y: 0.0,
+            tracks_viewport_h: DEFAULT_VIEWPORT_HEIGHT,
+            playlists_scroll_y: 0.0,
+            playlists_viewport_h: DEFAULT_VIEWPORT_HEIGHT,
+            queue_scroll_y: 0.0,
+            queue_viewport_h: DEFAULT_VIEWPORT_HEIGHT,
             has_mpv: bin_exists("mpv"),
             has_ytdlp: bin_exists("yt-dlp"),
         }
@@ -2402,12 +2644,25 @@ impl MusicTab {
         self.current_view_title = pl.title.to_uppercase();
         self.view = MusicView::Tracks;
         self.tracks.clear();
+        self.tracks_scroll_y = 0.0;
         self.is_stream_finished = false;
+        self.thumb_scheduler.reset_failures();
 
         let new_gen = ACTIVE_STREAM_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         self.active_stream_gen = new_gen;
         let auth = (!self.active_auth_path.is_empty()).then(|| self.active_auth_path.clone());
-        stream_tracks_task(auth, pl.title, pl.url, false, self.search_limit, new_gen)
+        let stream_task =
+            stream_tracks_task(auth, pl.title, pl.url, false, self.search_limit, new_gen);
+        Task::batch([
+            stream_task,
+            operation::scroll_to(
+                tracks_list_id(),
+                operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            ),
+        ])
     }
 
     fn consume_pending_omnibar(&mut self, ctx: &mut ModuleContext<'_>) -> Task<MusicMsg> {
@@ -2468,58 +2723,95 @@ impl MusicTab {
     }
 
     fn enqueue_visible_thumbs(&mut self) -> Task<MusicMsg> {
-        let mut urls: Vec<String> = Vec::new();
+        let mut desired: Vec<ThumbFetchRequest> = Vec::new();
         match self.view {
             MusicView::Home => {
                 let top_pls = self.stats.top_playlists(5);
                 if top_pls.is_empty() {
                     for pl in self.playlists.iter().take(3) {
-                        urls.push(effective_playlist_thumb(pl));
+                        desired.push(ThumbFetchRequest {
+                            key: effective_playlist_thumb(pl),
+                            candidates: resolve_playlist_thumb_candidates(pl),
+                        });
                     }
                 } else {
                     for (_, pl) in top_pls {
-                        urls.push(effective_playlist_thumb(&pl));
+                        desired.push(ThumbFetchRequest {
+                            key: effective_playlist_thumb(&pl),
+                            candidates: resolve_playlist_thumb_candidates(&pl),
+                        });
                     }
                 }
                 for (_, tr) in self.stats.top_songs(12) {
-                    urls.push(effective_track_thumb(&tr));
+                    desired.push(ThumbFetchRequest {
+                        key: effective_track_thumb(&tr),
+                        candidates: resolve_track_thumb_candidates(&tr),
+                    });
                 }
             }
             MusicView::Playlists => {
-                for pl in self.filtered_playlists().into_iter().take(40) {
-                    urls.push(effective_playlist_thumb(pl));
+                let filtered = self.filtered_playlists();
+                let indices = prioritized_window_indices(
+                    filtered.len(),
+                    self.playlists_scroll_y,
+                    self.playlists_viewport_h,
+                    PLAYLIST_ROW_PITCH,
+                    THUMB_OVERSCAN_ROWS,
+                );
+                for idx in indices {
+                    let pl = filtered[idx];
+                    desired.push(ThumbFetchRequest {
+                        key: effective_playlist_thumb(pl),
+                        candidates: resolve_playlist_thumb_candidates(pl),
+                    });
                 }
             }
             MusicView::Tracks => {
-                for tr in self.filtered_tracks().into_iter().take(40) {
-                    urls.push(effective_track_thumb(tr));
+                let filtered = self.filtered_tracks();
+                let indices = prioritized_window_indices(
+                    filtered.len(),
+                    self.tracks_scroll_y,
+                    self.tracks_viewport_h,
+                    TRACK_ROW_PITCH,
+                    THUMB_OVERSCAN_ROWS,
+                );
+                for idx in indices {
+                    let tr = filtered[idx];
+                    desired.push(ThumbFetchRequest {
+                        key: effective_track_thumb(tr),
+                        candidates: resolve_track_thumb_candidates(tr),
+                    });
                 }
             }
             MusicView::Queue => {
-                let start = self.queue_idx.saturating_sub(4);
-                for tr in self.queue.iter().skip(start).take(35) {
-                    urls.push(effective_track_thumb(tr));
+                let indices = prioritized_window_indices(
+                    self.queue.len(),
+                    self.queue_scroll_y,
+                    self.queue_viewport_h,
+                    TRACK_ROW_PITCH,
+                    THUMB_OVERSCAN_ROWS,
+                );
+                for idx in indices {
+                    let tr = &self.queue[idx];
+                    desired.push(ThumbFetchRequest {
+                        key: effective_track_thumb(tr),
+                        candidates: resolve_track_thumb_candidates(tr),
+                    });
                 }
             }
         }
 
-        let mut tasks = Vec::new();
-        for url in urls {
-            if url.is_empty()
-                || self.thumb_cache.get(&url).is_some()
-                || self.thumbs_in_flight.contains(&url)
-            {
-                continue;
-            }
-            if ACTIVE_THUMB_WORKERS.load(Ordering::Relaxed) >= MAX_CONCURRENT_THUMB_JOBS {
-                break;
-            }
-            self.thumbs_in_flight.insert(url.clone());
-            ACTIVE_THUMB_WORKERS.fetch_add(1, Ordering::Relaxed);
+        let batch = self
+            .thumb_scheduler
+            .plan_batch(&desired, &self.thumb_cache, Instant::now());
+
+        let mut tasks = Vec::with_capacity(batch.len());
+        for req in batch {
+            let key = req.key;
+            let candidates = req.candidates;
             tasks.push(spawn_blocking_task(move || {
-                let img = fetch_and_decode_thumb(&url).map(|(_, img)| img);
-                ACTIVE_THUMB_WORKERS.fetch_sub(1, Ordering::Relaxed);
-                MusicMsg::ThumbLoaded { url, img }
+                let img = fetch_and_decode_thumb_candidates(&candidates).map(|(_, img)| img);
+                MusicMsg::ThumbLoaded { url: key, img }
             }));
         }
         Task::batch(tasks)
@@ -2588,6 +2880,7 @@ impl TabModule for MusicTab {
     fn on_show(&mut self, ctx: &mut ModuleContext<'_>) -> Task<Self::Message> {
         self.has_mpv = bin_exists("mpv");
         self.has_ytdlp = bin_exists("yt-dlp");
+        self.thumb_scheduler.reset_failures();
         let mut tasks = Vec::new();
         if self.playlists.len() <= 1 && !self.playlists_loading {
             tasks.push(self.reload_playlists_task());
@@ -2630,6 +2923,7 @@ impl TabModule for MusicTab {
     fn update(&mut self, msg: Self::Message, ctx: &mut ModuleContext<'_>) -> Task<Self::Message> {
         match msg {
             MusicMsg::SwitchView(v) => {
+                let switching_to_queue = v == MusicView::Queue && self.view != MusicView::Queue;
                 if v == MusicView::Queue {
                     if self.view != MusicView::Queue {
                         self.prev_view = self.view;
@@ -2644,12 +2938,28 @@ impl TabModule for MusicTab {
                     }
                 }
                 self.context_menu = None;
+                self.thumb_scheduler.reset_failures();
                 ctx.play_sound("button_click");
+                if switching_to_queue && !self.queue.is_empty() {
+                    let target_y = (self.queue_idx.saturating_sub(2) as f32) * TRACK_ROW_PITCH;
+                    self.queue_scroll_y = target_y;
+                    return Task::batch([
+                        operation::scroll_to(
+                            queue_list_id(),
+                            operation::AbsoluteOffset {
+                                x: None,
+                                y: Some(target_y),
+                            },
+                        ),
+                        self.enqueue_visible_thumbs(),
+                    ]);
+                }
                 self.enqueue_visible_thumbs()
             }
             MusicMsg::BackFromTracks => {
                 self.search_input.clear();
                 self.editing_limit = false;
+                self.thumb_scheduler.reset_failures();
                 if self.current_view_title.starts_with("SEARCH:") {
                     self.view = MusicView::Home;
                 } else {
@@ -2659,11 +2969,13 @@ impl TabModule for MusicTab {
             }
             MusicMsg::BackFromQueue => {
                 self.view = self.prev_view;
+                self.thumb_scheduler.reset_failures();
                 self.enqueue_visible_thumbs()
             }
             MusicMsg::ReloadPlaylists => {
                 ctx.play_sound("button_click");
                 self.auth_error = None;
+                self.thumb_scheduler.reset_failures();
                 self.reload_playlists_task()
             }
             MusicMsg::PlaylistsLoaded(res) => {
@@ -2692,7 +3004,35 @@ impl TabModule for MusicTab {
             }
             MusicMsg::SearchChanged(q) => {
                 self.search_input = q;
-                Task::none()
+                match self.view {
+                    MusicView::Tracks => {
+                        self.tracks_scroll_y = 0.0;
+                        Task::batch([
+                            operation::scroll_to(
+                                tracks_list_id(),
+                                operation::AbsoluteOffset {
+                                    x: None,
+                                    y: Some(0.0),
+                                },
+                            ),
+                            self.enqueue_visible_thumbs(),
+                        ])
+                    }
+                    MusicView::Playlists => {
+                        self.playlists_scroll_y = 0.0;
+                        Task::batch([
+                            operation::scroll_to(
+                                playlists_list_id(),
+                                operation::AbsoluteOffset {
+                                    x: None,
+                                    y: Some(0.0),
+                                },
+                            ),
+                            self.enqueue_visible_thumbs(),
+                        ])
+                    }
+                    _ => Task::none(),
+                }
             }
             MusicMsg::SearchSubmit => {
                 let q = self.search_input.trim().to_string();
@@ -2730,8 +3070,10 @@ impl TabModule for MusicTab {
                     self.current_view_url.clear();
                     self.last_search_query = q.clone();
                     self.tracks.clear();
+                    self.tracks_scroll_y = 0.0;
                     self.is_stream_finished = false;
                     self.editing_limit = false;
+                    self.thumb_scheduler.reset_failures();
 
                     let new_gen = ACTIVE_STREAM_GEN.fetch_add(1, Ordering::Relaxed) + 1;
                     self.active_stream_gen = new_gen;
@@ -2739,7 +3081,16 @@ impl TabModule for MusicTab {
                     self.current_view_title = title.clone();
                     let auth =
                         (!self.active_auth_path.is_empty()).then(|| self.active_auth_path.clone());
-                    return stream_tracks_task(auth, title, q, true, self.search_limit, new_gen);
+                    return Task::batch([
+                        stream_tracks_task(auth, title, q, true, self.search_limit, new_gen),
+                        operation::scroll_to(
+                            tracks_list_id(),
+                            operation::AbsoluteOffset {
+                                x: None,
+                                y: Some(0.0),
+                            },
+                        ),
+                    ]);
                 }
                 Task::none()
             }
@@ -2752,9 +3103,11 @@ impl TabModule for MusicTab {
                 if self.current_view_url.is_empty() {
                     return Task::none();
                 }
+                self.thumb_scheduler.reset_failures();
                 if self.current_view_url == LOCAL_TOP100_URL {
                     let tracks = load_local_top100();
                     self.tracks = tracks;
+                    self.tracks_scroll_y = 0.0;
                     self.is_stream_finished = true;
                     return self.enqueue_visible_thumbs();
                 }
@@ -2766,6 +3119,7 @@ impl TabModule for MusicTab {
                     .map(|p| p.title.clone())
                     .unwrap_or_else(|| self.current_view_title.clone());
                 self.tracks.clear();
+                self.tracks_scroll_y = 0.0;
                 self.is_stream_finished = false;
                 let new_gen = ACTIVE_STREAM_GEN.fetch_add(1, Ordering::Relaxed) + 1;
                 self.active_stream_gen = new_gen;
@@ -2816,7 +3170,9 @@ impl TabModule for MusicTab {
                     let q = self.last_search_query.clone();
                     if !q.is_empty() {
                         self.tracks.clear();
+                        self.tracks_scroll_y = 0.0;
                         self.is_stream_finished = false;
+                        self.thumb_scheduler.reset_failures();
                         let new_gen = ACTIVE_STREAM_GEN.fetch_add(1, Ordering::Relaxed) + 1;
                         self.active_stream_gen = new_gen;
                         let title = format!("SEARCH: {}", q.to_uppercase());
@@ -2875,7 +3231,9 @@ impl TabModule for MusicTab {
                         }
                     }
                 }
-                tasks.push(self.enqueue_visible_thumbs());
+                if self.tracks.len() <= 40 || self.thumb_scheduler.has_capacity() {
+                    tasks.push(self.enqueue_visible_thumbs());
+                }
                 Task::batch(tasks)
             }
             MusicMsg::TrackStreamDone { gen_id } => {
@@ -3377,11 +3735,40 @@ impl TabModule for MusicTab {
                 Task::none()
             }
             MusicMsg::ThumbLoaded { url, img } => {
-                self.thumbs_in_flight.remove(&url);
+                self.thumb_scheduler
+                    .on_finished(&url, img.is_some(), Instant::now());
                 if let Some(cached) = img {
                     self.thumb_cache.insert(url, cached);
                 }
-                Task::none()
+                self.enqueue_visible_thumbs()
+            }
+            MusicMsg::ListScrolled {
+                view,
+                offset_y,
+                viewport_h,
+            } => {
+                match view {
+                    MusicView::Tracks => {
+                        self.tracks_scroll_y = offset_y.max(0.0);
+                        if viewport_h > 1.0 {
+                            self.tracks_viewport_h = viewport_h;
+                        }
+                    }
+                    MusicView::Playlists => {
+                        self.playlists_scroll_y = offset_y.max(0.0);
+                        if viewport_h > 1.0 {
+                            self.playlists_viewport_h = viewport_h;
+                        }
+                    }
+                    MusicView::Queue => {
+                        self.queue_scroll_y = offset_y.max(0.0);
+                        if viewport_h > 1.0 {
+                            self.queue_viewport_h = viewport_h;
+                        }
+                    }
+                    MusicView::Home => {}
+                }
+                self.enqueue_visible_thumbs()
             }
             MusicMsg::MprisEvent(ev) => match ev {
                 MediaControlEvent::Play => {
@@ -3602,10 +3989,17 @@ impl MusicTab {
             MediaKind::Playlist
         };
         let thumb_url = effective_playlist_thumb(pl);
+        let title_box = container(
+            text(&pl.title)
+                .size(tokens.fs(13.0))
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true);
         let row_ui = row![
             self.view_kind_bar(tokens, kind),
             self.view_thumb(tokens, &thumb_url),
-            text(&pl.title).size(tokens.fs(13.0)).width(Length::Fill),
+            title_box,
             subnote(tokens, "->"),
         ]
         .spacing(8)
@@ -3613,7 +4007,10 @@ impl MusicTab {
 
         let active = self.current_view_url == pl.url;
         let btn = fav_item_btn(tokens, row_ui, active, MusicMsg::OpenPlaylist(pl.clone()))
-            .width(Length::Fill);
+            .width(Length::Fill)
+            .height(Length::Fixed(PLAYLIST_ROW_HEIGHT))
+            .align_y(alignment::Vertical::Center)
+            .clip(true);
 
         mouse_area(btn)
             .on_right_press(MusicMsg::OpenPlaylistMenu(pl.clone()))
@@ -3632,14 +4029,26 @@ impl MusicTab {
             .as_ref()
             .is_some_and(|c| c.id == tr.id);
         let thumb_url = effective_track_thumb(tr);
+        let title_box = container(
+            text(&tr.title)
+                .size(tokens.fs(13.0))
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true);
+        let artist_box = container(
+            text(&tr.uploader)
+                .size(tokens.fs(12.0))
+                .color(tokens.subnote_color())
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true);
         let col = column![
-            row![
-                text(&tr.title).size(tokens.fs(13.0)).width(Length::Fill),
-                subnote(tokens, &tr.duration_str),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            subnote(tokens, &tr.uploader),
+            row![title_box, subnote(tokens, &tr.duration_str)]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            artist_box,
         ]
         .spacing(2)
         .width(Length::Fill);
@@ -3658,7 +4067,10 @@ impl MusicTab {
             is_playing,
             MusicMsg::ClickTrackRow(idx, false),
         )
-        .width(Length::Fill);
+        .width(Length::Fill)
+        .height(Length::Fixed(TRACK_ROW_HEIGHT))
+        .align_y(alignment::Vertical::Center)
+        .clip(true);
 
         if tr.kind == MediaKind::Song {
             mouse_area(btn)
@@ -3791,19 +4203,45 @@ impl MusicTab {
         .align_y(Alignment::Center);
 
         let filtered = self.filtered_playlists();
-        let mut list_col = column![].spacing(6);
-        if filtered.is_empty() {
+        let total = filtered.len();
+        let mut list_col = column![].spacing(LIST_ROW_SPACING);
+        if total == 0 {
             list_col = list_col.push(subnote(
                 tokens,
                 "No cached playlists yet. Press Reload or search above.",
             ));
         } else {
-            for pl in filtered {
+            let win = visible_index_range(
+                total,
+                self.playlists_scroll_y,
+                self.playlists_viewport_h,
+                PLAYLIST_ROW_PITCH,
+                THUMB_OVERSCAN_ROWS,
+            );
+            if win.start > 0 {
+                let top_h = ((win.start as f32) * PLAYLIST_ROW_PITCH - LIST_ROW_SPACING).max(0.0);
+                list_col = list_col.push(Space::new().height(top_h));
+            }
+            for pl in filtered.iter().skip(win.start).take(win.len()) {
                 list_col = list_col.push(self.view_playlist_row(tokens, pl));
+            }
+            if win.end < total {
+                let bot_h =
+                    (((total - win.end) as f32) * PLAYLIST_ROW_PITCH - LIST_ROW_SPACING).max(0.0);
+                list_col = list_col.push(Space::new().height(bot_h));
             }
         }
 
-        column![hdr, themed_scrollable(tokens, list_col).height(Length::Fill)]
+        let scroll = themed_scrollable(tokens, list_col)
+            .id(playlists_list_id())
+            .on_scroll(|vp| MusicMsg::ListScrolled {
+                view: MusicView::Playlists,
+                offset_y: vp.absolute_offset().y,
+                viewport_h: vp.bounds().height,
+            })
+            .height(Length::Fill);
+
+        column![hdr, scroll]
             .spacing(6)
             .height(Length::Fill)
             .into()
@@ -3860,8 +4298,9 @@ impl MusicTab {
         };
 
         let items = self.filtered_tracks();
-        let mut list_col = column![].spacing(6);
-        if items.is_empty() {
+        let total = items.len();
+        let mut list_col = column![].spacing(LIST_ROW_SPACING);
+        if total == 0 {
             let msg = if is_top100 {
                 "Top 100 is empty.\nRight-click any song and choose\nAdd to Top 100 to start."
             } else if !self.is_stream_finished {
@@ -3876,19 +4315,40 @@ impl MusicTab {
                     .align_x(alignment::Horizontal::Center),
             );
         } else {
-            for (idx, tr) in items.into_iter().take(100).enumerate() {
+            let win = visible_index_range(
+                total,
+                self.tracks_scroll_y,
+                self.tracks_viewport_h,
+                TRACK_ROW_PITCH,
+                THUMB_OVERSCAN_ROWS,
+            );
+            if win.start > 0 {
+                let top_h = ((win.start as f32) * TRACK_ROW_PITCH - LIST_ROW_SPACING).max(0.0);
+                list_col = list_col.push(Space::new().height(top_h));
+            }
+            for (idx, tr) in items.iter().enumerate().skip(win.start).take(win.len()) {
                 list_col = list_col.push(self.view_track_row(tokens, idx, tr, is_top100));
+            }
+            if win.end < total {
+                let bot_h =
+                    (((total - win.end) as f32) * TRACK_ROW_PITCH - LIST_ROW_SPACING).max(0.0);
+                list_col = list_col.push(Space::new().height(bot_h));
             }
         }
 
-        column![
-            top_row,
-            title_bar,
-            themed_scrollable(tokens, list_col).height(Length::Fill)
-        ]
-        .spacing(6)
-        .height(Length::Fill)
-        .into()
+        let scroll = themed_scrollable(tokens, list_col)
+            .id(tracks_list_id())
+            .on_scroll(|vp| MusicMsg::ListScrolled {
+                view: MusicView::Tracks,
+                offset_y: vp.absolute_offset().y,
+                viewport_h: vp.bounds().height,
+            })
+            .height(Length::Fill);
+
+        column![top_row, title_bar, scroll]
+            .spacing(6)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_queue<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, MusicMsg> {
@@ -3900,8 +4360,9 @@ impl MusicTab {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        let mut list_col = column![].spacing(6);
-        if self.queue.is_empty() {
+        let total = self.queue.len();
+        let mut list_col = column![].spacing(LIST_ROW_SPACING);
+        if total == 0 {
             list_col = list_col.push(
                 container(subnote(
                     tokens,
@@ -3912,21 +4373,41 @@ impl MusicTab {
                 .align_x(alignment::Horizontal::Center),
             );
         } else {
-            let start = self.queue_idx.saturating_sub(4);
-            for (idx, tr) in self.queue.iter().enumerate().skip(start).take(50) {
+            let win = visible_index_range(
+                total,
+                self.queue_scroll_y,
+                self.queue_viewport_h,
+                TRACK_ROW_PITCH,
+                THUMB_OVERSCAN_ROWS,
+            );
+            if win.start > 0 {
+                let top_h = ((win.start as f32) * TRACK_ROW_PITCH - LIST_ROW_SPACING).max(0.0);
+                list_col = list_col.push(Space::new().height(top_h));
+            }
+            for (idx, tr) in self.queue.iter().enumerate().skip(win.start).take(win.len()) {
                 let is_cur = idx == self.queue_idx;
                 let prefix = if is_cur { "[NOW] " } else { "" };
                 let thumb_url = effective_track_thumb(tr);
+                let title_box = container(
+                    text(format!("{}{}", prefix, tr.title))
+                        .size(tokens.fs(13.0))
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true);
+                let artist_box = container(
+                    text(&tr.uploader)
+                        .size(tokens.fs(12.0))
+                        .color(tokens.subnote_color())
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true);
                 let col = column![
-                    row![
-                        text(format!("{}{}", prefix, tr.title))
-                            .size(tokens.fs(13.0))
-                            .width(Length::Fill),
-                        score_badge(tokens, format!("#{}", idx + 1)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    subnote(tokens, &tr.uploader),
+                    row![title_box, score_badge(tokens, format!("#{}", idx + 1))]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    artist_box,
                 ]
                 .spacing(2)
                 .width(Length::Fill);
@@ -3941,7 +4422,10 @@ impl MusicTab {
                     is_cur,
                     MusicMsg::ClickTrackRow(idx, true),
                 )
-                .width(Length::Fill);
+                .width(Length::Fill)
+                .height(Length::Fixed(TRACK_ROW_HEIGHT))
+                .align_y(alignment::Vertical::Center)
+                .clip(true);
 
                 let wrapped = mouse_area(btn).on_right_press(MusicMsg::OpenTrackMenu {
                     track: tr.clone(),
@@ -3958,9 +4442,23 @@ impl MusicTab {
 
                 list_col = list_col.push(row_el);
             }
+            if win.end < total {
+                let bot_h =
+                    (((total - win.end) as f32) * TRACK_ROW_PITCH - LIST_ROW_SPACING).max(0.0);
+                list_col = list_col.push(Space::new().height(bot_h));
+            }
         }
 
-        column![top_row, themed_scrollable(tokens, list_col).height(Length::Fill)]
+        let scroll = themed_scrollable(tokens, list_col)
+            .id(queue_list_id())
+            .on_scroll(|vp| MusicMsg::ListScrolled {
+                view: MusicView::Queue,
+                offset_y: vp.absolute_offset().y,
+                viewport_h: vp.bounds().height,
+            })
+            .height(Length::Fill);
+
+        column![top_row, scroll]
             .spacing(6)
             .height(Length::Fill)
             .into()
@@ -4030,9 +4528,8 @@ impl MusicTab {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        let seek_slider = slider(0.0..=dur, pos, MusicMsg::SeekTo)
+        let seek_slider = themed_slider_f64(tokens, 0.0..=dur, pos, MusicMsg::SeekTo)
             .step(1.0)
-            .style(tokens.slider_style())
             .width(Length::Fill);
 
         let controls = row![
@@ -4070,9 +4567,8 @@ impl MusicTab {
 
         let vol_row = row![
             subnote(tokens, "Vol"),
-            slider(0.0..=100.0, self.volume, MusicMsg::VolumeChanged)
+            themed_slider(tokens, 0.0..=100.0, self.volume, MusicMsg::VolumeChanged)
                 .step(2.0_f32)
-                .style(tokens.slider_style())
                 .width(Length::Fill),
             subnote(tokens, format!("{:.0}%", self.volume)),
         ]
@@ -4207,19 +4703,277 @@ impl MusicTab {
     }
 }
 
+fn tracks_list_id() -> WidgetId {
+    WidgetId::new("music-tracks-list")
+}
+
+fn playlists_list_id() -> WidgetId {
+    WidgetId::new("music-playlists-list")
+}
+
+fn queue_list_id() -> WidgetId {
+    WidgetId::new("music-queue-list")
+}
+
+fn visible_index_range(
+    total: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+    pitch: f32,
+    overscan: usize,
+) -> Range<usize> {
+    if total == 0 || pitch <= 0.0 {
+        return 0..0;
+    }
+    let eff_vh = if viewport_h > 1.0 {
+        viewport_h
+    } else {
+        DEFAULT_VIEWPORT_HEIGHT
+    };
+    let y = scroll_y.max(0.0);
+    let first_visible = ((y / pitch).floor() as usize).min(total.saturating_sub(1));
+    let visible_rows = ((eff_vh / pitch).ceil() as usize).max(1) + 1;
+    let start = first_visible.saturating_sub(overscan);
+    let end = (first_visible + visible_rows + overscan).min(total);
+    start..end
+}
+
+fn prioritized_window_indices(
+    total: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+    pitch: f32,
+    overscan: usize,
+) -> Vec<usize> {
+    if total == 0 || pitch <= 0.0 {
+        return Vec::new();
+    }
+    let eff_vh = if viewport_h > 1.0 {
+        viewport_h
+    } else {
+        DEFAULT_VIEWPORT_HEIGHT
+    };
+    let y = scroll_y.max(0.0);
+    let first = ((y / pitch).floor() as usize).min(total.saturating_sub(1));
+    let visible_rows = ((eff_vh / pitch).ceil() as usize).max(1) + 1;
+    let vis_end = (first + visible_rows).min(total);
+    let win_start = first.saturating_sub(overscan);
+    let win_end = (vis_end + overscan).min(total);
+
+    let mut out = Vec::with_capacity(win_end - win_start);
+    out.extend(first..vis_end);
+    out.extend(vis_end..win_end);
+    out.extend((win_start..first).rev());
+    out
+}
+
+fn is_youtube_video_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.len() == 11
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn normalize_thumb_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("//") {
+        format!("https://{}", rest)
+    } else {
+        trimmed.to_string()
+    };
+    if normalized.starts_with("http://")
+        || normalized.starts_with("https://")
+        || normalized.starts_with("file://")
+        || normalized.starts_with('/')
+    {
+        normalized
+    } else {
+        String::new()
+    }
+}
+
+fn pick_thumb_from_json_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => normalize_thumb_url(s),
+        serde_json::Value::Object(map) => {
+            if let Some(nested) = map.get("thumbnails") {
+                let picked = pick_thumb_from_json_value(nested);
+                if !picked.is_empty() {
+                    return picked;
+                }
+            }
+            if let Some(url) = map.get("url").and_then(|v| v.as_str()) {
+                return normalize_thumb_url(url);
+            }
+            String::new()
+        }
+        serde_json::Value::Array(arr) => {
+            let mut last_valid = String::new();
+            for entry in arr {
+                match entry {
+                    serde_json::Value::String(s) => {
+                        let u = normalize_thumb_url(s);
+                        if !u.is_empty() {
+                            last_valid = u;
+                        }
+                    }
+                    serde_json::Value::Object(obj) => {
+                        let u = obj
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .map(normalize_thumb_url)
+                            .unwrap_or_default();
+                        if !u.is_empty() {
+                            let w = obj.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if (100..=544).contains(&w) {
+                                return u;
+                            }
+                            last_valid = u;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            last_valid
+        }
+        _ => String::new(),
+    }
+}
+
+fn extract_thumb_url_from_json(val: &serde_json::Value, video_id: &str) -> String {
+    for key in ["thumb_url", "thumbnail", "thumbnails"] {
+        if let Some(field) = val.get(key) {
+            let picked = pick_thumb_from_json_value(field);
+            if !picked.is_empty() {
+                return picked;
+            }
+        }
+    }
+    if let Some(album_thumbs) = val.get("album").and_then(|a| a.get("thumbnails")) {
+        let picked = pick_thumb_from_json_value(album_thumbs);
+        if !picked.is_empty() {
+            return picked;
+        }
+    }
+    if is_youtube_video_id(video_id) {
+        return format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", video_id.trim());
+    }
+    String::new()
+}
+
+fn parse_track_json_line(line: &str) -> Option<TrackItem> {
+    let val: serde_json::Value = serde_json::from_str(line).ok()?;
+    let mut track: TrackItem = serde_json::from_value(val.clone()).ok()?;
+    let norm = normalize_thumb_url(&track.thumb_url);
+    track.thumb_url = if !norm.is_empty() {
+        norm
+    } else {
+        extract_thumb_url_from_json(&val, &track.id)
+    };
+    Some(track)
+}
+
+fn normalize_loaded_track_thumb(track: &mut TrackItem) {
+    if !track.thumb_url.is_empty() {
+        track.thumb_url = normalize_thumb_url(&track.thumb_url);
+    }
+}
+
+fn lh3_jpeg_fallback(url: &str) -> Option<String> {
+    if !url.contains("googleusercontent.com") {
+        return None;
+    }
+    if let Some(prefix) = url.strip_suffix("-rw") {
+        return Some(format!("{}-rj", prefix));
+    }
+    if let Some(pos) = url.rfind("-rw-") {
+        let mut out = String::with_capacity(url.len());
+        out.push_str(&url[..pos]);
+        out.push_str("-rj-");
+        out.push_str(&url[pos + 4..]);
+        return Some(out);
+    }
+    None
+}
+
+fn push_unique_candidate(out: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !out.iter().any(|existing| existing == &candidate) {
+        out.push(candidate);
+    }
+}
+
+fn resolve_track_thumb_candidates(tr: &TrackItem) -> Vec<String> {
+    let mut out = Vec::new();
+    let primary = normalize_thumb_url(&tr.thumb_url);
+    if !primary.is_empty() {
+        push_unique_candidate(&mut out, primary.clone());
+        if let Some(jpeg_url) = lh3_jpeg_fallback(&primary) {
+            push_unique_candidate(&mut out, jpeg_url);
+        }
+    }
+    if is_youtube_video_id(&tr.id) {
+        let vid = tr.id.trim();
+        push_unique_candidate(
+            &mut out,
+            format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", vid),
+        );
+        push_unique_candidate(
+            &mut out,
+            format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", vid),
+        );
+    } else if tr.id.starts_with('/') {
+        push_unique_candidate(&mut out, tr.id.clone());
+    }
+    out
+}
+
+fn resolve_playlist_thumb_candidates(pl: &PlaylistItem) -> Vec<String> {
+    let mut out = Vec::new();
+    let primary = normalize_thumb_url(&pl.thumb_url);
+    if !primary.is_empty() {
+        push_unique_candidate(&mut out, primary.clone());
+        if let Some(jpeg_url) = lh3_jpeg_fallback(&primary) {
+            push_unique_candidate(&mut out, jpeg_url);
+        }
+    }
+    let fb = fallback_playlist_thumb(&pl.url, "");
+    if !fb.is_empty() {
+        push_unique_candidate(&mut out, fb.clone());
+        if let Some(jpeg_url) = lh3_jpeg_fallback(&fb) {
+            push_unique_candidate(&mut out, jpeg_url);
+        }
+    }
+    if let Some(tracks) = load_cached_tracks(&pl.url) {
+        if let Some(first) = tracks.first() {
+            for cand in resolve_track_thumb_candidates(first) {
+                push_unique_candidate(&mut out, cand);
+            }
+        }
+    }
+    out
+}
+
 fn effective_playlist_thumb(pl: &PlaylistItem) -> String {
-    if !pl.thumb_url.is_empty() {
-        pl.thumb_url.clone()
+    let norm = normalize_thumb_url(&pl.thumb_url);
+    if !norm.is_empty() {
+        norm
     } else {
         fallback_playlist_thumb(&pl.url, "")
     }
 }
 
 fn effective_track_thumb(tr: &TrackItem) -> String {
-    if !tr.thumb_url.is_empty() {
-        tr.thumb_url.clone()
-    } else if tr.id.len() == 11 {
-        format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", tr.id)
+    let norm = normalize_thumb_url(&tr.thumb_url);
+    if !norm.is_empty() {
+        norm
+    } else if is_youtube_video_id(&tr.id) {
+        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", tr.id.trim())
+    } else if tr.id.starts_with('/') {
+        tr.id.clone()
     } else {
         String::new()
     }
@@ -4426,5 +5180,260 @@ mod tests {
         assert!(validate_rgba_thumb(THUMB_DECODE_PX, THUMB_DECODE_PX, &valid_rgba));
         assert!(!validate_rgba_thumb(THUMB_DECODE_PX, THUMB_DECODE_PX, &invalid_rgb8));
         assert!(!validate_rgba_thumb(0, THUMB_DECODE_PX, &[]));
+    }
+
+    #[test]
+    fn thumb_url_extraction_handles_ytm_and_ytdlp_shapes_and_hqdefault_fallback() {
+        let from_thumb_url = serde_json::json!({
+            "id": "dQw4w9WgXcQ",
+            "thumb_url": "//lh3.googleusercontent.com/cover=w120-h120-l90-rj"
+        });
+        assert_eq!(
+            extract_thumb_url_from_json(&from_thumb_url, "dQw4w9WgXcQ"),
+            "https://lh3.googleusercontent.com/cover=w120-h120-l90-rj"
+        );
+
+        let from_thumbnail_str = serde_json::json!({
+            "id": "dQw4w9WgXcQ",
+            "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg"
+        });
+        assert_eq!(
+            extract_thumb_url_from_json(&from_thumbnail_str, "dQw4w9WgXcQ"),
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg"
+        );
+
+        let from_thumbnails_arr = serde_json::json!({
+            "thumbnails": [
+                {"url": "https://example.com/60.jpg", "width": 60},
+                {"url": "https://example.com/226.jpg", "width": 226},
+                {"url": "https://example.com/1200.jpg", "width": 1200}
+            ]
+        });
+        assert_eq!(
+            extract_thumb_url_from_json(&from_thumbnails_arr, "dQw4w9WgXcQ"),
+            "https://example.com/226.jpg"
+        );
+
+        let from_nested_thumbnails = serde_json::json!({
+            "thumbnails": {
+                "thumbnails": [
+                    {"url": "//example.com/nested.jpg", "width": 320}
+                ]
+            }
+        });
+        assert_eq!(
+            extract_thumb_url_from_json(&from_nested_thumbnails, "dQw4w9WgXcQ"),
+            "https://example.com/nested.jpg"
+        );
+
+        let from_album_thumbs = serde_json::json!({
+            "album": {
+                "thumbnails": [
+                    {"url": "https://example.com/album_180.jpg", "width": 180}
+                ]
+            }
+        });
+        assert_eq!(
+            extract_thumb_url_from_json(&from_album_thumbs, "dQw4w9WgXcQ"),
+            "https://example.com/album_180.jpg"
+        );
+
+        let empty_meta = serde_json::json!({"id": "dQw4w9WgXcQ"});
+        assert_eq!(
+            extract_thumb_url_from_json(&empty_meta, "dQw4w9WgXcQ"),
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        );
+    }
+
+    #[test]
+    fn track_thumb_candidates_include_jpeg_and_ytimg_fallbacks() {
+        let mut tr = sample_track("dQw4w9WgXcQ", "Song", "Artist");
+        tr.thumb_url = "https://lh3.googleusercontent.com/abc=w226-h226-l90-rw".to_string();
+        let cands = resolve_track_thumb_candidates(&tr);
+        assert_eq!(
+            cands,
+            vec![
+                "https://lh3.googleusercontent.com/abc=w226-h226-l90-rw".to_string(),
+                "https://lh3.googleusercontent.com/abc=w226-h226-l90-rj".to_string(),
+                "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_string(),
+                "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string(),
+            ]
+        );
+
+        let empty_tr = sample_track("dQw4w9WgXcQ", "Song", "Artist");
+        assert_eq!(
+            resolve_track_thumb_candidates(&empty_tr),
+            vec![
+                "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_string(),
+                "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string(),
+            ]
+        );
+
+        let local_tr = sample_track("/home/user/Music/song.flac", "Local", "Artist");
+        assert_eq!(
+            resolve_track_thumb_candidates(&local_tr),
+            vec!["/home/user/Music/song.flac".to_string()]
+        );
+    }
+
+    #[test]
+    fn virtual_window_prioritizes_visible_rows_across_large_playlist() {
+        let total = 650;
+        let top_win = visible_index_range(total, 0.0, 600.0, TRACK_ROW_PITCH, THUMB_OVERSCAN_ROWS);
+        assert_eq!(top_win.start, 0);
+        assert!(top_win.end > 10 && top_win.end < 40);
+
+        let mid_scroll = 20_000.0;
+        let mid_win =
+            visible_index_range(total, mid_scroll, 600.0, TRACK_ROW_PITCH, THUMB_OVERSCAN_ROWS);
+        assert!(mid_win.start > 250);
+        assert!(mid_win.end > 320);
+
+        let prio = prioritized_window_indices(
+            total,
+            mid_scroll,
+            600.0,
+            TRACK_ROW_PITCH,
+            THUMB_OVERSCAN_ROWS,
+        );
+        let first_vis = (mid_scroll / TRACK_ROW_PITCH).floor() as usize;
+        assert_eq!(prio[0], first_vis);
+        assert!(prio.contains(&mid_win.start));
+        assert!(prio.contains(&(mid_win.end - 1)));
+        let unique: HashSet<usize> = prio.iter().copied().collect();
+        assert_eq!(unique.len(), mid_win.len());
+
+        let bottom_win = visible_index_range(
+            total,
+            (total as f32) * TRACK_ROW_PITCH,
+            600.0,
+            TRACK_ROW_PITCH,
+            THUMB_OVERSCAN_ROWS,
+        );
+        assert_eq!(bottom_win.end, total);
+        assert!(bottom_win.start < total - 1);
+    }
+
+    #[test]
+    fn thumb_scheduler_enforces_concurrency_dedups_and_drains_without_stalling() {
+        let now = Instant::now();
+        let mut sched = ThumbFetchScheduler::new(3, Duration::from_secs(20));
+        let mut cache = ThumbRamCache::with_capacity(32);
+        cache.insert("u0".to_string(), make_cached_bg_image(1, 1, vec![0, 0, 0, 255]));
+
+        let desired: Vec<ThumbFetchRequest> = vec![
+            ThumbFetchRequest {
+                key: "u0".to_string(),
+                candidates: vec!["u0".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u1".to_string(),
+                candidates: vec!["u1".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u1".to_string(),
+                candidates: vec!["u1".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u2".to_string(),
+                candidates: vec!["u2".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u3".to_string(),
+                candidates: vec!["u3".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u4".to_string(),
+                candidates: vec!["u4".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u5".to_string(),
+                candidates: vec!["u5".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u6".to_string(),
+                candidates: vec!["u6".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u7".to_string(),
+                candidates: vec!["u7".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u8".to_string(),
+                candidates: vec!["u8".to_string()],
+            },
+            ThumbFetchRequest {
+                key: "u9".to_string(),
+                candidates: vec!["u9".to_string()],
+            },
+        ];
+
+        let mut completed = Vec::new();
+        let mut batch = sched.plan_batch(&desired, &cache, now);
+        assert_eq!(batch.len(), 3);
+        assert_eq!(
+            batch.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            vec!["u1", "u2", "u3"]
+        );
+
+        let mut pending = batch;
+        while !pending.is_empty() {
+            let done = pending.remove(0);
+            sched.on_finished(&done.key, true, now);
+            cache.insert(
+                done.key.clone(),
+                make_cached_bg_image(1, 1, vec![1, 2, 3, 255]),
+            );
+            completed.push(done.key);
+            batch = sched.plan_batch(&desired, &cache, now);
+            pending.extend(batch);
+            assert!(pending.len() <= 3);
+        }
+
+        assert_eq!(completed.len(), 9);
+        assert!(sched.plan_batch(&desired, &cache, now).is_empty());
+    }
+
+    #[test]
+    fn thumb_scheduler_does_not_poison_cache_and_retries_on_revisit_or_cooldown() {
+        let t0 = Instant::now();
+        let cooldown = Duration::from_secs(20);
+        let mut sched = ThumbFetchScheduler::new(3, cooldown);
+        let cache = ThumbRamCache::with_capacity(16);
+
+        let row_req = vec![ThumbFetchRequest {
+            key: "u_fail".to_string(),
+            candidates: vec!["u_fail".to_string()],
+        }];
+        let other_req = vec![ThumbFetchRequest {
+            key: "u_other".to_string(),
+            candidates: vec!["u_other".to_string()],
+        }];
+
+        let first = sched.plan_batch(&row_req, &cache, t0);
+        assert_eq!(first.len(), 1);
+        sched.on_finished("u_fail", false, t0);
+        assert!(cache.get("u_fail").is_none());
+
+        // While still visible within cooldown, do not spin in a tight retry loop.
+        assert!(sched.plan_batch(&row_req, &cache, t0 + Duration::from_secs(1)).is_empty());
+
+        // Scroll away so u_fail leaves the visible set, then revisit it -> immediate retry.
+        let away = sched.plan_batch(&other_req, &cache, t0 + Duration::from_secs(2));
+        assert_eq!(away.len(), 1);
+        sched.on_finished("u_other", true, t0 + Duration::from_secs(2));
+        let revisited = sched.plan_batch(&row_req, &cache, t0 + Duration::from_secs(3));
+        assert_eq!(revisited.len(), 1);
+
+        // Fail again, wait out cooldown -> retries cleanly.
+        sched.on_finished("u_fail", false, t0 + Duration::from_secs(3));
+        let after_cooldown = sched.plan_batch(&row_req, &cache, t0 + Duration::from_secs(24));
+        assert_eq!(after_cooldown.len(), 1);
+
+        // Explicit reset_failures also allows immediate retry.
+        sched.on_finished("u_fail", false, t0 + Duration::from_secs(24));
+        sched.reset_failures();
+        let after_reset = sched.plan_batch(&row_req, &cache, t0 + Duration::from_secs(25));
+        assert_eq!(after_reset.len(), 1);
     }
 }

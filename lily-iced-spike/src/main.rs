@@ -64,8 +64,8 @@ use crate::style::widgets::{
     TriggerHandle,
 };
 use crate::style::{
-    resolve_tokens_from_config, watch_style_packages, FrameStyle, PerSideBorders, SideBorder,
-    StyleTokens, StyleWatchEvent, StyledFrame,
+    resolve_tokens_from_config, watch_style_packages, FrameStyle, PerSideBorders, PopupEntrance,
+    SideBorder, StyleTokens, StyleWatchEvent, StyledFrame,
 };
 use crate::surfaces::media_popout::{self, MediaPopoutAction, MediaPopoutMsg, MediaPopoutState};
 use crate::surfaces::notifications::{self, NotifAction, NotifMsg, NotificationsState};
@@ -330,6 +330,9 @@ enum Message {
 struct LilyIcedApp {
     main_window_id: Option<Id>,
     main_shell_initialized: bool,
+    main_window_focused: bool,
+    run_focus_pending: bool,
+    run_follow_mouse: config::RunFollowMouseOverride,
     windows: HashMap<Id, WindowEntry>,
     window_size: Size,
     drawer_open: bool,
@@ -653,6 +656,9 @@ impl LilyIcedApp {
         let mut app = Self {
             main_window_id: None,
             main_shell_initialized: false,
+            main_window_focused: false,
+            run_focus_pending: false,
+            run_follow_mouse: config::RunFollowMouseOverride::new(init_surfaces),
             windows: HashMap::new(),
             window_size,
             drawer_open: true,
@@ -739,6 +745,8 @@ impl LilyIcedApp {
                 }
             }
         }
+        app.sync_run_follow_mouse_override();
+        startup_tasks.push(app.request_run_focus());
         startup_tasks.push(app.reconcile_active_shell());
         startup_tasks.push(app.drain_events());
 
@@ -947,6 +955,7 @@ impl LilyIcedApp {
     }
 
     fn shutdown_all_modules(&mut self) {
+        self.run_follow_mouse.restore_live();
         self.teardown_active_shell();
         polkit::shutdown();
         notifications::shutdown();
@@ -1295,6 +1304,7 @@ impl LilyIcedApp {
                         self.start_drawer_transition(open);
                         self.close_all_popovers();
                         if !open {
+                            self.clear_focus_on_close();
                             if self.drawer_progress == 0.0 {
                                 self.reset_shader_clock_if_idle();
                             }
@@ -1305,6 +1315,7 @@ impl LilyIcedApp {
                             sounds::play(SoundEvent::DashOpen);
                             tasks.push(self.tray.refresh_on_open(&self.cfg).map(Message::Tray));
                             tasks.push(self.weather.refresh_on_open().map(Message::Weather));
+                            tasks.push(self.request_run_focus());
                         }
                         self.event_bus.publish(CoreEvent::DrawerToggled(open));
                         need_drain = true;
@@ -1316,6 +1327,7 @@ impl LilyIcedApp {
                     self.start_drawer_transition(next);
                     self.close_all_popovers();
                     if !next {
+                        self.clear_focus_on_close();
                         if self.drawer_progress == 0.0 {
                             self.reset_shader_clock_if_idle();
                         }
@@ -1326,6 +1338,7 @@ impl LilyIcedApp {
                         sounds::play(SoundEvent::DashOpen);
                         tasks.push(self.tray.refresh_on_open(&self.cfg).map(Message::Tray));
                         tasks.push(self.weather.refresh_on_open().map(Message::Weather));
+                        tasks.push(self.request_run_focus());
                     }
                     self.event_bus.publish(CoreEvent::DrawerToggled(next));
                     need_drain = true;
@@ -1652,7 +1665,33 @@ impl LilyIcedApp {
         rects
     }
 
-    fn apply_input_region_task(&self) -> Task<Message> {
+    fn main_keyboard_interactivity(&self) -> KeyboardInteractivity {
+        let want_exclusive = self.trust_modal.is_some()
+            || (self.drawer_open
+                && self.active_tab == Some("run")
+                && !self.has_any_popover()
+                && !(self.cfg.bindings.vim.enabled && self.cfg.bindings.vim.start_in_normal));
+        if let Some(ref shell) = self.active_shell {
+            if shell.instance.wants_keyboard(self.drawer_open) || self.trust_modal.is_some() {
+                if want_exclusive {
+                    KeyboardInteractivity::Exclusive
+                } else {
+                    KeyboardInteractivity::OnDemand
+                }
+            } else {
+                KeyboardInteractivity::None
+            }
+        } else if want_exclusive {
+            KeyboardInteractivity::Exclusive
+        } else if self.drawer_open {
+            KeyboardInteractivity::OnDemand
+        } else {
+            KeyboardInteractivity::None
+        }
+    }
+
+    fn apply_input_region_task(&mut self) -> Task<Message> {
+        self.sync_run_follow_mouse_override();
         let Some(id) = self.main_window_id else {
             return Task::none();
         };
@@ -1661,17 +1700,7 @@ impl LilyIcedApp {
         // submit rounded-corner BlurOption::Region (or BlurOption::None when closed with no
         // always_visible islands) even under Hyprland 0.56+.
         let blur_opt = blur::blur_option_for_rounded_rects(&self.blur_rects());
-        let interactivity = if let Some(ref shell) = self.active_shell {
-            if shell.instance.wants_keyboard(self.drawer_open) || self.trust_modal.is_some() {
-                KeyboardInteractivity::OnDemand
-            } else {
-                KeyboardInteractivity::None
-            }
-        } else if self.drawer_open {
-            KeyboardInteractivity::OnDemand
-        } else {
-            KeyboardInteractivity::None
-        };
+        let interactivity = self.main_keyboard_interactivity();
         Task::batch([
             Task::done(Message::SetInputRegion {
                 id,
@@ -2447,6 +2476,7 @@ impl LilyIcedApp {
             self.vim.nav_index = pos;
         }
         self.refresh_cached_layout();
+        tasks.push(self.request_run_focus());
         Task::batch(tasks)
     }
 
@@ -2516,16 +2546,20 @@ impl LilyIcedApp {
                     tasks.push(self.refresh_floating_surface_blur());
                 }
                 BusEvent::Core(CoreEvent::DrawerToggled(open)) => {
+                    let was_open = self.drawer_open;
                     if self.drawer_open != *open {
                         self.start_drawer_transition(*open);
                     }
                     if !*open {
+                        self.clear_focus_on_close();
                         self.context_menu = None;
                         self.trust_modal = None;
                         self.active_drag = None;
                         if self.drawer_progress == 0.0 {
                             self.reset_shader_clock_if_idle();
                         }
+                    } else if !was_open {
+                        tasks.push(self.request_run_focus());
                     }
                     let (mp_t, mp_act) = self.media_popout.update(
                         MediaPopoutMsg::DashboardOpen(*open),
@@ -2627,7 +2661,9 @@ impl LilyIcedApp {
                 if !self.drawer_open {
                     self.update(Message::ToggleDrawer)
                 } else {
-                    Task::none()
+                    let reg = self.apply_input_region_task();
+                    let focus = self.request_run_focus();
+                    Task::batch([reg, focus])
                 }
             }
             CliCommand::Close => self.update(Message::CloseDrawer),
@@ -2635,7 +2671,11 @@ impl LilyIcedApp {
                 let mut tasks = Vec::new();
                 if !self.drawer_open {
                     self.start_drawer_transition(true);
+                    self.vim.sync_on_drawer_open(&self.cfg.bindings);
                     self.trigger_shader_pulse(1.0);
+                    sounds::play(SoundEvent::DashOpen);
+                    tasks.push(self.tray.refresh_on_open(&self.cfg).map(Message::Tray));
+                    tasks.push(self.weather.refresh_on_open().map(Message::Weather));
                     self.event_bus.publish(CoreEvent::DrawerToggled(true));
                     tasks.push(self.drain_events());
                 }
@@ -2644,6 +2684,7 @@ impl LilyIcedApp {
                 } else {
                     self.status_note = format!("Tab '{}' pending batch port", id);
                     eprintln!("[lily-iced] CLI --tab '{}' is not yet ported (see PARITY_CHECKLIST.md)", id);
+                    tasks.push(self.request_run_focus());
                     tasks.push(self.apply_input_region_task());
                 }
                 Task::batch(tasks)
@@ -2766,6 +2807,105 @@ impl LilyIcedApp {
             .and_then(|s| s.instance.as_ref())
             .and_then(|inst| inst.primary_input_id(search_first))
             .map(|id| widget_op::focus(WidgetId::new(id)))
+    }
+
+    fn should_auto_focus_run(&self) -> bool {
+        self.drawer_open
+            && self.active_tab == Some("run")
+            && self.trust_modal.is_none()
+            && !self.has_any_popover()
+            && !(self.cfg.bindings.vim.enabled && self.cfg.bindings.vim.start_in_normal)
+    }
+
+    fn sync_run_follow_mouse_override(&mut self) {
+        let _ = self.run_follow_mouse.sync_live(self.should_auto_focus_run());
+    }
+
+    fn focus_run_input_task(&mut self) -> Task<Message> {
+        if !self.should_auto_focus_run() {
+            return Task::none();
+        }
+        let Some(input_id) = self
+            .tab_slot("run")
+            .and_then(|s| s.instance.as_ref())
+            .and_then(|inst| inst.primary_input_id(true))
+        else {
+            return Task::none();
+        };
+        if self.cfg.bindings.vim.enabled && !self.cfg.bindings.vim.start_in_normal {
+            self.vim.mode = VimMode::Insert;
+            self.vim.active_pane = VimPane::MainPanel;
+        }
+        widget_op::focus(WidgetId::new(input_id))
+    }
+
+    fn request_run_focus(&mut self) -> Task<Message> {
+        if self.should_auto_focus_run() {
+            self.run_focus_pending = !self.main_window_focused;
+            self.focus_run_input_task()
+        } else {
+            self.run_focus_pending = false;
+            Task::none()
+        }
+    }
+
+    fn handle_main_window_focused(&mut self) -> Task<Message> {
+        self.main_window_focused = true;
+        if self.run_focus_pending && self.should_auto_focus_run() {
+            self.run_focus_pending = false;
+            return self.focus_run_input_task();
+        }
+        self.run_focus_pending = false;
+        Task::none()
+    }
+
+    fn handle_main_window_unfocused(&mut self) {
+        self.main_window_focused = false;
+    }
+
+    fn clear_focus_on_close(&mut self) {
+        self.main_window_focused = false;
+        self.run_focus_pending = false;
+    }
+
+    fn should_route_run_keys(&self, modifiers: keyboard::Modifiers) -> bool {
+        self.drawer_open
+            && self.active_tab == Some("run")
+            && self.trust_modal.is_none()
+            && !self.has_any_popover()
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && !(self.cfg.bindings.vim.enabled
+                && self.vim.mode == VimMode::Normal
+                && self.vim.active_pane == VimPane::NavRail)
+    }
+
+    fn dispatch_run_custom_event(&mut self, topic: &str, payload: &str) -> Task<Message> {
+        let ev = BusEvent::Custom {
+            topic: topic.to_string(),
+            payload: payload.to_string(),
+        };
+        let monitor = self.monitor_info();
+        let mut tab_task = Task::none();
+        if let Some(slot) = self.tabs.iter_mut().find(|t| t.id == "run") {
+            if let Some(ref mut inst) = slot.instance {
+                let mut ctx = ModuleContext {
+                    events: &mut self.event_bus,
+                    tokens: &self.tokens,
+                    search: &self.search_registry,
+                    monitor,
+                    drawer_open: self.drawer_open,
+                    shaders_enabled: self.shaders_enabled,
+                    shader_fps: self.shader_fps,
+                };
+                tab_task = inst
+                    .on_event(&ev, &mut ctx)
+                    .map(|m| Message::TabMod("run", m));
+            }
+        }
+        let drain_task = self.drain_events();
+        Task::batch([tab_task, drain_task])
     }
 
     fn slot_always_visible(&self, slot: SlotId) -> bool {
@@ -3038,8 +3178,9 @@ impl LilyIcedApp {
                         },
                     );
                     self.refresh_cached_layout();
+                    let reg_task = self.apply_input_region_task();
                     let mut tasks = vec![
-                        self.apply_input_region_task(),
+                        reg_task,
                         self.tray.refresh_on_open(&self.cfg).map(Message::Tray),
                         self.weather.refresh_on_open().map(Message::Weather),
                     ];
@@ -3191,6 +3332,19 @@ impl LilyIcedApp {
                     }
                     Task::none()
                 }
+                Event::Window(iced::window::Event::Focused) => {
+                    if Some(id) == self.main_window_id {
+                        self.handle_main_window_focused()
+                    } else {
+                        Task::none()
+                    }
+                }
+                Event::Window(iced::window::Event::Unfocused) => {
+                    if Some(id) == self.main_window_id {
+                        self.handle_main_window_unfocused();
+                    }
+                    Task::none()
+                }
                 Event::Window(iced::window::Event::CloseRequested) => {
                     if Some(id) == self.main_window_id {
                         return Task::none();
@@ -3282,10 +3436,30 @@ impl LilyIcedApp {
                         return Task::none();
                     }
                     if self.active_shell.is_some() && self.trust_modal.is_none() {
+                        if self.should_route_run_keys(modifiers) {
+                            match key {
+                                keyboard::Key::Named(Named::ArrowUp) => {
+                                    return self.dispatch_run_custom_event("run:nav", "up");
+                                }
+                                keyboard::Key::Named(Named::ArrowDown) => {
+                                    return self.dispatch_run_custom_event("run:nav", "down");
+                                }
+                                keyboard::Key::Named(Named::Enter) if !captured => {
+                                    return self.dispatch_run_custom_event("run:submit", "");
+                                }
+                                keyboard::Key::Named(Named::Escape)
+                                    if !self.cfg.bindings.vim.enabled
+                                        && !self.cfg.bindings.esc_to_close =>
+                                {
+                                    return self.dispatch_run_custom_event("run:clear", "");
+                                }
+                                _ => {}
+                            }
+                        }
                         if matches!(key, keyboard::Key::Named(Named::Escape))
                             && self.drawer_open
-                            && !captured
                             && self.cfg.bindings.esc_to_close
+                            && (!captured || !self.cfg.bindings.vim.enabled)
                         {
                             return self.update(Message::CloseDrawer);
                         }
@@ -3308,6 +3482,26 @@ impl LilyIcedApp {
                             }
                         }
                         return Task::none();
+                    }
+                    if self.should_route_run_keys(modifiers) {
+                        match key {
+                            keyboard::Key::Named(Named::ArrowUp) => {
+                                return self.dispatch_run_custom_event("run:nav", "up");
+                            }
+                            keyboard::Key::Named(Named::ArrowDown) => {
+                                return self.dispatch_run_custom_event("run:nav", "down");
+                            }
+                            keyboard::Key::Named(Named::Enter) if !captured => {
+                                return self.dispatch_run_custom_event("run:submit", "");
+                            }
+                            keyboard::Key::Named(Named::Escape)
+                                if !self.cfg.bindings.vim.enabled
+                                    && !self.cfg.bindings.esc_to_close =>
+                            {
+                                return self.dispatch_run_custom_event("run:clear", "");
+                            }
+                            _ => {}
+                        }
                     }
                     if captured
                         && !(matches!(key, keyboard::Key::Named(Named::Escape))
@@ -3364,6 +3558,7 @@ impl LilyIcedApp {
                 self.close_all_popovers();
                 let mut extra_tasks = Vec::new();
                 if !self.drawer_open {
+                    self.clear_focus_on_close();
                     if self.drawer_progress == 0.0 {
                         self.reset_shader_clock_if_idle();
                     }
@@ -3374,6 +3569,7 @@ impl LilyIcedApp {
                     sounds::play(SoundEvent::DashOpen);
                     extra_tasks.push(self.tray.refresh_on_open(&self.cfg).map(Message::Tray));
                     extra_tasks.push(self.weather.refresh_on_open().map(Message::Weather));
+                    extra_tasks.push(self.request_run_focus());
                 }
                 self.event_bus
                     .publish(CoreEvent::DrawerToggled(self.drawer_open));
@@ -3385,6 +3581,7 @@ impl LilyIcedApp {
             Message::CloseDrawer => {
                 if self.drawer_open {
                     self.start_drawer_transition(false);
+                    self.clear_focus_on_close();
                     self.armed_power_slot = None;
                     self.close_all_popovers();
                     if self.drawer_progress == 0.0 {
@@ -3541,6 +3738,7 @@ impl LilyIcedApp {
             }
             Message::OpenTabContextMenu(tab) => {
                 self.close_all_popovers();
+                self.run_focus_pending = false;
                 self.vim.menu_index = 0;
                 self.context_menu = Some(TabContextMenu {
                     tab,
@@ -3582,6 +3780,9 @@ impl LilyIcedApp {
             Message::ToggleVimHelp => {
                 let next = !self.vim.help_open;
                 self.close_all_popovers();
+                if next {
+                    self.run_focus_pending = false;
+                }
                 self.vim.help_open = next;
                 sounds::play(if next {
                     SoundEvent::PaneOpen
@@ -3591,6 +3792,7 @@ impl LilyIcedApp {
                 self.apply_input_region_task()
             }
             Message::KeyboardCapturedSync => {
+                self.run_focus_pending = false;
                 if self.cfg.bindings.vim.enabled && self.vim.mode != VimMode::Insert {
                     self.vim.mode = VimMode::Insert;
                     sounds::play(SoundEvent::VimMode);
@@ -3660,6 +3862,7 @@ impl LilyIcedApp {
                         self.refresh_cached_layout();
                     }
                     if self.weather.popover_open && self.weather.search_mode {
+                        self.run_focus_pending = false;
                         self.vim.mode = VimMode::Insert;
                         tasks.push(widget_op::focus(WidgetId::new(WEATHER_SEARCH_INPUT_ID)));
                     }
@@ -3881,6 +4084,9 @@ impl LilyIcedApp {
                 if act == "menu" {
                     let next = !self.power_menu_open;
                     self.close_all_popovers();
+                    if next {
+                        self.run_focus_pending = false;
+                    }
                     self.power_menu_open = next;
                     sounds::play(SoundEvent::ButtonClick);
                     return self.apply_input_region_task();
@@ -3920,6 +4126,9 @@ impl LilyIcedApp {
             Message::TogglePowerMenu => {
                 let next = !self.power_menu_open;
                 self.close_all_popovers();
+                if next {
+                    self.run_focus_pending = false;
+                }
                 self.power_menu_open = next;
                 self.apply_input_region_task()
             }
@@ -3948,6 +4157,7 @@ impl LilyIcedApp {
                     if !scan.untrusted.is_empty() {
                         self.start_drawer_transition(true);
                         self.close_all_popovers();
+                        self.run_focus_pending = false;
                         self.trust_modal = Some(TrustModalState {
                             repo_dir,
                             scan,
@@ -4256,6 +4466,8 @@ impl LilyIcedApp {
             iced::event::listen_with(|event, status, id| match event {
                 Event::Window(iced::window::Event::Opened { .. })
                 | Event::Window(iced::window::Event::Resized(_))
+                | Event::Window(iced::window::Event::Focused)
+                | Event::Window(iced::window::Event::Unfocused)
                 | Event::Window(iced::window::Event::CloseRequested) => {
                     Some(Message::IcedEvent(event, id, false))
                 }
@@ -4567,7 +4779,11 @@ fn map_shell_sub((id, msg): (&'static str, ErasedMsg)) -> Message {
 impl LilyIcedApp {
     fn view_tab_body(&self, tab_id: Option<&'static str>) -> Element<'_, Message> {
         if self.weather.popover_open {
-            return self.weather.view_panel(&self.tokens).map(Message::Weather);
+            return PopupEntrance::new(
+                7,
+                self.weather.view_panel(&self.tokens).map(Message::Weather),
+            )
+            .into();
         }
         let Some(id) = tab_id else {
             return container(
@@ -4688,11 +4904,15 @@ impl LilyIcedApp {
 
         let body = column![header, inner].spacing(10).height(Length::Fill);
         let shaders_active = self.popout_shaders_active();
-        let style = self.panel_style_for_classes(
+        let mut style = self.panel_style_for_classes(
             &["dash-box", "layout-block"],
             None,
             shaders_active,
         );
+        style.outer_shadows = vec![self.tokens.floating_elevation_shadow()];
+        if style.inset_shadows.is_empty() {
+            style.inset_shadows.push(self.tokens.floating_top_highlight());
+        }
         let (bd_float, ov_float) = self.floating_shaders();
         let (bd_ref, ov_ref) = if shaders_active {
             (Some(&bd_float), Some(&ov_float))
@@ -5193,9 +5413,16 @@ impl LilyIcedApp {
             stage = stage.push(dismiss_layer);
 
             let pop_shaders = self.main_shaders_active();
+            let mut pop_key: u64 = 1;
             let pop_el: Option<Element<'_, Message>> = if let Some(ref modal) = self.trust_modal {
+                pop_key = 1;
                 Some(self.view_trust_modal_overlay(modal, pop_rect))
             } else if let Some(menu) = &self.context_menu {
+                pop_key = 2_u64.wrapping_add(
+                    menu.tab
+                        .bytes()
+                        .fold(0_u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64)),
+                );
                 let title = self
                     .tab_slot(menu.tab)
                     .map(|s| s.meta().title)
@@ -5241,6 +5468,7 @@ impl LilyIcedApp {
                     Some(&self.overlay),
                 ))
             } else if self.power_menu_open {
+                pop_key = 3;
                 let pcfg = &self.cfg.power;
                 let items: &[(&str, &str, bool, bool)] = &[
                     ("lock", "󰌾  Lock", pcfg.menu_lock, false),
@@ -5294,6 +5522,13 @@ impl LilyIcedApp {
                 Some(&self.overlay),
                 8,
             ) {
+                pop_key = 4_u64.wrapping_add(
+                    self.tray
+                        .ws_preview
+                        .as_ref()
+                        .map(|w| w.ws_id as u64 * 17 + 1)
+                        .unwrap_or(0),
+                );
                 Some(ws_pop.map(Message::Tray))
             } else if let Some(tray_pop) = self.tray.view_tray_menu_popover(
                 &self.tokens,
@@ -5302,8 +5537,21 @@ impl LilyIcedApp {
                 Some(&self.overlay),
                 8,
             ) {
+                pop_key = 5_u64.wrapping_add(
+                    self.tray
+                        .tray_menu
+                        .as_ref()
+                        .map(|m| {
+                            m.service
+                                .bytes()
+                                .chain(m.path.bytes())
+                                .fold(0_u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64))
+                        })
+                        .unwrap_or(0),
+                );
                 Some(tray_pop.map(Message::Tray))
             } else if self.vim.help_open {
+                pop_key = 6;
                 Some(vim::view_help_popover(
                     &self.tokens,
                     &self.cfg.bindings.vim,
@@ -5318,7 +5566,8 @@ impl LilyIcedApp {
             };
 
             if let Some(pop_content) = pop_el {
-                let placed = container(pop_content)
+                let animated_pop = PopupEntrance::new(pop_key, pop_content);
+                let placed = container(animated_pop)
                     .padding(Padding {
                         top: pop_rect.y.max(0) as f32,
                         left: pop_rect.x.max(0) as f32,
@@ -6560,7 +6809,7 @@ impl LilyIcedApp {
                 &self.tokens,
                 "Review custom or modified modules before compiling them into lily-iced-dashboard:"
             ),
-            scrollable(mod_list).height(Length::Fill),
+            themed_scrollable(&self.tokens, mod_list).height(Length::Fill),
             subnote(
                 &self.tokens,
                 format!(
@@ -6683,6 +6932,44 @@ mod tests {
         fn view<'a>(&'a self, _tokens: &'a StyleTokens) -> Element<'a, Self::Message> {
             text(self.title).into()
         }
+    }
+
+    struct RunTestTab;
+
+    impl module::TabModule for RunTestTab {
+        type Message = ();
+
+        fn meta(&self) -> TabMeta {
+            TabMeta {
+                id: "run",
+                title: "Run",
+                icon: "󰀻",
+                lifecycle: ModuleLifecycle::Stateless,
+                kind: ModuleKind::Tab,
+                system_tab_title: None,
+                has_detail_pane: false,
+            }
+        }
+
+        fn primary_input_id(&self, _search_first: bool) -> Option<&'static str> {
+            Some("launcher-search-input")
+        }
+
+        fn update(
+            &mut self,
+            _msg: Self::Message,
+            _ctx: &mut ModuleContext<'_>,
+        ) -> Task<Self::Message> {
+            Task::none()
+        }
+
+        fn view<'a>(&'a self, _tokens: &'a StyleTokens) -> Element<'a, Self::Message> {
+            text("Run").into()
+        }
+    }
+
+    fn build_run_test_tab() -> Box<dyn DynTabModule> {
+        Box::new(RunTestTab)
     }
 
     fn build_alpha_tab() -> Box<dyn DynTabModule> {
@@ -7126,5 +7413,156 @@ mod tests {
         assert!(!app.is_tab_popout_visible("alpha"));
 
         config::update(|c| c.layout.anim_duration_ms = 350);
+    }
+
+    #[test]
+    fn run_focus_pending_and_keyboard_interactivity_transitions() {
+        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let orig_cfg = config::get();
+        config::update(|c| {
+            c.active_shell.clear();
+            c.layout.anim_duration_ms = 0;
+            c.layout.default_tab = "run".to_string();
+            c.bindings.esc_to_close = true;
+            c.bindings.vim.enabled = false;
+            c.bindings.vim.start_in_normal = false;
+        });
+
+        let mut descriptors = vec![ModuleDescriptor {
+            id: "run",
+            title: "Run",
+            icon: "󰀻",
+            lifecycle: ModuleLifecycle::Stateless,
+            kind: ModuleKind::Tab,
+            is_headless: false,
+            system_tab_title: None,
+            build_tab: Some(build_run_test_tab),
+            build_overlay: None,
+            build_shell: None,
+            build_theme: None,
+            build_system_tab: None,
+            register_search: None,
+            init: None,
+        }];
+        descriptors.extend(test_descriptors());
+
+        let (mut app, _) = LilyIcedApp::new_with_descriptors(descriptors, false);
+        let main_id = Id::unique();
+        app.main_window_id = Some(main_id);
+
+        assert_eq!(app.active_tab, Some("run"));
+        assert!(app.drawer_open);
+        assert!(app.run_focus_pending);
+        assert!(app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::Exclusive);
+
+        // Window::Event::Focused consumes pending auto-focus request once
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Focused),
+            main_id,
+            false,
+        ));
+        assert!(app.main_window_focused);
+        assert!(!app.run_focus_pending);
+
+        // Subsequent Unfocused -> Focused does not hijack focus back to search input
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Unfocused),
+            main_id,
+            false,
+        ));
+        assert!(!app.main_window_focused);
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Focused),
+            main_id,
+            false,
+        ));
+        assert!(app.main_window_focused);
+        assert!(!app.run_focus_pending);
+
+        // Closing via Escape restores KeyboardInteractivity::None, drops follow_mouse override, and clears focus flags
+        let _ = app.update(Message::IcedEvent(
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(Named::Escape),
+                modified_key: keyboard::Key::Named(Named::Escape),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::NONE,
+                text: None,
+                repeat: false,
+            }),
+            main_id,
+            true,
+        ));
+        assert!(!app.drawer_open);
+        assert!(!app.main_window_focused);
+        assert!(!app.run_focus_pending);
+        assert!(!app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::None);
+
+        // Hovering edge handle while closed must keep KeyboardInteractivity::None
+        let _ = app.update(Message::TriggerHovered(true));
+        assert!(!app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::None);
+
+        // Opening via ToggleDrawer restores Exclusive interactivity and follow_mouse override
+        let _ = app.update(Message::ToggleDrawer);
+        assert!(app.drawer_open);
+        assert!(app.run_focus_pending);
+        assert!(app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::Exclusive);
+
+        // Switching away from Run drops follow_mouse override and uses OnDemand (preserving focus-follows-mouse on other tabs)
+        let _ = app.update(Message::SelectTab("alpha"));
+        assert!(!app.run_focus_pending);
+        assert!(!app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::OnDemand);
+        let _ = app.update(Message::CloseDrawer);
+        assert!(!app.drawer_open);
+        assert!(!app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::None);
+
+        // Opening via CLI --tab run restores Exclusive interactivity and follow_mouse override
+        let _ = app.apply_cli_command(CliCommand::Tab("run".to_string()));
+        assert!(app.drawer_open);
+        assert_eq!(app.active_tab, Some("run"));
+        assert!(app.run_focus_pending);
+        assert!(app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::Exclusive);
+
+        // Opening a popover clears pending auto-focus and drops follow_mouse override
+        let _ = app.update(Message::TogglePowerMenu);
+        assert!(!app.run_focus_pending);
+        assert!(!app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::OnDemand);
+        let _ = app.update(Message::CloseAllPopovers);
+        assert!(app.run_follow_mouse.is_active());
+
+        // Closing and reopening via CliCommand::Open when closed works identically
+        let _ = app.apply_cli_command(CliCommand::Close);
+        assert!(!app.drawer_open);
+        assert!(!app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::None);
+        let _ = app.apply_cli_command(CliCommand::Open);
+        assert!(app.drawer_open);
+        assert!(app.run_focus_pending);
+        assert!(app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::Exclusive);
+
+        // Shutdown clears follow_mouse override cleanly
+        app.shutdown_all_modules();
+        assert!(!app.run_follow_mouse.is_active());
+
+        // Vim start_in_normal suppresses Run search auto-focus and follow_mouse override
+        let _ = app.update(Message::CloseDrawer);
+        app.cfg.bindings.vim.enabled = true;
+        app.cfg.bindings.vim.start_in_normal = true;
+        let _ = app.update(Message::ToggleDrawer);
+        assert!(app.drawer_open);
+        assert!(!app.run_focus_pending);
+        assert!(!app.run_follow_mouse.is_active());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::OnDemand);
+
+        config::update(|c| *c = orig_cfg);
     }
 }

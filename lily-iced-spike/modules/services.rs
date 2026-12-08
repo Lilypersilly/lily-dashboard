@@ -16,7 +16,7 @@ use iced::futures::SinkExt;
 use iced::widget::{
     column, container, mouse_area, row, stack, text, Space,
 };
-use iced::{stream, Alignment, Element, Length, Subscription, Task};
+use iced::{stream, Alignment, Color, Element, Length, Subscription, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -1650,18 +1650,30 @@ impl ServicesTab {
             "○"
         };
 
+        let highlighted = is_selected || (is_pinned && item.is_running());
+        let sel_fg = tokens.on_selection_fg();
         let top_row = row![
-            icon_text(tokens, glyph, 13.0).color(if item.is_failed() {
+            icon_text(tokens, glyph, 13.0).color(if highlighted {
+                sel_fg
+            } else if item.is_failed() {
                 tokens.accent(1.0)
             } else if item.is_running() {
-                tokens.accent2(1.0)
+                tokens.contrast_accent2()
             } else {
                 tokens.fg_muted()
             }),
             text(&item.short_name)
                 .size(tokens.fs(13.0))
                 .width(Length::Fill),
-            score_badge(tokens, item.status_badge(is_pinned)),
+            if highlighted {
+                text(item.status_badge(is_pinned))
+                    .font(tokens.mono_font_bold())
+                    .size(tokens.fs(12.0))
+                    .color(sel_fg)
+                    .into()
+            } else {
+                score_badge(tokens, item.status_badge(is_pinned))
+            },
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -1672,8 +1684,15 @@ impl ServicesTab {
             format!("boot: {}", item.boot_state)
         };
 
-        let col = column![top_row, subnote(tokens, sub_text)].spacing(2);
-        let highlighted = is_selected || (is_pinned && item.is_running());
+        let sub_el: Element<'a, ServicesMsg> = if highlighted {
+            text(sub_text)
+                .size(tokens.fs(12.0))
+                .color(Color { a: 0.92, ..sel_fg })
+                .into()
+        } else {
+            subnote(tokens, sub_text)
+        };
+        let col = column![top_row, sub_el].spacing(2);
 
         let btn = fav_item_btn(
             tokens,

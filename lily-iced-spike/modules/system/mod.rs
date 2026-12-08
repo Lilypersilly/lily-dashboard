@@ -10,7 +10,7 @@
 //! `Displays`, `Keybinds`, `Settings`) plus dynamic `@dash-system-tab` module settings.
 
 use iced::widget::{column, container, row, stack, text, Space};
-use iced::{Alignment, Element, Length, Subscription, Task};
+use iced::{Alignment, Color, Element, Length, Subscription, Task};
 use std::collections::HashMap;
 use std::process::Command;
 use std::time::Duration;
@@ -21,11 +21,12 @@ use crate::core::events::{BusEvent, CoreEvent};
 use crate::core::module::{
     DynTabModule, ErasedMsg, ModuleContext, ModuleKind, ModuleLifecycle, TabMeta, TabModule,
 };
+use crate::style::motion::scale_color_alpha;
 use crate::style::widgets::{
-    fav_item_btn, heading, icon_text, line_del_btn, plan_close_btn, score_badge, section_header,
-    subnote, sys_card, themed_scrollable,
+    fav_item_btn, heading, icon_text, line_del_btn, plan_close_btn, recessed_card, score_badge,
+    section_header, subnote, themed_scrollable,
 };
-use crate::style::StyleTokens;
+use crate::style::{ActiveIndicator, StyleTokens};
 
 pub mod audio;
 pub mod bluetooth;
@@ -375,12 +376,14 @@ impl SystemTab {
         section: SystemSection,
     ) -> Element<'a, SystemMsg> {
         let selected = self.active_section == Some(section);
+        let sel_fg = tokens.on_selection_fg();
+        let sel_sub = Color { a: 0.90, ..sel_fg };
         let row_content = row![
             icon_text(tokens, icon, 16.0)
                 .color(if selected {
-                    tokens.fg_main()
+                    sel_fg
                 } else {
-                    tokens.accent2(0.95)
+                    tokens.contrast_accent2()
                 })
                 .width(Length::Fixed(24.0)),
             column![
@@ -388,17 +391,17 @@ impl SystemTab {
                     .font(tokens.ui_font_bold())
                     .size(tokens.fs(15.0))
                     .color(if selected {
-                        tokens.fg_main()
+                        sel_fg
                     } else {
-                        tokens.accent2(1.0)
+                        tokens.contrast_accent2()
                     }),
                 text(desc)
                     .font(tokens.mono_font_face())
                     .size(tokens.fs(12.0))
                     .color(if selected {
-                        tokens.fg_alpha(0.90)
+                        sel_sub
                     } else {
-                        tokens.accent2(0.95)
+                        tokens.subnote_color()
                     }),
             ]
             .spacing(1)
@@ -407,7 +410,7 @@ impl SystemTab {
                 text(">")
                     .font(tokens.mono_font_bold())
                     .size(tokens.fs(12.0))
-                    .color(tokens.fg_main())
+                    .color(sel_fg)
                     .into()
             } else {
                 score_badge(tokens, ">")
@@ -416,7 +419,9 @@ impl SystemTab {
         .spacing(10)
         .align_y(Alignment::Center);
 
+        let ind_col = scale_color_alpha(sel_fg, 0.92);
         fav_item_btn(tokens, row_content, selected, SystemMsg::OpenSection(section))
+            .active_indicator(ActiveIndicator::left_pill(ind_col, selected))
             .width(Length::Fill)
             .into()
     }
@@ -700,7 +705,7 @@ impl TabModule for SystemTab {
             }
         }
 
-        let quick_card = sys_card(
+        let quick_card = recessed_card(
             tokens,
             column![
                 section_header(tokens, "QUICK STATUS"),

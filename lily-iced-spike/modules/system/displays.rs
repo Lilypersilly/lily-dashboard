@@ -7,7 +7,9 @@ use crate::chrome::spawn_blocking_task;
 use crate::core::config::{self, HyprMonitorDetail};
 use crate::core::events::CoreEvent;
 use crate::core::module::ModuleContext;
-use crate::style::widgets::{plan_fmt_btn, score_badge, section_header, subnote, sys_card};
+use crate::style::widgets::{
+    plan_fmt_btn, score_badge, section_header, subnote, sys_card, themed_slider_f64,
+};
 use crate::style::StyleTokens;
 
 const SCALE_PRESETS: &[(f64, &str)] = &[
@@ -244,12 +246,11 @@ impl DisplaysState {
 
                 let name_drag = m.name.clone();
                 let name_rel = m.name.clone();
-                let scale_slider = slider(0.75..=2.50, slider_val, move |v| {
+                let scale_slider = themed_slider_f64(tokens, 0.75..=2.50, slider_val, move |v| {
                     DisplaysMsg::ScalePreview(name_drag.clone(), v)
                 })
                 .step(0.01)
                 .on_release(DisplaysMsg::ScaleCommit(name_rel, slider_val))
-                .style(tokens.slider_style())
                 .width(Length::Fill);
 
                 col = col.push(sys_card(

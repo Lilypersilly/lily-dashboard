@@ -904,8 +904,10 @@ impl ThemesState {
                         } else {
                             "▸ Edit theme-hook.sh"
                         })
-                        .size(tokens.fs(11.0)),
-                        self.hook_editor_open,
+                        .font(tokens.ui_font_bold())
+                        .size(tokens.fs(11.0))
+                        .color(tokens.fg_main()),
+                        false,
                         ThemesMsg::ToggleHookEditor,
                     )
                     .width(Length::Fill),

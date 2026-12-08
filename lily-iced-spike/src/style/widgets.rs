@@ -8,6 +8,10 @@
 //!
 //! All helpers use monochrome Nerd Font glyphs or plain Unicode/ASCII only (zero color emojis).
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use iced::advanced::layout as iced_layout;
 use iced::advanced::mouse;
 use iced::advanced::overlay;
@@ -16,15 +20,23 @@ use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::widget::Operation;
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::touch;
-use iced::widget::{container, row, scrollable, text, text_input, Id as WidgetId, Space};
+use iced::widget::{
+    container, row, scrollable, slider, text, text_input, Id as WidgetId, Space,
+};
+use iced::window;
 use iced::{
-    border, Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle,
-    Shadow, Size, Vector,
+    border, Alignment, Background, Border, Color, Element, Event, Font, Length, Padding, Pixels,
+    Point, Rectangle, Shadow, Size, Vector,
 };
 
 use crate::core::layout::DockEdge;
-use super::css::WidgetState;
-use super::frame::{PerSideBorders, StyledFrame};
+use super::css::{CssShadow, WidgetState};
+use super::frame::{ActiveIndicator, PerSideBorders, StyledFrame};
+use super::motion::{
+    clamp_alpha, current_popup_opacity, lerp_color, scale_color_alpha, MotionValue, RedrawNeed,
+    ScrollbarFadeState,
+};
+use super::tokens::ButtonVariant;
 use super::{StylePackPreview, StyleTokens};
 
 pub fn dash_box<'a, M: Clone + 'a>(
@@ -101,6 +113,16 @@ pub fn sys_card<'a, M: Clone + 'a>(
         .style(tokens.card_frame_style())
 }
 
+pub fn recessed_card<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    content: impl Into<Element<'a, M>>,
+) -> StyledFrame<'a, M> {
+    StyledFrame::new(content)
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(tokens.recessed_card_frame_style())
+}
+
 pub fn context_menu_card<'a, M: Clone + 'a>(
     tokens: &'a StyleTokens,
     content: impl Into<Element<'a, M>>,
@@ -175,10 +197,10 @@ pub fn vim_mode_pill<'a, M: Clone + 'a>(
         tokens.secondary_btn_frame_styles(&["vim-mode-pill", "top-tool-btn"], state, insert_mode);
     if insert_mode {
         idle.borders = PerSideBorders::uniform(1.2, tokens.accent2(0.95));
-        idle.text_color = Some(tokens.fg_main());
+        idle.text_color = Some(tokens.on_selection_fg());
     } else {
         idle.borders = PerSideBorders::uniform(1.0, tokens.accent(0.55));
-        idle.text_color = Some(tokens.accent2(0.95));
+        idle.text_color = Some(tokens.contrast_accent2());
     }
     let label = if insert_mode { "INS" } else { "NRM" };
     StyledFrame::new(
@@ -207,36 +229,262 @@ pub fn icon_text<'a>(
 
 pub fn thin_scrollbar() -> scrollable::Scrollbar {
     scrollable::Scrollbar::new()
-        .width(3)
-        .scroller_width(2)
-        .margin(1)
+        .width(5)
+        .scroller_width(4)
+        .margin(2)
+}
+
+/// Overlay scrollable wrapper that fades its slim pill scrollbar in on hover/scroll
+/// and fades cleanly back out to `0 Hz` idle without shifting row widths.
+pub struct FadingScrollable<'a, Message> {
+    inner: scrollable::Scrollable<'a, Message>,
+    fade_alpha: Arc<AtomicU32>,
+}
+
+impl<'a, Message: 'a> FadingScrollable<'a, Message> {
+    fn new(
+        content: impl Into<Element<'a, Message>>,
+        tokens: &'a StyleTokens,
+        scrollbar: scrollable::Scrollbar,
+    ) -> Self {
+        let fade_alpha = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let inner = scrollable(content)
+            .direction(scrollable::Direction::Vertical(scrollbar))
+            .style(tokens.fading_scrollable_style(Arc::clone(&fade_alpha)));
+        Self { inner, fade_alpha }
+    }
+
+    pub fn id(mut self, id: impl Into<WidgetId>) -> Self {
+        self.inner = self.inner.id(id);
+        self
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.inner = self.inner.width(width);
+        self
+    }
+
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.inner = self.inner.height(height);
+        self
+    }
+
+    pub fn direction(mut self, direction: scrollable::Direction) -> Self {
+        self.inner = self.inner.direction(direction);
+        self
+    }
+
+    pub fn on_scroll(
+        mut self,
+        f: impl Fn(scrollable::Viewport) -> Message + 'a,
+    ) -> Self {
+        self.inner = self.inner.on_scroll(f);
+        self
+    }
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
+    for FadingScrollable<'a, Message>
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<ScrollbarFadeState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(ScrollbarFadeState::new())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        let inner_w: &dyn Widget<Message, iced::Theme, iced::Renderer> = &self.inner;
+        vec![Tree::new(inner_w)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let inner_w: &dyn Widget<Message, iced::Theme, iced::Renderer> = &self.inner;
+        tree.diff_children(&[inner_w]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Widget::<Message, iced::Theme, iced::Renderer>::size(&self.inner)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &iced_layout::Limits,
+    ) -> iced_layout::Node {
+        Widget::<Message, iced::Theme, iced::Renderer>::layout(
+            &mut self.inner,
+            &mut tree.children[0],
+            renderer,
+            limits,
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: iced_layout::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        Widget::<Message, iced::Theme, iced::Renderer>::operate(
+            &mut self.inner,
+            &mut tree.children[0],
+            layout,
+            renderer,
+            operation,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        Widget::<Message, iced::Theme, iced::Renderer>::update(
+            &mut self.inner,
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+
+        let fade = tree.state.downcast_mut::<ScrollbarFadeState>();
+        let bounds = layout.bounds();
+        let over_pane = cursor.is_over(bounds);
+        let over_rail = cursor
+            .position_over(bounds)
+            .is_some_and(|p| p.x >= bounds.x + bounds.width - 14.0);
+
+        let need = match event {
+            Event::Window(window::Event::RedrawRequested(now)) => fade.on_redraw(*now),
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) if over_pane => {
+                fade.on_scroll(std::time::Instant::now())
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over_rail => {
+                fade.on_drag_change(true, std::time::Instant::now())
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if fade.dragging => {
+                fade.on_drag_change(false, std::time::Instant::now())
+            }
+            Event::Mouse(
+                mouse::Event::CursorMoved { .. }
+                | mouse::Event::CursorEntered
+                | mouse::Event::CursorLeft,
+            ) => fade.on_hover_change(over_pane, over_rail, std::time::Instant::now()),
+            _ => RedrawNeed::None,
+        };
+
+        match need {
+            RedrawNeed::None => {}
+            RedrawNeed::NextFrame => shell.request_redraw(),
+            RedrawNeed::At(deadline) => shell.request_redraw_at(deadline),
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        Widget::<Message, iced::Theme, iced::Renderer>::mouse_interaction(
+            &self.inner,
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        renderer_style: &renderer::Style,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let fade = tree.state.downcast_ref::<ScrollbarFadeState>();
+        let eff_alpha = clamp_alpha(fade.opacity() * current_popup_opacity());
+        self.fade_alpha.store(eff_alpha.to_bits(), Ordering::Relaxed);
+        Widget::<Message, iced::Theme, iced::Renderer>::draw(
+            &self.inner,
+            &tree.children[0],
+            renderer,
+            theme,
+            renderer_style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: iced_layout::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        Widget::<Message, iced::Theme, iced::Renderer>::overlay(
+            &mut self.inner,
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<FadingScrollable<'a, Message>> for Element<'a, Message> {
+    fn from(s: FadingScrollable<'a, Message>) -> Self {
+        Element::new(s)
+    }
 }
 
 pub fn themed_scrollable<'a, M: 'a>(
     tokens: &'a StyleTokens,
     content: impl Into<Element<'a, M>>,
-) -> scrollable::Scrollable<'a, M> {
-    scrollable(content)
-        .direction(scrollable::Direction::Vertical(thin_scrollbar()))
-        .style(tokens.scrollable_style())
+) -> FadingScrollable<'a, M> {
+    FadingScrollable::new(content, tokens, thin_scrollbar())
 }
 
 pub fn themed_scrollable_end<'a, M: 'a>(
     tokens: &'a StyleTokens,
     content: impl Into<Element<'a, M>>,
-) -> scrollable::Scrollable<'a, M> {
-    scrollable(content)
-        .direction(scrollable::Direction::Vertical(
-            thin_scrollbar().anchor(scrollable::Anchor::End),
-        ))
-        .style(tokens.scrollable_style())
+) -> FadingScrollable<'a, M> {
+    FadingScrollable::new(
+        content,
+        tokens,
+        thin_scrollbar().anchor(scrollable::Anchor::End),
+    )
 }
 
 pub fn section_header<'a, M: 'a>(tokens: &'a StyleTokens, label: &str) -> Element<'a, M> {
     text(label.to_ascii_uppercase())
         .font(tokens.mono_font_bold())
         .size(tokens.fs(12.0))
-        .color(tokens.accent2(0.95))
+        .color(tokens.contrast_accent2())
         .into()
 }
 
@@ -259,7 +507,7 @@ pub fn subheading<'a, M: 'a>(tokens: &'a StyleTokens, label: impl Into<String>) 
 pub fn subnote<'a, M: 'a>(tokens: &'a StyleTokens, label: impl Into<String>) -> Element<'a, M> {
     text(label.into())
         .size(tokens.fs(12.0))
-        .color(tokens.fg_muted())
+        .color(tokens.subnote_color())
         .into()
 }
 
@@ -283,6 +531,34 @@ pub fn fav_item_btn<'a, M: Clone + 'a>(
         .style(idle)
         .hover_style(hover)
         .pressed_style(pressed)
+}
+
+pub fn accordion_header_btn<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    open: bool,
+    title: impl Into<String>,
+    summary: impl Into<String>,
+    on_press: M,
+) -> StyledFrame<'a, M> {
+    let hdr_row = row![
+        text(if open { "▾" } else { "▸" })
+            .font(tokens.mono_font_bold())
+            .size(tokens.fs(12.0))
+            .color(tokens.contrast_accent2())
+            .width(Length::Fixed(14.0)),
+        text(title.into())
+            .font(tokens.mono_font_bold())
+            .size(tokens.fs(12.0))
+            .color(tokens.fg_main())
+            .width(Length::Fill),
+        subnote(tokens, summary.into()),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    fav_item_btn(tokens, hdr_row, false, on_press)
+        .padding([6, 8])
+        .width(Length::Fill)
 }
 
 pub fn primary_btn<'a, M: Clone + 'a>(
@@ -564,13 +840,13 @@ pub fn score_badge<'a, M: 'a>(tokens: &'a StyleTokens, label: impl Into<String>)
     text(label.into())
         .font(tokens.mono_font_bold())
         .size(tokens.fs(12.0))
-        .color(tokens.accent2(1.0))
+        .color(tokens.contrast_accent2())
         .into()
 }
 
 pub fn kbd_pill<'a, M: 'a>(tokens: &'a StyleTokens, label: impl Into<String>) -> Element<'a, M> {
-    let bg = tokens.fg_alpha(0.08);
-    let fg = tokens.accent2(1.0);
+    let bg = tokens.fg_tint(0.08);
+    let fg = tokens.contrast_accent2();
     let r = (7.0 * tokens.rounding_scale).max(0.0);
     container(
         text(label.into())
@@ -609,7 +885,7 @@ pub fn wall_tile_btn<'a, M: Clone + 'a>(
     idle.radius = border::Radius::from(r);
     hover.radius = border::Radius::from(r);
     if active {
-        idle.background = Some(Background::Color(tokens.accent(0.24)));
+        idle.background = Some(Background::Color(tokens.accent_tint(0.24)));
         idle.borders = PerSideBorders::uniform(2.0, tokens.accent2(1.0));
         hover.borders = PerSideBorders::uniform(2.0, tokens.accent2(1.0));
     } else {
@@ -758,12 +1034,27 @@ pub fn sidebar_nav_btn_with_focus<'a, M: Clone + 'a>(
         idle.borders = PerSideBorders::uniform(1.5, tokens.accent2(0.95));
     }
 
-    let btn = StyledFrame::new(r)
+    let ind_color = if tokens.button_variant == ButtonVariant::Solid {
+        scale_color_alpha(tokens.on_accent_fg(), 0.85)
+    } else {
+        tokens.accent2(0.95)
+    };
+    let use_indicator = !compact_horizontal || tokens.button_variant != ButtonVariant::Ghost;
+    let indicator = if compact_horizontal {
+        ActiveIndicator::bottom_pill(ind_color, selected)
+    } else {
+        ActiveIndicator::left_pill(ind_color, selected)
+    };
+
+    let mut btn = StyledFrame::new(r)
         .on_press(on_press)
         .padding(if compact_horizontal { [5, 10] } else { [6, 10] })
         .style(idle)
         .hover_style(hover)
         .pressed_style(pressed);
+    if use_indicator {
+        btn = btn.active_indicator(indicator);
+    }
 
     if compact_horizontal {
         btn
@@ -772,17 +1063,551 @@ pub fn sidebar_nav_btn_with_focus<'a, M: Clone + 'a>(
     }
 }
 
+fn child_text_input_focused(tree: &Tree) -> bool {
+    type Para = <iced::Renderer as iced::advanced::text::Renderer>::Paragraph;
+    if tree.tag == tree::Tag::of::<text_input::State<Para>>() {
+        if tree
+            .state
+            .downcast_ref::<text_input::State<Para>>()
+            .is_focused()
+        {
+            return true;
+        }
+    }
+    tree.children.iter().any(child_text_input_focused)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FocusAnimState {
+    focus: MotionValue,
+}
+
+impl Default for FocusAnimState {
+    fn default() -> Self {
+        Self {
+            focus: MotionValue::new(0.0, Duration::from_millis(110)),
+        }
+    }
+}
+
+/// `text_input` wrapper with smooth `110ms` cubic ease-out focus ring animation at `0 Hz` idle.
+pub struct FocusInput<'a, Message> {
+    inner: text_input::TextInput<'a, Message>,
+    focus_t: Arc<AtomicU32>,
+    glow_color: Color,
+    radius: f32,
+}
+
+impl<'a, Message: Clone + 'a> FocusInput<'a, Message> {
+    pub fn id(mut self, id: impl Into<WidgetId>) -> Self {
+        self.inner = self.inner.id(id);
+        self
+    }
+
+    pub fn on_submit(mut self, message: Message) -> Self {
+        self.inner = self.inner.on_submit(message);
+        self
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.inner = self.inner.width(width);
+        self
+    }
+
+    pub fn secure(mut self, is_secure: bool) -> Self {
+        self.inner = self.inner.secure(is_secure);
+        self
+    }
+
+    pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
+        self.inner = self.inner.padding(padding);
+        self
+    }
+
+    pub fn size(mut self, size: impl Into<Pixels>) -> Self {
+        self.inner = self.inner.size(size);
+        self
+    }
+
+    pub fn font(mut self, font: Font) -> Self {
+        self.inner = self.inner.font(font);
+        self
+    }
+
+    pub fn align_x(mut self, alignment: impl Into<iced::alignment::Horizontal>) -> Self {
+        self.inner = self.inner.align_x(alignment);
+        self
+    }
+}
+
+impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
+    for FocusInput<'a, Message>
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<FocusAnimState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(FocusAnimState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        let inner_w: &dyn Widget<Message, iced::Theme, iced::Renderer> = &self.inner;
+        vec![Tree::new(inner_w)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let inner_w: &dyn Widget<Message, iced::Theme, iced::Renderer> = &self.inner;
+        tree.diff_children(&[inner_w]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Widget::<Message, iced::Theme, iced::Renderer>::size(&self.inner)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &iced_layout::Limits,
+    ) -> iced_layout::Node {
+        Widget::<Message, iced::Theme, iced::Renderer>::layout(
+            &mut self.inner,
+            &mut tree.children[0],
+            renderer,
+            limits,
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: iced_layout::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        Widget::<Message, iced::Theme, iced::Renderer>::operate(
+            &mut self.inner,
+            &mut tree.children[0],
+            layout,
+            renderer,
+            operation,
+        );
+        let focused = child_text_input_focused(&tree.children[0]);
+        let st = tree.state.downcast_mut::<FocusAnimState>();
+        let _ = st.focus.set_target(if focused { 1.0 } else { 0.0 });
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        Widget::<Message, iced::Theme, iced::Renderer>::update(
+            &mut self.inner,
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+
+        let focused = child_text_input_focused(&tree.children[0]);
+        let st = tree.state.downcast_mut::<FocusAnimState>();
+        let mut redraw = st.focus.needs_initial_redraw();
+        if st.focus.set_target(if focused { 1.0 } else { 0.0 }) {
+            redraw = true;
+        }
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            if st.focus.advance(*now) {
+                redraw = true;
+            }
+        }
+        if redraw {
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        Widget::<Message, iced::Theme, iced::Renderer>::mouse_interaction(
+            &self.inner,
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        renderer_style: &renderer::Style,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        let st = *tree.state.downcast_ref::<FocusAnimState>();
+        let t = clamp_alpha(st.focus.value());
+        self.focus_t.store(t.to_bits(), Ordering::Relaxed);
+
+        if t > 0.01 {
+            let glow_col = scale_color_alpha(self.glow_color, 0.16 * t * current_popup_opacity());
+            if glow_col.a > 0.002 {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: layout.bounds(),
+                        border: Border {
+                            radius: border::Radius::from(self.radius),
+                            ..Border::default()
+                        },
+                        shadow: Shadow {
+                            color: glow_col,
+                            offset: Vector::ZERO,
+                            blur_radius: 6.0 * t,
+                        },
+                        snap: true,
+                    },
+                    Background::Color(Color::TRANSPARENT),
+                );
+            }
+        }
+
+        Widget::<Message, iced::Theme, iced::Renderer>::draw(
+            &self.inner,
+            &tree.children[0],
+            renderer,
+            theme,
+            renderer_style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: iced_layout::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        Widget::<Message, iced::Theme, iced::Renderer>::overlay(
+            &mut self.inner,
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: Clone + 'a> From<FocusInput<'a, Message>> for Element<'a, Message> {
+    fn from(f: FocusInput<'a, Message>) -> Self {
+        Element::new(f)
+    }
+}
+
 pub fn themed_input<'a, M: Clone + 'a>(
     tokens: &'a StyleTokens,
     placeholder: &str,
     value: &str,
     on_input: impl Fn(String) -> M + 'a,
-) -> text_input::TextInput<'a, M> {
-    text_input(placeholder, value)
+) -> FocusInput<'a, M> {
+    let focus_t = Arc::new(AtomicU32::new(0));
+    let inner = text_input(placeholder, value)
         .on_input(on_input)
         .padding([7, 10])
         .size(tokens.fs(13.0))
-        .style(tokens.input_style())
+        .style(tokens.animated_input_style(Arc::clone(&focus_t)));
+    FocusInput {
+        inner,
+        focus_t,
+        glow_color: tokens.accent(1.0),
+        radius: (7.0 * tokens.rounding_scale).max(0.0),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FocusWellState {
+    hovered: bool,
+    focus: MotionValue,
+}
+
+impl Default for FocusWellState {
+    fn default() -> Self {
+        Self {
+            hovered: false,
+            focus: MotionValue::new(0.0, Duration::from_millis(110)),
+        }
+    }
+}
+
+struct FocusWell<'a, Message> {
+    content: Element<'a, Message>,
+    bg_idle: Color,
+    bg_focus: Color,
+    border_idle: Color,
+    border_hover: Color,
+    border_focus: Color,
+    glow_color: Color,
+    radius: f32,
+    inset_top_alpha: f32,
+    padding: Padding,
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for FocusWell<'a, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<FocusWellState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(FocusWellState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &iced_layout::Limits,
+    ) -> iced_layout::Node {
+        iced_layout::positioned(
+            limits,
+            Length::Fill,
+            Length::Shrink,
+            self.padding,
+            |inner_limits| {
+                self.content
+                    .as_widget_mut()
+                    .layout(&mut tree.children[0], renderer, &inner_limits.loose())
+            },
+            |content, size| content.align(Alignment::Start, Alignment::Center, size),
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: iced_layout::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(cl) = layout.children().next() {
+            self.content
+                .as_widget_mut()
+                .operate(&mut tree.children[0], cl, renderer, operation);
+        }
+        let focused = child_text_input_focused(&tree.children[0]);
+        let st = tree.state.downcast_mut::<FocusWellState>();
+        let _ = st.focus.set_target(if focused { 1.0 } else { 0.0 });
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(cl) = layout.children().next() {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                cl,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+
+        let focused = child_text_input_focused(&tree.children[0]);
+        let over = cursor.is_over(layout.bounds());
+        let st = tree.state.downcast_mut::<FocusWellState>();
+        let mut redraw = st.focus.needs_initial_redraw();
+        if st.hovered != over {
+            st.hovered = over;
+            redraw = true;
+        }
+        if st.focus.set_target(if focused { 1.0 } else { 0.0 }) {
+            redraw = true;
+        }
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            if st.focus.advance(*now) {
+                redraw = true;
+            }
+        }
+        if redraw {
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        layout
+            .children()
+            .next()
+            .map(|cl| {
+                self.content.as_widget().mouse_interaction(
+                    &tree.children[0],
+                    cl,
+                    cursor,
+                    viewport,
+                    renderer,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        renderer_style: &renderer::Style,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        let bounds = layout.bounds();
+        let st = *tree.state.downcast_ref::<FocusWellState>();
+        let t = clamp_alpha(st.focus.value());
+        let pop_op = current_popup_opacity();
+
+        let bg = scale_color_alpha(lerp_color(self.bg_idle, self.bg_focus, t), pop_op);
+        let rest_border = if st.hovered {
+            self.border_hover
+        } else {
+            self.border_idle
+        };
+        let border_col = scale_color_alpha(lerp_color(rest_border, self.border_focus, t), pop_op);
+        let glow_col = scale_color_alpha(self.glow_color, 0.16 * t * pop_op);
+
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                border: Border {
+                    color: border_col,
+                    width: 1.0 + 0.35 * t,
+                    radius: border::Radius::from(self.radius),
+                },
+                shadow: if glow_col.a > 0.002 {
+                    Shadow {
+                        color: glow_col,
+                        offset: Vector::ZERO,
+                        blur_radius: 6.0 * t,
+                    }
+                } else {
+                    Shadow::default()
+                },
+                snap: true,
+            },
+            Background::Color(bg),
+        );
+
+        // Subtle 1px top inner recess shadow
+        let inset_a = self.inset_top_alpha * pop_op;
+        if inset_a > 0.002 && bounds.width > 4.0 && bounds.height > 4.0 {
+            let trim = (self.radius * 0.45).min(bounds.width * 0.25);
+            let sw = (bounds.width - trim * 2.0 - 2.0).max(0.0);
+            if sw > 0.0 {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x + 1.0 + trim,
+                            y: bounds.y + 1.0,
+                            width: sw,
+                            height: 1.0,
+                        },
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Color(Color::from_rgba(0.0, 0.0, 0.0, inset_a)),
+                );
+            }
+        }
+
+        if let Some(cl) = layout.children().next() {
+            let child_style = renderer::Style {
+                text_color: scale_color_alpha(renderer_style.text_color, pop_op),
+            };
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                &child_style,
+                cl,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: iced_layout::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        let cl = layout.children().next()?;
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            cl,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
 }
 
 pub fn search_bar<'a, M: Clone + 'a>(
@@ -805,7 +1630,6 @@ pub fn search_bar<'a, M: Clone + 'a>(
         input = input.on_submit(sub);
     }
 
-    let bg = tokens.bg_contrast(0.65);
     let r = (10.0 * tokens.rounding_scale).max(0.0);
     let content = row![
         icon_text(tokens, "󰍉", 13.0).color(tokens.fg_muted()),
@@ -814,19 +1638,408 @@ pub fn search_bar<'a, M: Clone + 'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    container(content)
-        .padding([6, 12])
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 1.0,
-                radius: border::Radius::from(r),
-            },
-            ..Default::default()
+    let border_idle = if tokens.style_key.eq_ignore_ascii_case("tonal") {
+        tokens.recessed_well_edge()
+    } else {
+        tokens.accent_tint(0.32)
+    };
+    let border_hover = if tokens.style_key.eq_ignore_ascii_case("tonal") {
+        tokens.fg_tint(0.18)
+    } else {
+        tokens.accent_tint(0.50)
+    };
+
+    Element::new(FocusWell {
+        content: content.into(),
+        bg_idle: tokens.recessed_well_bg(0.84),
+        bg_focus: tokens.recessed_well_bg(0.94),
+        border_idle,
+        border_hover,
+        border_focus: tokens.accent(0.75),
+        glow_color: tokens.accent(1.0),
+        radius: r,
+        inset_top_alpha: if tokens.is_light_theme() { 0.08 } else { 0.22 },
+        padding: Padding::from([6, 12]),
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SliderMotionState {
+    hovered: bool,
+    dragging: bool,
+    hover_t: MotionValue,
+    drag_t: MotionValue,
+}
+
+impl Default for SliderMotionState {
+    fn default() -> Self {
+        Self {
+            hovered: false,
+            dragging: false,
+            hover_t: MotionValue::new(0.0, Duration::from_millis(100)),
+            drag_t: MotionValue::new(0.0, Duration::from_millis(90)),
+        }
+    }
+}
+
+/// Smoothly animated slider wrapper (`f32` or `f64`) adding hover/drag thumb scaling and soft ring highlight
+/// at strict `0 Hz` idle once settled.
+pub struct SliderMotionWrapper<'a, Message> {
+    inner: Element<'a, Message>,
+    motion_bits: Arc<AtomicU64>,
+    norm_value: f32,
+    ring_color: Color,
+    width: Length,
+}
+
+impl<'a, Message: 'a> SliderMotionWrapper<'a, Message> {
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+}
+
+/// Builder matching `iced::widget::slider` for `f32` ranges with animated thumb hover/drag halo.
+pub struct ThemedSliderF32<'a, Message> {
+    tokens: &'a StyleTokens,
+    range: std::ops::RangeInclusive<f32>,
+    value: f32,
+    on_change: Box<dyn Fn(f32) -> Message + 'a>,
+    step: Option<f32>,
+    on_release: Option<Message>,
+    width: Length,
+}
+
+impl<'a, Message: Clone + 'a> ThemedSliderF32<'a, Message> {
+    pub fn step(mut self, step: f32) -> Self {
+        self.step = Some(step);
+        self
+    }
+
+    pub fn on_release(mut self, msg: Message) -> Self {
+        self.on_release = Some(msg);
+        self
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+}
+
+impl<'a, Message: Clone + 'a> From<ThemedSliderF32<'a, Message>> for Element<'a, Message> {
+    fn from(s: ThemedSliderF32<'a, Message>) -> Self {
+        let motion_bits = Arc::new(AtomicU64::new(0));
+        let (start, end) = (*s.range.start(), *s.range.end());
+        let norm = if end > start {
+            ((s.value - start) / (end - start)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut sl = slider(s.range, s.value, s.on_change)
+            .style(s.tokens.animated_slider_style(Arc::clone(&motion_bits)))
+            .width(s.width);
+        if let Some(step) = s.step {
+            sl = sl.step(step);
+        }
+        if let Some(rel) = s.on_release {
+            sl = sl.on_release(rel);
+        }
+        Element::new(SliderMotionWrapper {
+            inner: sl.into(),
+            motion_bits,
+            norm_value: norm,
+            ring_color: s.tokens.accent2(1.0),
+            width: s.width,
         })
-        .into()
+    }
+}
+
+/// Builder matching `iced::widget::slider` for `f64` ranges with animated thumb hover/drag halo.
+pub struct ThemedSliderF64<'a, Message> {
+    tokens: &'a StyleTokens,
+    range: std::ops::RangeInclusive<f64>,
+    value: f64,
+    on_change: Box<dyn Fn(f64) -> Message + 'a>,
+    step: Option<f64>,
+    on_release: Option<Message>,
+    width: Length,
+}
+
+impl<'a, Message: Clone + 'a> ThemedSliderF64<'a, Message> {
+    pub fn step(mut self, step: f64) -> Self {
+        self.step = Some(step);
+        self
+    }
+
+    pub fn on_release(mut self, msg: Message) -> Self {
+        self.on_release = Some(msg);
+        self
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+}
+
+impl<'a, Message: Clone + 'a> From<ThemedSliderF64<'a, Message>> for Element<'a, Message> {
+    fn from(s: ThemedSliderF64<'a, Message>) -> Self {
+        let motion_bits = Arc::new(AtomicU64::new(0));
+        let (start, end) = (*s.range.start(), *s.range.end());
+        let norm = if end > start {
+            ((s.value - start) / (end - start)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let mut sl = slider(s.range, s.value, s.on_change)
+            .style(s.tokens.animated_slider_style(Arc::clone(&motion_bits)))
+            .width(s.width);
+        if let Some(step) = s.step {
+            sl = sl.step(step);
+        }
+        if let Some(rel) = s.on_release {
+            sl = sl.on_release(rel);
+        }
+        Element::new(SliderMotionWrapper {
+            inner: sl.into(),
+            motion_bits,
+            norm_value: norm,
+            ring_color: s.tokens.accent2(1.0),
+            width: s.width,
+        })
+    }
+}
+
+pub fn themed_slider<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    range: std::ops::RangeInclusive<f32>,
+    value: f32,
+    on_change: impl Fn(f32) -> M + 'a,
+) -> ThemedSliderF32<'a, M> {
+    ThemedSliderF32 {
+        tokens,
+        range,
+        value,
+        on_change: Box::new(on_change),
+        step: None,
+        on_release: None,
+        width: Length::Fill,
+    }
+}
+
+pub fn themed_slider_f64<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    range: std::ops::RangeInclusive<f64>,
+    value: f64,
+    on_change: impl Fn(f64) -> M + 'a,
+) -> ThemedSliderF64<'a, M> {
+    ThemedSliderF64 {
+        tokens,
+        range,
+        value,
+        on_change: Box::new(on_change),
+        step: None,
+        on_release: None,
+        width: Length::Fill,
+    }
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
+    for SliderMotionWrapper<'a, Message>
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SliderMotionState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(SliderMotionState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.inner)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.inner));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(self.width, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &iced_layout::Limits,
+    ) -> iced_layout::Node {
+        self.inner
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: iced_layout::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.inner
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.inner.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+
+        let st = tree.state.downcast_mut::<SliderMotionState>();
+        let over = cursor.is_over(layout.bounds());
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                if over {
+                    st.dragging = true;
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
+                st.dragging = false;
+            }
+            _ => {}
+        }
+        st.hovered = over;
+
+        let mut redraw = st.hover_t.needs_initial_redraw() || st.drag_t.needs_initial_redraw();
+        if st.hover_t.set_target(if st.hovered || st.dragging { 1.0 } else { 0.0 }) {
+            redraw = true;
+        }
+        if st.drag_t.set_target(if st.dragging { 1.0 } else { 0.0 }) {
+            redraw = true;
+        }
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            if st.hover_t.advance(*now) || st.drag_t.advance(*now) {
+                redraw = true;
+            }
+        }
+        if redraw {
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.inner.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        renderer_style: &renderer::Style,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        let st = *tree.state.downcast_ref::<SliderMotionState>();
+        let hover_t = clamp_alpha(st.hover_t.value());
+        let drag_t = clamp_alpha(st.drag_t.value());
+        let packed = (hover_t.to_bits() as u64) | ((drag_t.to_bits() as u64) << 32);
+        self.motion_bits.store(packed, Ordering::Relaxed);
+
+        let halo_t = (hover_t * 0.60 + drag_t * 0.40).clamp(0.0, 1.0);
+        if halo_t > 0.01 {
+            let bounds = layout.bounds();
+            let handle_r = 6.0 + 1.4 * hover_t + 1.0 * drag_t;
+            let handle_w = handle_r * 2.0;
+            let cx = bounds.x + (bounds.width - handle_w).max(0.0) * self.norm_value + handle_r;
+            let cy = bounds.y + bounds.height * 0.5;
+            let halo_r = handle_r + 3.5 + 1.5 * drag_t;
+            let halo_a = (0.14 * hover_t + 0.14 * drag_t) * current_popup_opacity();
+            if halo_a > 0.002 {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: cx - halo_r,
+                            y: cy - halo_r,
+                            width: halo_r * 2.0,
+                            height: halo_r * 2.0,
+                        },
+                        border: Border {
+                            color: scale_color_alpha(self.ring_color, halo_a * 1.4),
+                            width: 1.0,
+                            radius: border::Radius::from(999.0),
+                        },
+                        shadow: Shadow::default(),
+                        snap: false,
+                    },
+                    Background::Color(scale_color_alpha(self.ring_color, halo_a)),
+                );
+            }
+        }
+
+        self.inner.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            renderer_style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: iced_layout::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.inner.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
 }
 
 /// Positions a child element at arbitrary `(x, y)` stage coordinates (including

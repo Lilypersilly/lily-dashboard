@@ -20,7 +20,7 @@ use crate::core::module::ModuleContext;
 use crate::style::frame::{FrameStyle, PerSideBorders, SideBorder, StyledFrame};
 use crate::style::widgets::{
     fav_item_btn, line_del_btn, plan_fmt_btn, popover_card, score_badge, section_header, subnote,
-    sys_card, themed_input, themed_scrollable,
+    sys_card, themed_input, themed_scrollable, themed_slider,
 };
 use crate::style::StyleTokens;
 
@@ -789,14 +789,14 @@ impl AudioState {
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                slider(
+                themed_slider(
+                    tokens,
                     0.0..=150.0,
                     def_sink.volume_pct.clamp(0.0, 150.0) as f32,
                     move |v| AudioMsg::MasterVolumeChanged(sink_name_s.clone(), v as f64),
                 )
                 .step(2.0f32)
-                .on_release(AudioMsg::MasterVolumeReleased(sink_name_r))
-                .style(tokens.slider_style()),
+                .on_release(AudioMsg::MasterVolumeReleased(sink_name_r)),
             ]
             .spacing(6);
             root = root.push(sys_card(tokens, master_card));
@@ -902,14 +902,14 @@ impl AudioState {
                 ));
 
                 let stream_idx = stream.index;
-                let vol_slider = slider(
+                let vol_slider = themed_slider(
+                    tokens,
                     0.0..=150.0,
                     stream.volume_pct.clamp(0.0, 150.0) as f32,
                     move |v| AudioMsg::StreamVolumeChanged(stream_idx, v as f64),
                 )
                 .step(2.0f32)
-                .on_release(AudioMsg::StreamVolumeReleased(stream_idx))
-                .style(tokens.slider_style());
+                .on_release(AudioMsg::StreamVolumeReleased(stream_idx));
 
                 let cur_sink_desc = snap
                     .sinks
@@ -1002,14 +1002,14 @@ impl AudioState {
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                slider(
+                themed_slider(
+                    tokens,
                     0.0..=100.0,
                     def_src.volume_pct.clamp(0.0, 100.0) as f32,
                     move |v| AudioMsg::SourceVolumeChanged(src_name_s.clone(), v as f64),
                 )
                 .step(2.0f32)
-                .on_release(AudioMsg::SourceVolumeReleased(src_name_r))
-                .style(tokens.slider_style()),
+                .on_release(AudioMsg::SourceVolumeReleased(src_name_r)),
             ]
             .spacing(6);
             root = root.push(sys_card(tokens, mic_card));

@@ -8,7 +8,7 @@
 //! preloader, and unified `SearchRegistry` omnibar (`tab `, `c `/`clip `, `m `/`m:`, `app `).
 
 use iced::alignment;
-use iced::widget::{column, container, mouse_area, row, stack, text, Space};
+use iced::widget::{column, container, mouse_area, operation, row, stack, text, Id as WidgetId, Space};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -38,7 +38,16 @@ use crate::style::widgets::{
 use crate::style::StyleTokens;
 
 pub const LAUNCHER_INPUT_ID: &str = "launcher-search-input";
+pub const LAUNCHER_LIST_ID: &str = "launcher-results-scroll";
 const APP_CACHE_TTL: Duration = Duration::from_secs(25);
+
+pub fn search_input_id() -> WidgetId {
+    WidgetId::new(LAUNCHER_INPUT_ID)
+}
+
+pub fn results_list_id() -> WidgetId {
+    WidgetId::new(LAUNCHER_LIST_ID)
+}
 
 static APP_CACHE: OnceLock<Mutex<Option<(Instant, Vec<AppEntry>)>>> = OnceLock::new();
 static PRELOAD_STARTED: OnceLock<AtomicBool> = OnceLock::new();
@@ -66,10 +75,21 @@ pub struct AppEntry {
     pub terminal: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherItem {
+    QuickMath { expr_disp: String, ans: String },
+    PreloadedApp(AppEntry),
+    SearchMatch(SearchMatch),
+    App(AppEntry),
+    ShellCommand(String),
+}
+
 #[derive(Clone, Debug)]
 pub enum LauncherMsg {
     QueryChanged(String),
     QuerySubmitted,
+    MoveSelection(isize),
+    ScrollChanged(f32, f32),
     AppsLoaded(Vec<AppEntry>),
     IconsDecoded(Vec<(String, Option<Arc<CachedBgImage>>)>),
     LaunchApp(AppEntry),
@@ -95,6 +115,9 @@ pub struct LauncherTab {
     query: String,
     search_matches: Vec<SearchMatch>,
     prefix_triggered: bool,
+    selected_index: usize,
+    scroll_y: f32,
+    viewport_height: f32,
     math_copied_hint: bool,
     math_hint_gen: u64,
     action_menu_app: Option<AppEntry>,
@@ -128,6 +151,9 @@ impl LauncherTab {
             query: String::new(),
             search_matches: Vec::new(),
             prefix_triggered: false,
+            selected_index: 0,
+            scroll_y: 0.0,
+            viewport_height: 420.0,
             math_copied_hint: false,
             math_hint_gen: 0,
             action_menu_app: None,
@@ -215,6 +241,226 @@ impl LauncherTab {
             .collect()
     }
 
+    pub fn visible_items(&self) -> Vec<LauncherItem> {
+        let trimmed = self.query.trim();
+        let math_eval = (!self.prefix_triggered && !trimmed.is_empty())
+            .then(|| eval_quick_math(trimmed))
+            .flatten();
+
+        let ranked_apps = if self.prefix_triggered {
+            Vec::new()
+        } else {
+            self.filtered_apps()
+        };
+
+        let mut items = Vec::new();
+
+        if trimmed.starts_with('=') {
+            if let Some((ref expr_disp, ref ans)) = math_eval {
+                items.push(LauncherItem::QuickMath {
+                    expr_disp: expr_disp.clone(),
+                    ans: ans.clone(),
+                });
+            }
+        }
+
+        if trimmed.is_empty() {
+            for app in self.preloaded_apps() {
+                items.push(LauncherItem::PreloadedApp(app.clone()));
+            }
+        }
+
+        let app_top_score = ranked_apps.first().map(|(s, _)| *s).unwrap_or(i32::MIN);
+        let provider_top_score = self
+            .search_matches
+            .first()
+            .map(|m| m.result.score)
+            .unwrap_or(i32::MIN);
+
+        let show_providers_first = self.prefix_triggered || provider_top_score > app_top_score;
+
+        if show_providers_first && !self.search_matches.is_empty() {
+            for m in self.search_matches.iter().take(16) {
+                items.push(LauncherItem::SearchMatch(m.clone()));
+            }
+        }
+
+        if !self.prefix_triggered && !ranked_apps.is_empty() {
+            for (_, app) in ranked_apps.iter().take(60) {
+                items.push(LauncherItem::App((*app).clone()));
+            }
+        }
+
+        if !show_providers_first && !self.search_matches.is_empty() {
+            for m in self.search_matches.iter().take(16) {
+                items.push(LauncherItem::SearchMatch(m.clone()));
+            }
+        }
+
+        if !self.prefix_triggered && ranked_apps.is_empty() && !trimmed.is_empty() {
+            if !trimmed.starts_with('=') {
+                if let Some((ref expr_disp, ref ans)) = math_eval {
+                    items.push(LauncherItem::QuickMath {
+                        expr_disp: expr_disp.clone(),
+                        ans: ans.clone(),
+                    });
+                }
+            }
+            if self.search_matches.is_empty() {
+                items.push(LauncherItem::ShellCommand(trimmed.to_string()));
+            }
+        }
+
+        items
+    }
+
+    fn reset_search_state(&mut self) -> Task<LauncherMsg> {
+        self.query.clear();
+        self.search_matches.clear();
+        self.prefix_triggered = false;
+        self.selected_index = 0;
+        self.action_menu_app = None;
+        self.status_note = None;
+        self.math_copied_hint = false;
+        self.scroll_y = 0.0;
+        operation::scroll_to(
+            results_list_id(),
+            operation::AbsoluteOffset {
+                x: None,
+                y: Some(0.0),
+            },
+        )
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.visible_items().len();
+        if len == 0 {
+            self.selected_index = 0;
+        } else if self.selected_index >= len {
+            self.selected_index = len - 1;
+        }
+    }
+
+    fn scroll_to_selected_task(&mut self, items: &[LauncherItem]) -> Task<LauncherMsg> {
+        if items.is_empty() || self.selected_index == 0 {
+            self.scroll_y = 0.0;
+            return operation::scroll_to(
+                results_list_id(),
+                operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            );
+        }
+
+        let target = self.selected_index.min(items.len() - 1);
+        let mut y = 0.0f32;
+        let mut prev_section: Option<u8> = None;
+        let mut target_top = 0.0f32;
+        let mut target_bottom = 0.0f32;
+
+        for (idx, item) in items.iter().enumerate() {
+            let section = match item {
+                LauncherItem::QuickMath { .. } => 0,
+                LauncherItem::PreloadedApp(_) => 1,
+                LauncherItem::SearchMatch(_) => 2,
+                LauncherItem::App(_) => 3,
+                LauncherItem::ShellCommand(_) => 4,
+            };
+            if prev_section != Some(section) {
+                y += 30.0;
+                prev_section = Some(section);
+            }
+            let row_h = match item {
+                LauncherItem::QuickMath { .. } => 68.0,
+                LauncherItem::SearchMatch(m) if m.result.subtitle.is_some() => 52.0,
+                _ => 44.0,
+            };
+            if idx == target {
+                target_top = y;
+                target_bottom = y + row_h;
+                break;
+            }
+            y += row_h + 6.0;
+        }
+
+        let vp_h = self.viewport_height.max(120.0);
+        if target_top < self.scroll_y {
+            let next_y = (target_top - 8.0).max(0.0);
+            self.scroll_y = next_y;
+            operation::scroll_to(
+                results_list_id(),
+                operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(next_y),
+                },
+            )
+        } else if target_bottom > self.scroll_y + vp_h {
+            let next_y = (target_bottom - vp_h + 8.0).max(0.0);
+            self.scroll_y = next_y;
+            operation::scroll_to(
+                results_list_id(),
+                operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(next_y),
+                },
+            )
+        } else {
+            Task::none()
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) -> Task<LauncherMsg> {
+        let items = self.visible_items();
+        if items.is_empty() {
+            self.selected_index = 0;
+            return Task::none();
+        }
+        let max_idx = items.len() - 1;
+        let cur = self.selected_index.min(max_idx) as isize;
+        self.selected_index = (cur + delta).clamp(0, max_idx as isize) as usize;
+        self.scroll_to_selected_task(&items)
+    }
+
+    fn execute_selected(&mut self, ctx: &mut ModuleContext<'_>) -> Task<LauncherMsg> {
+        let items = self.visible_items();
+        if items.is_empty() {
+            return Task::none();
+        }
+        let idx = self.selected_index.min(items.len() - 1);
+        match items[idx].clone() {
+            LauncherItem::QuickMath { ans, .. } => {
+                copy_to_clipboard(&ans);
+                ctx.play_sound("button_click");
+                self.math_copied_hint = true;
+                self.math_hint_gen = self.math_hint_gen.wrapping_add(1);
+                let gen = self.math_hint_gen;
+                Task::perform(
+                    async move {
+                        std::thread::sleep(Duration::from_millis(1000));
+                        gen
+                    },
+                    LauncherMsg::ResetMathCopiedHint,
+                )
+            }
+            LauncherItem::SearchMatch(m) => self.execute_search_match(&m, ctx),
+            LauncherItem::PreloadedApp(app) | LauncherItem::App(app) => {
+                launch_app(&app);
+                ctx.play_sound("button_click");
+                let reset_task = self.reset_search_state();
+                ctx.close_drawer();
+                reset_task
+            }
+            LauncherItem::ShellCommand(cmd) => {
+                run_shell_command(&cmd);
+                ctx.play_sound("button_click");
+                let reset_task = self.reset_search_state();
+                ctx.close_drawer();
+                reset_task
+            }
+        }
+    }
+
     fn execute_search_match(
         &mut self,
         m: &SearchMatch,
@@ -237,10 +483,7 @@ impl LauncherTab {
                 ctx.close_drawer();
             }
         }
-        self.query.clear();
-        self.search_matches.clear();
-        self.prefix_triggered = false;
-        Task::none()
+        self.reset_search_state()
     }
 }
 
@@ -274,118 +517,81 @@ impl TabModule for LauncherTab {
     }
 
     fn on_show(&mut self, _ctx: &mut ModuleContext<'_>) -> Task<Self::Message> {
+        let reset_task = self.reset_search_state();
         self.sync_icon_queue();
         let icon_task = self.next_icon_batch_task();
         if cached_apps_snapshot().is_some() {
-            return icon_task;
+            return Task::batch([reset_task, icon_task]);
         }
         let scan_task = spawn_blocking_task(|| LauncherMsg::AppsLoaded(scan_installed_apps()));
-        Task::batch([icon_task, scan_task])
+        Task::batch([reset_task, icon_task, scan_task])
     }
 
     fn on_event(
         &mut self,
         event: &BusEvent,
-        _ctx: &mut ModuleContext<'_>,
+        ctx: &mut ModuleContext<'_>,
     ) -> Task<Self::Message> {
         match event {
-            BusEvent::Core(CoreEvent::DrawerToggled(false)) => {
-                self.action_menu_app = None;
+            BusEvent::Core(CoreEvent::DrawerToggled(false)) => self.reset_search_state(),
+            BusEvent::Core(CoreEvent::DrawerToggled(true)) => {
+                let reset_task = self.reset_search_state();
+                self.sync_icon_queue();
+                let icon_task = self.next_icon_batch_task();
+                if cached_apps_snapshot().is_some() {
+                    Task::batch([reset_task, icon_task])
+                } else {
+                    let scan_task =
+                        spawn_blocking_task(|| LauncherMsg::AppsLoaded(scan_installed_apps()));
+                    Task::batch([reset_task, icon_task, scan_task])
+                }
             }
+            BusEvent::Custom { topic, payload } if topic == "run:nav" => match payload.as_str() {
+                "up" => self.move_selection(-1),
+                "down" => self.move_selection(1),
+                _ => Task::none(),
+            },
+            BusEvent::Custom { topic, .. } if topic == "run:submit" => self.execute_selected(ctx),
+            BusEvent::Custom { topic, .. } if topic == "run:clear" => self.reset_search_state(),
             BusEvent::Custom { topic, .. } if topic == "popovers:close" => {
                 self.action_menu_app = None;
+                Task::none()
             }
-            _ => {}
+            _ => Task::none(),
         }
-        Task::none()
     }
 
     fn update(&mut self, msg: Self::Message, ctx: &mut ModuleContext<'_>) -> Task<Self::Message> {
         match msg {
             LauncherMsg::QueryChanged(q) => {
                 self.query = q;
+                self.selected_index = 0;
+                self.scroll_y = 0.0;
                 self.math_copied_hint = false;
                 self.status_note = None;
                 let batch = ctx.search.query(&self.query);
                 self.search_matches = batch.results;
                 self.prefix_triggered = batch.prefix_triggered;
-                Task::none()
+                operation::scroll_to(
+                    results_list_id(),
+                    operation::AbsoluteOffset {
+                        x: None,
+                        y: Some(0.0),
+                    },
+                )
             }
-            LauncherMsg::QuerySubmitted => {
-                let raw = self.query.trim().to_string();
-                if raw.is_empty() {
-                    return Task::none();
+            LauncherMsg::QuerySubmitted => self.execute_selected(ctx),
+            LauncherMsg::MoveSelection(delta) => self.move_selection(delta),
+            LauncherMsg::ScrollChanged(y, h) => {
+                self.scroll_y = y;
+                if h > 1.0 {
+                    self.viewport_height = h;
                 }
-
-                if self.prefix_triggered {
-                    if let Some(top) = self.search_matches.first().cloned() {
-                        return self.execute_search_match(&top, ctx);
-                    }
-                    return Task::none();
-                }
-
-                if raw.starts_with('=') {
-                    if let Some((_, ans)) = eval_quick_math(&raw) {
-                        copy_to_clipboard(&ans);
-                        ctx.play_sound("button_click");
-                        self.math_copied_hint = true;
-                        self.math_hint_gen = self.math_hint_gen.wrapping_add(1);
-                        let gen = self.math_hint_gen;
-                        return Task::perform(
-                            async move {
-                                std::thread::sleep(Duration::from_millis(1000));
-                                gen
-                            },
-                            LauncherMsg::ResetMathCopiedHint,
-                        );
-                    }
-                }
-
-                let top_app = self
-                    .filtered_apps()
-                    .into_iter()
-                    .next()
-                    .map(|(s, a)| (s, a.clone()));
-                let top_app_score = top_app.as_ref().map(|(s, _)| *s).unwrap_or(i32::MIN);
-
-                if let Some(top_match) = self
-                    .search_matches
-                    .first()
-                    .filter(|m| m.result.score > top_app_score)
-                    .cloned()
-                {
-                    return self.execute_search_match(&top_match, ctx);
-                }
-
-                if let Some((_, app)) = top_app {
-                    launch_app(&app);
-                    ctx.play_sound("button_click");
-                    self.query.clear();
-                    self.search_matches.clear();
-                    ctx.close_drawer();
-                    return Task::none();
-                }
-
-                if let Some((_, ans)) = eval_quick_math(&raw) {
-                    copy_to_clipboard(&ans);
-                    ctx.play_sound("button_click");
-                    self.math_copied_hint = true;
-                    self.status_note = Some(format!("Copied {}", ans));
-                    return Task::none();
-                }
-
-                if let Some(top_match) = self.search_matches.first().cloned() {
-                    return self.execute_search_match(&top_match, ctx);
-                }
-
-                run_shell_command(&raw);
-                ctx.play_sound("button_click");
-                self.query.clear();
-                ctx.close_drawer();
                 Task::none()
             }
             LauncherMsg::AppsLoaded(apps) => {
                 self.apps = apps;
+                self.clamp_selection();
                 self.sync_icon_queue();
                 self.next_icon_batch_task()
             }
@@ -400,15 +606,16 @@ impl TabModule for LauncherTab {
                 self.action_menu_app = None;
                 launch_app(&app);
                 ctx.play_sound("button_click");
+                let reset_task = self.reset_search_state();
                 ctx.close_drawer();
-                Task::none()
+                reset_task
             }
             LauncherMsg::RunShellCommand(cmd) => {
                 run_shell_command(&cmd);
                 ctx.play_sound("button_click");
-                self.query.clear();
+                let reset_task = self.reset_search_state();
                 ctx.close_drawer();
-                Task::none()
+                reset_task
             }
             LauncherMsg::ExecuteSearchMatch(m) => self.execute_search_match(&m, ctx),
             LauncherMsg::CopyMath(ans) => {
@@ -467,8 +674,9 @@ impl TabModule for LauncherTab {
                 hypr_exec_with_rules(&rules, &app.exec_cmdline);
                 self.action_menu_app = None;
                 ctx.play_sound("button_click");
+                let reset_task = self.reset_search_state();
                 ctx.close_drawer();
-                Task::none()
+                reset_task
             }
             LauncherMsg::Persisted => Task::none(),
         }
@@ -495,59 +703,99 @@ impl TabModule for LauncherTab {
             self.filtered_apps()
         };
 
-        let mut list = column![].spacing(6).width(Length::Fill);
-
-        // Explicit `= math` always leads at the very top
-        if trimmed.starts_with('=') {
-            if let Some((ref expr_disp, ref ans)) = math_eval {
-                list = list.push(self.view_math_card(tokens, expr_disp, ans));
-            }
-        }
-
-        // Preloaded apps section when query is empty
-        if trimmed.is_empty() {
-            let preloaded = self.preloaded_apps();
-            if !preloaded.is_empty() {
-                list = list.push(section_header(tokens, "PRELOADED IN RAM"));
-                for app in preloaded {
-                    list = list.push(self.view_app_row(tokens, app, true));
-                }
-            }
-        }
-
+        let preloaded = if trimmed.is_empty() {
+            self.preloaded_apps()
+        } else {
+            Vec::new()
+        };
         let app_top_score = ranked_apps.first().map(|(s, _)| *s).unwrap_or(i32::MIN);
         let provider_top_score = self
             .search_matches
             .first()
             .map(|m| m.result.score)
             .unwrap_or(i32::MIN);
-
         let show_providers_first = self.prefix_triggered || provider_top_score > app_top_score;
 
+        let mut total_items = 0usize;
+        if trimmed.starts_with('=') && math_eval.is_some() {
+            total_items += 1;
+        }
+        total_items += preloaded.len();
+        if !self.search_matches.is_empty() {
+            total_items += self.search_matches.len().min(16);
+        }
+        if !self.prefix_triggered {
+            total_items += ranked_apps.len().min(60);
+            if ranked_apps.is_empty() && !trimmed.is_empty() {
+                if !trimmed.starts_with('=') && math_eval.is_some() {
+                    total_items += 1;
+                }
+                if self.search_matches.is_empty() {
+                    total_items += 1;
+                }
+            }
+        }
+        let active_idx = if total_items == 0 {
+            None
+        } else {
+            Some(self.selected_index.min(total_items - 1))
+        };
+        let mut item_idx = 0usize;
+
+        let mut list = column![].spacing(6).width(Length::Fill);
+
+        // Explicit `= math` always leads at the very top
+        if trimmed.starts_with('=') {
+            if let Some((ref expr_disp, ref ans)) = math_eval {
+                let is_sel = active_idx == Some(item_idx);
+                list = list.push(self.view_math_card(tokens, expr_disp, ans, is_sel));
+                item_idx += 1;
+            }
+        }
+
+        // Preloaded apps section when query is empty
+        if !preloaded.is_empty() {
+            list = list.push(section_header(tokens, "PRELOADED IN RAM"));
+            for app in preloaded {
+                let is_sel = active_idx == Some(item_idx);
+                list = list.push(self.view_app_row(tokens, app, true, is_sel));
+                item_idx += 1;
+            }
+        }
+
         if show_providers_first && !self.search_matches.is_empty() {
-            list = list.push(self.view_search_results(tokens));
+            let count = self.search_matches.len().min(16);
+            list = list.push(self.view_search_results(tokens, item_idx, active_idx));
+            item_idx += count;
         }
 
         if !self.prefix_triggered && !ranked_apps.is_empty() {
             list = list.push(section_header(tokens, "APPLICATIONS"));
             for (_, app) in ranked_apps.iter().take(60) {
-                list = list.push(self.view_app_row(tokens, app, false));
+                let is_sel = active_idx == Some(item_idx);
+                list = list.push(self.view_app_row(tokens, app, false, is_sel));
+                item_idx += 1;
             }
         }
 
         if !show_providers_first && !self.search_matches.is_empty() {
-            list = list.push(self.view_search_results(tokens));
+            let count = self.search_matches.len().min(16);
+            list = list.push(self.view_search_results(tokens, item_idx, active_idx));
+            item_idx += count;
         }
 
         if !self.prefix_triggered && ranked_apps.is_empty() && !trimmed.is_empty() {
             if !trimmed.starts_with('=') {
                 if let Some((ref expr_disp, ref ans)) = math_eval {
-                    list = list.push(self.view_math_card(tokens, expr_disp, ans));
+                    let is_sel = active_idx == Some(item_idx);
+                    list = list.push(self.view_math_card(tokens, expr_disp, ans, is_sel));
+                    item_idx += 1;
                 }
             }
             if self.search_matches.is_empty() {
                 list = list.push(section_header(tokens, "SHELL COMMAND"));
                 let cmd = trimmed.to_string();
+                let is_sel = active_idx == Some(item_idx);
                 let cmd_btn = fav_item_btn(
                     tokens,
                     row![
@@ -555,11 +803,11 @@ impl TabModule for LauncherTab {
                         text(format!("Run command: {}", trimmed))
                             .size(tokens.fs(13.0))
                             .width(Length::Fill),
-                        score_badge(tokens, "->"),
+                        score_badge(tokens, if is_sel { "▸ ->" } else { "->" }),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    false,
+                    is_sel,
                     LauncherMsg::RunShellCommand(cmd),
                 )
                 .width(Length::Fill);
@@ -580,6 +828,11 @@ impl TabModule for LauncherTab {
         let base = column![
             search_input,
             themed_scrollable(tokens, list)
+                .id(results_list_id())
+                .on_scroll(|vp| LauncherMsg::ScrollChanged(
+                    vp.absolute_offset().y,
+                    vp.bounds().height
+                ))
                 .height(Length::Fill)
                 .width(Length::Fill),
         ]
@@ -615,9 +868,12 @@ impl LauncherTab {
         tokens: &'a StyleTokens,
         expr_disp: &str,
         ans: &str,
+        is_selected: bool,
     ) -> Element<'a, LauncherMsg> {
         let hint = if self.math_copied_hint {
             "Copied!"
+        } else if is_selected {
+            "▸ Copy (wl-copy)"
         } else {
             "Copy (wl-copy)"
         };
@@ -637,7 +893,7 @@ impl LauncherTab {
                 subnote(tokens, expr_disp),
             ]
             .spacing(2),
-            true,
+            is_selected,
             LauncherMsg::CopyMath(ans.to_string()),
         )
         .width(Length::Fill);
@@ -648,7 +904,12 @@ impl LauncherTab {
             .into()
     }
 
-    fn view_search_results<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, LauncherMsg> {
+    fn view_search_results<'a>(
+        &'a self,
+        tokens: &'a StyleTokens,
+        start_idx: usize,
+        active_idx: Option<usize>,
+    ) -> Element<'a, LauncherMsg> {
         let header = if self.prefix_triggered {
             "OMNIBAR RESULTS"
         } else {
@@ -658,28 +919,38 @@ impl LauncherTab {
             .spacing(6)
             .width(Length::Fill);
 
-        for m in self.search_matches.iter().take(16) {
+        for (offset, m) in self.search_matches.iter().take(16).enumerate() {
+            let is_sel = active_idx == Some(start_idx + offset);
             let icon = m.result.icon.as_deref().unwrap_or("󰍉");
             let mut label_col = column![
                 text(&m.result.title)
                     .size(tokens.fs(13.0))
-                    .color(tokens.fg_main()),
+                    .color(if is_sel {
+                        tokens.accent2(1.0)
+                    } else {
+                        tokens.fg_main()
+                    }),
             ]
             .spacing(2)
             .width(Length::Fill);
             if let Some(ref sub) = m.result.subtitle {
                 label_col = label_col.push(subnote(tokens, sub));
             }
+            let badge = if is_sel {
+                format!("▸ {}", m.provider_title)
+            } else {
+                m.provider_title.clone()
+            };
             let btn = fav_item_btn(
                 tokens,
                 row![
                     icon_text(tokens, icon, 15.0).color(tokens.accent2(0.9)),
                     label_col,
-                    score_badge(tokens, &m.provider_title),
+                    score_badge(tokens, &badge),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                false,
+                is_sel,
                 LauncherMsg::ExecuteSearchMatch(m.clone()),
             )
             .width(Length::Fill);
@@ -694,10 +965,11 @@ impl LauncherTab {
         tokens: &'a StyleTokens,
         app: &'a AppEntry,
         is_preload_section: bool,
+        is_selected: bool,
     ) -> Element<'a, LauncherMsg> {
         let is_pin = self.config.pinned_apps.contains(&app.name);
         let is_pre = self.config.preloaded_apps.contains(&app.name);
-        let badge = if is_preload_section {
+        let base_badge = if is_preload_section {
             "[RAM] ->"
         } else if is_pin && is_pre {
             "[PIN+RAM] ->"
@@ -707,6 +979,11 @@ impl LauncherTab {
             "[RAM] ->"
         } else {
             "->"
+        };
+        let badge = if is_selected {
+            format!("▸ {}", base_badge)
+        } else {
+            base_badge.to_string()
         };
 
         let icon_el: Element<'a, LauncherMsg> = match self
@@ -732,13 +1009,17 @@ impl LauncherTab {
                 icon_el,
                 text(&app.name)
                     .size(tokens.fs(14.0))
-                    .color(tokens.fg_main())
+                    .color(if is_selected {
+                        tokens.accent2(1.0)
+                    } else {
+                        tokens.fg_main()
+                    })
                     .width(Length::Fill),
-                score_badge(tokens, badge),
+                score_badge(tokens, &badge),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            is_pin || is_preload_section,
+            is_selected,
             LauncherMsg::LaunchApp(app.clone()),
         )
         .padding([6, 8])
@@ -1847,5 +2128,219 @@ Exec=/opt/tor/start-tor-browser --new-window
         let b_music2 = reg.query("m:lofi");
         assert!(b_music2.prefix_triggered);
         assert_eq!(b_music2.results[0].provider_id, "music");
+    }
+
+    fn mk_test_tab(apps: Vec<AppEntry>) -> LauncherTab {
+        let path = std::env::temp_dir().join(format!(
+            "lily_iced_launcher_nav_test_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        LauncherTab {
+            storage: ModuleStorage::at_path(path, false),
+            config: LauncherConfig::default(),
+            apps,
+            icons: HashMap::new(),
+            icon_queue: VecDeque::new(),
+            decoding_icons: false,
+            query: String::new(),
+            search_matches: Vec::new(),
+            prefix_triggered: false,
+            selected_index: 0,
+            scroll_y: 0.0,
+            viewport_height: 420.0,
+            math_copied_hint: false,
+            math_hint_gen: 0,
+            action_menu_app: None,
+            status_note: None,
+        }
+    }
+
+    fn mk_test_tokens() -> StyleTokens {
+        crate::style::tokens::resolve_tokens_from_config(&crate::core::config::AppConfig::default())
+    }
+
+    #[test]
+    fn keyboard_navigation_clamps_and_query_change_resets_selection() {
+        use crate::core::events::EventBus;
+
+        let apps = vec![
+            mk_app("Alpha", "alpha", "First app"),
+            mk_app("Beta", "beta", "Second app"),
+            mk_app("Gamma", "gamma", "Third app"),
+        ];
+        let mut tab = mk_test_tab(apps);
+        let reg = SearchRegistry::new();
+        let tokens = mk_test_tokens();
+        let mut bus = EventBus::new();
+        let mut ctx = ModuleContext {
+            events: &mut bus,
+            tokens: &tokens,
+            search: &reg,
+            monitor: crate::core::module::MonitorInfo::default(),
+            drawer_open: true,
+            shaders_enabled: false,
+            shader_fps: 60,
+        };
+
+        assert_eq!(search_input_id(), WidgetId::new(LAUNCHER_INPUT_ID));
+        assert_eq!(tab.visible_items().len(), 3);
+        assert_eq!(tab.selected_index, 0);
+
+        let _ = tab.move_selection(-1);
+        assert_eq!(tab.selected_index, 0);
+
+        let _ = tab.move_selection(1);
+        assert_eq!(tab.selected_index, 1);
+
+        let _ = tab.move_selection(10);
+        assert_eq!(tab.selected_index, 2);
+
+        let _ = TabModule::update(&mut tab, LauncherMsg::QueryChanged("beta".into()), &mut ctx);
+        assert_eq!(tab.selected_index, 0);
+        let items = tab.visible_items();
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0], LauncherItem::App(a) if a.name == "Beta"));
+
+        let _ = TabModule::update(
+            &mut tab,
+            LauncherMsg::QueryChanged("nonexistent_xyz".into()),
+            &mut ctx,
+        );
+        assert_eq!(tab.selected_index, 0);
+        assert!(matches!(
+            tab.visible_items().first(),
+            Some(LauncherItem::ShellCommand(cmd)) if cmd == "nonexistent_xyz"
+        ));
+
+        let mut empty_tab = mk_test_tab(Vec::new());
+        let _ = empty_tab.move_selection(1);
+        assert_eq!(empty_tab.selected_index, 0);
+    }
+
+    #[test]
+    fn reopen_and_close_events_reset_stale_query_and_selection() {
+        use crate::core::events::EventBus;
+
+        let apps = vec![
+            mk_app("Alpha", "alpha", "First app"),
+            mk_app("Beta", "beta", "Second app"),
+        ];
+        let mut tab = mk_test_tab(apps);
+        let reg = SearchRegistry::new();
+        let tokens = mk_test_tokens();
+        let mut bus = EventBus::new();
+        let mut ctx = ModuleContext {
+            events: &mut bus,
+            tokens: &tokens,
+            search: &reg,
+            monitor: crate::core::module::MonitorInfo::default(),
+            drawer_open: true,
+            shaders_enabled: false,
+            shader_fps: 60,
+        };
+
+        let _ = TabModule::update(&mut tab, LauncherMsg::QueryChanged("alpha".into()), &mut ctx);
+        tab.selected_index = 1;
+        tab.action_menu_app = Some(mk_app("Alpha", "alpha", "First app"));
+        assert_eq!(tab.query, "alpha");
+
+        let _ = TabModule::on_event(
+            &mut tab,
+            &BusEvent::Core(CoreEvent::DrawerToggled(false)),
+            &mut ctx,
+        );
+        assert!(tab.query.is_empty());
+        assert_eq!(tab.selected_index, 0);
+        assert!(tab.action_menu_app.is_none());
+
+        let _ = TabModule::update(&mut tab, LauncherMsg::QueryChanged("beta".into()), &mut ctx);
+        tab.selected_index = 1;
+        let _ = TabModule::on_show(&mut tab, &mut ctx);
+        assert!(tab.query.is_empty());
+        assert_eq!(tab.selected_index, 0);
+
+        let _ = TabModule::update(&mut tab, LauncherMsg::QueryChanged("beta".into()), &mut ctx);
+        let _ = TabModule::on_event(
+            &mut tab,
+            &BusEvent::Core(CoreEvent::DrawerToggled(true)),
+            &mut ctx,
+        );
+        assert!(tab.query.is_empty());
+        assert_eq!(tab.selected_index, 0);
+    }
+
+    #[test]
+    fn submit_executes_selected_result_and_closes_drawer() {
+        use crate::core::events::EventBus;
+
+        let reg = SearchRegistry::new();
+        let executed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let executed_cb = Arc::clone(&executed);
+        reg.register(
+            SearchProvider::new(
+                "clipboard",
+                "Clipboard",
+                ["c"],
+                |_| {
+                    vec![
+                        SearchResult::new("First Clip", "clip-1").score(900),
+                        SearchResult::new("Second Clip", "clip-2").score(800),
+                    ]
+                },
+                move |action_id| {
+                    executed_cb.lock().unwrap().push(action_id.to_string());
+                },
+            )
+            .global(false),
+        );
+
+        let mut tab = mk_test_tab(Vec::new());
+        let tokens = mk_test_tokens();
+        let mut bus = EventBus::new();
+        {
+            let mut ctx = ModuleContext {
+                events: &mut bus,
+                tokens: &tokens,
+                search: &reg,
+                monitor: crate::core::module::MonitorInfo::default(),
+                drawer_open: true,
+                shaders_enabled: false,
+                shader_fps: 60,
+            };
+            let _ = TabModule::update(
+                &mut tab,
+                LauncherMsg::QueryChanged("c item".into()),
+                &mut ctx,
+            );
+            assert_eq!(tab.visible_items().len(), 2);
+
+            let _ = TabModule::on_event(
+                &mut tab,
+                &BusEvent::Custom {
+                    topic: "run:nav".to_string(),
+                    payload: "down".to_string(),
+                },
+                &mut ctx,
+            );
+            assert_eq!(tab.selected_index, 1);
+
+            let _ = TabModule::on_event(
+                &mut tab,
+                &BusEvent::Custom {
+                    topic: "run:submit".to_string(),
+                    payload: String::new(),
+                },
+                &mut ctx,
+            );
+        }
+
+        assert_eq!(*executed.lock().unwrap(), vec!["clip-2".to_string()]);
+        assert!(tab.query.is_empty());
+        assert_eq!(tab.selected_index, 0);
+        let drained = bus.drain();
+        assert!(drained
+            .iter()
+            .any(|e| matches!(e, BusEvent::Core(CoreEvent::DrawerToggled(false)))));
     }
 }

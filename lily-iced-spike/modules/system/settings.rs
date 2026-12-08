@@ -15,8 +15,9 @@ use crate::core::layout::{self, SlotId};
 use crate::core::module::{ModuleContext, ModuleKind};
 use crate::core::sounds;
 use crate::style::widgets::{
-    fav_item_btn, line_del_btn, plan_fmt_btn, primary_btn, score_badge, search_bar,
-    section_header, subnote, sys_card, themed_input, themed_scrollable,
+    accordion_header_btn, fav_item_btn, line_del_btn, plan_fmt_btn, primary_btn, score_badge,
+    search_bar, section_header, subnote, sys_card, themed_input, themed_scrollable,
+    themed_slider_f64,
 };
 use crate::style::StyleTokens;
 
@@ -1883,22 +1884,13 @@ impl SettingsState {
             return col;
         };
 
-        let hdr = fav_item_btn(
+        let hdr = accordion_header_btn(
             tokens,
-            row![
-                score_badge(tokens, if open { "▾" } else { "▸" }),
-                text(title)
-                    .size(tokens.fs(11.0))
-                    .color(tokens.fg_muted())
-                    .width(Length::Fill),
-                subnote(tokens, summary),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
             open,
+            title,
+            summary,
             SettingsMsg::ToggleSection(key),
-        )
-        .width(Length::Fill);
+        );
 
         let mut next = col.push(hdr);
         if open {
@@ -1925,18 +1917,31 @@ impl SettingsState {
             } else {
                 fam.clone()
             };
-            font_list = font_list.push(
+            let font_btn = if is_cur {
+                plan_fmt_btn(
+                    tokens,
+                    text(title)
+                        .font(iced::Font::with_name(*interned))
+                        .size(tokens.fs(12.0))
+                        .width(Length::Fill),
+                    true,
+                    SettingsMsg::SelectFont(fam.clone()),
+                )
+                .align_x(Alignment::Start)
+                .width(Length::Fill)
+            } else {
                 fav_item_btn(
                     tokens,
                     text(title)
                         .font(iced::Font::with_name(*interned))
                         .size(tokens.fs(12.0))
                         .width(Length::Fill),
-                    is_cur,
+                    false,
                     SettingsMsg::SelectFont(fam.clone()),
                 )
-                .width(Length::Fill),
-            );
+                .width(Length::Fill)
+            };
+            font_list = font_list.push(font_btn);
             count += 1;
             if count >= 40 {
                 break;
@@ -1957,10 +1962,9 @@ impl SettingsState {
                     score_badge(tokens, format!("{}%", self.font_scale_pct as i32)),
                 ]
                 .align_y(Alignment::Center),
-                slider(75.0..=150.0, self.font_scale_pct, SettingsMsg::FontScaleChanged)
+                themed_slider_f64(tokens, 75.0..=150.0, self.font_scale_pct, SettingsMsg::FontScaleChanged)
                     .step(1.0)
                     .on_release(SettingsMsg::FontScaleCommit)
-                    .style(tokens.slider_style())
                     .width(Length::Fill),
                 row![
                     themed_input(
@@ -2235,14 +2239,14 @@ impl SettingsState {
                     .align_y(Alignment::Center),
                 )
                 .push(
-                    slider(
+                    themed_slider_f64(
+                        tokens,
                         340.0..=560.0,
                         self.panel_width_draft,
                         SettingsMsg::PanelWidthChanged,
                     )
                     .step(4.0)
                     .on_release(SettingsMsg::PanelWidthCommit)
-                    .style(tokens.slider_style())
                     .width(Length::Fill),
                 );
         }
@@ -2860,12 +2864,11 @@ impl SettingsState {
                             score_badge(tokens, format!("{:.2}", sens)),
                         ]
                         .align_y(Alignment::Center),
-                        slider(-1.0..=1.0, sens, move |v| {
+                        themed_slider_f64(tokens, -1.0..=1.0, sens, move |v| {
                             SettingsMsg::DeviceSensChanged(dname_s.clone(), v)
                         })
                         .step(0.05)
                         .on_release(SettingsMsg::DeviceSensCommit(dname_c))
-                        .style(tokens.slider_style())
                         .width(Length::Fill),
                         subnote(tokens, "Acceleration Profile"),
                         choice_grid(
@@ -3016,12 +3019,11 @@ impl SettingsState {
                         ]
                         .align_y(Alignment::Center),
                         pre_row,
-                        slider(0.75..=2.50, cur_s, move |v| {
+                        themed_slider_f64(tokens, 0.75..=2.50, cur_s, move |v| {
                             SettingsMsg::MonitorScaleChanged(mname_s.clone(), v)
                         })
                         .step(0.01)
                         .on_release(SettingsMsg::MonitorScaleCommit(mname_c, cur_s))
-                        .style(tokens.slider_style())
                         .width(Length::Fill),
                     ]
                     .spacing(4),
@@ -3418,10 +3420,9 @@ where
             score_badge(tokens, val_label),
         ]
         .align_y(Alignment::Center),
-        slider(range, clamped, on_change)
+        themed_slider_f64(tokens, range, clamped, on_change)
             .step(step)
             .on_release(on_release)
-            .style(tokens.slider_style())
             .width(Length::Fill),
     ]
     .spacing(3)

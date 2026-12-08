@@ -21,6 +21,7 @@ use crate::shader::{active_shader_style_key, COLOR_GRADE_PRESETS};
 use crate::style::widgets::{
     fav_item_btn, line_del_btn, plan_fmt_btn, popover_card, primary_btn, score_badge,
     section_header, style_pack_preview_btn, subnote, sys_card, themed_input, themed_scrollable,
+    themed_slider,
 };
 use crate::style::{build_style_pack_previews_from_config, StylePackPreview, StyleTokens};
 
@@ -887,10 +888,9 @@ impl StylingState {
                         .size(tokens.fs(11.0))
                         .color(tokens.fg_muted())
                         .width(Length::FillPortion(2)),
-                    slider(0.35..=0.99, self.surface_alpha, StylingMsg::SurfaceAlphaChanged)
+                    themed_slider(tokens, 0.35..=0.99, self.surface_alpha, StylingMsg::SurfaceAlphaChanged)
                         .step(0.02_f32)
                         .on_release(StylingMsg::SurfaceAlphaCommit)
-                        .style(tokens.slider_style())
                         .width(Length::FillPortion(3)),
                 ]
                 .spacing(8)
@@ -902,10 +902,9 @@ impl StylingState {
                         .size(tokens.fs(11.0))
                         .color(tokens.fg_muted())
                         .width(Length::FillPortion(2)),
-                    slider(0.0..=1.0, self.rounding_scale, StylingMsg::RoundingScaleChanged)
+                    themed_slider(tokens, 0.0..=1.0, self.rounding_scale, StylingMsg::RoundingScaleChanged)
                         .step(0.05_f32)
                         .on_release(StylingMsg::RoundingScaleCommit)
-                        .style(tokens.slider_style())
                         .width(Length::FillPortion(3)),
                 ]
                 .spacing(8)
@@ -1424,10 +1423,9 @@ impl StylingState {
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-            slider(0.0..=1.0, self.sound_volume, StylingMsg::SoundVolumeChanged)
+            themed_slider(tokens, 0.0..=1.0, self.sound_volume, StylingMsg::SoundVolumeChanged)
                 .step(0.02_f32)
                 .on_release(StylingMsg::SoundVolumeCommit)
-                .style(tokens.slider_style())
                 .width(Length::Fill),
         ]
         .spacing(8);
