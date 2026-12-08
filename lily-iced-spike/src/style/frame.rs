@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -472,6 +472,7 @@ impl<'a, Message: Clone + 'a> StyledFrame<'a, Message> {
                     image: img.clone(),
                     radius: self.style.radius,
                     opacity: self.style.opacity,
+                    opacity_bits: None,
                     fit: ImageFit::Cover,
                 })
                 .width(Length::Fill)
@@ -1659,10 +1660,32 @@ pub fn rgba_image<'a, M: 'a>(
             image,
             radius: Radius::from(radius),
             opacity: 1.0,
+            opacity_bits: None,
             fit,
         })
         .width(Length::Fixed(width))
         .height(Length::Fixed(height)),
+    )
+}
+
+pub fn rgba_image_dynamic_opacity<'a, M: 'a>(
+    image: Arc<CachedBgImage>,
+    width: Length,
+    height: Length,
+    radius: Radius,
+    fit: ImageFit,
+    opacity_bits: Arc<AtomicU32>,
+) -> Element<'a, M> {
+    viewport_guarded(
+        iced::widget::shader(BgImageProgram {
+            image,
+            radius,
+            opacity: 1.0,
+            opacity_bits: Some(opacity_bits),
+            fit,
+        })
+        .width(width)
+        .height(height),
     )
 }
 
@@ -2044,6 +2067,7 @@ struct BgImageProgram {
     image: Arc<CachedBgImage>,
     radius: Radius,
     opacity: f32,
+    opacity_bits: Option<Arc<AtomicU32>>,
     fit: ImageFit,
 }
 
@@ -2057,10 +2081,15 @@ impl<Message> Program<Message> for BgImageProgram {
         _cursor: iced::mouse::Cursor,
         bounds: Rectangle,
     ) -> Self::Primitive {
+        let opacity = self
+            .opacity_bits
+            .as_ref()
+            .map(|bits| clamp_alpha(f32::from_bits(bits.load(Ordering::Relaxed))))
+            .unwrap_or(self.opacity);
         BgImagePrimitive {
             image: self.image.clone(),
             radius: self.radius,
-            opacity: self.opacity,
+            opacity,
             fit: self.fit,
             bounds_size: [bounds.width.max(1.0), bounds.height.max(1.0)],
         }

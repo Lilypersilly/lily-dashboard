@@ -1,0 +1,49 @@
+# lily-iced-spike — Animation & Visual Polish Tracker
+
+## Motion Architecture & Invariants (Do Not Break)
+- Engine: Iced + wgpu Wayland layer-shell, monitor-Hz delta-time (never hardcoded 60fps).
+- Zero-Idle Law: Strict 0 Hz idle via `Subscription::none()` when settled. Micro-animations MUST live in widget-local `State` (`MotionValue` / `AnimFloat`), advance on `window::Event::RedrawRequested(now)`, and snap + stop requesting frames once within epsilon.
+- Tone & Feel: Tactile, dark-charcoal, tight and weighted (zero floaty overshoot). Prefer 80–160ms ease-out / exponential decay over bouncy springs.
+- Adaptive Blur Note: Hyprland blur temporarily dropping during drawer open/close slides is intentional ("adaptive motion optimization") — keeps slide-in/out locked at monitor Hz.
+- `Run` Focus Stability: Never alter the widget-tree structure around `Run`'s search `text_input` between animating and settled states (breaks Iced `text_input::State` focus).
+- `media_popout` Exclusion: `media_popout` was intentionally reverted to stay anchored, non-movable, and non-pinnable. All other pop-out windows remain movable and pinnable. Do NOT re-enable moving/pinning on `media_popout`.
+- `Music` Row Indicator: The left vertical colored accent bar on `Music` rows is intentional (color indicates song vs. album vs. playlist). Do not remove or alter it.
+
+## Implemented [x]
+- [x] Drawer, edge-handle, tab, and detail-pane slide transitions (monitor-Hz).
+- [x] Shared widget-local `MotionValue` / `AnimFloat` core (0 Hz idle on settle).
+- [x] Smooth hover, press, and active color fades on shared buttons, sidebar tabs, sub-tab rows, workspace pills, and power controls (~110–140ms).
+- [x] Gliding active sidebar tab accent indicator (~120ms, snaps on initial mount, 0 Hz idle on settle).
+- [x] Gliding top Hyprland workspace active pill (~110–120ms, snaps on initial mount / workspace list change).
+- [x] `AnimatedToggler` sliding thumb + track color crossfade (~150ms).
+- [x] `Revealer` vertical height + clipping accordions (`Settings` sections & sidebar `Misc` group).
+- [x] `AnimatedChevron` monochrome `▸` -> `▾` rotation synced directly to `Revealer` progress (~170ms) in `Settings` and sidebar `Misc`.
+- [x] Visual depth & contrast pass: dark charcoal button tones, muted plum tonal accents, flat high-contrast accordion headers, recessed input wells, soft drop shadows on floating layers.
+- [x] Tactile press depth & slider hover/drag thumb feedback.
+- [x] Tactile action confirmation pulse (~260ms one-shot ease-out) on `Save`, `Reload File`, and `Clipboard` copy actions.
+- [x] Animated `text_input` focus rings (~110ms).
+- [x] Fading slim overlay scrollbars (appear on hover/scroll, fade to 0 Hz idle).
+- [x] Micro-entrance on `stack!` popups (subtle vertical settle + opacity fade).
+- [x] Ultra-tight interpolated mouse-wheel scrolling (`ScrollDelta::Lines` exponential decay ~70–90ms; `ScrollDelta::Pixels` passed 1:1; cancels cleanly on scrollbar drag or programmatic jump).
+- [x] `FadeInImage` async thumbnail opacity crossfade (~120ms) when decoded art replaces placeholders in `Music` and `Wallpapers` (already-cached art renders at 1.0 immediately).
+- [x] `SmoothBar` smoothly lerped progress/meter fills (~90ms decay) for `OSD` volume/brightness, `Overview` / sidebar gauges, and passive `Music` progress (bypassed 1:1 while manually dragging).
+- [x] Smooth vertical stack reflow in `notifications` (exiting toast height/opacity collapse ~140ms before removal; clears `WlRegion` and drops to 0 Hz idle when empty).
+- [x] Movable & pinnable pop-out windows with dashboard-coupled visibility, ~100ms opacity + 4px settle hide/restore fades, clean `WlRegion` clearing, and tactile pin-button toggle feedback (strictly excluding `media_popout`).
+- [x] `--tab run` keybind (`SUPER + SPACE`) auto-focus & drawer-settle keyboard focus handoff.
+- [x] `Music` async thumbnail loading/decoding fix (preserving song/album/playlist left accent bar).
+- [x] WGSL/GLSL style shaders + global `u_click` reactive ripples across main panel and popups/pop-outs.
+
+## Remaining Polish (Post-Reset) [ ]
+- [ ] Gliding keyboard selection highlight in `Run` & `Clipboard` (~80–90ms vertical slide on Up/Down arrows; instant snap on filter/list reset; preserve `Run` input tree stability).
+- [ ] Gliding active accent pill for horizontal segmented pickers (`1 / 2 / 3 Buttons`, etc., ~120ms).
+
+## Maintenance & Backlog [ ]
+- [ ] Documentation consolidation (`lily-iced-spike/README.md`, `lily-iced-spike/GUIDE`, and root `README.md` intro section).
+- [ ] Periodic unit test audit (prune brittle/redundant tests while keeping 0 Hz idle, state-machine, and parser invariants).
+- [ ] Subtle tab / `System` sub-page content crossfade (~100ms opacity + 4–6px nudge; keep `Run` input tree path stable).
+
+## Explicitly Avoid (Anti-Patterns)
+- No global 60Hz/144Hz animation ticker subscriptions while idle.
+- No floaty/long-coasting scroll momentum or bouncy elastic overshoots on utility controls.
+- No `xdg_popup` (always use `stack!` overlays) and no color emojis in UI chrome.
+- Never make `media_popout` movable or pinnable.

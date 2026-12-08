@@ -37,6 +37,7 @@ use crate::style::widgets::{
     search_bar, section_header, subnote, sys_card, themed_scrollable,
 };
 use crate::style::StyleTokens;
+use crate::widgets::confirm_pulse;
 
 pub const CLIPBOARD_INPUT_ID: &str = "clipboard-search-input";
 
@@ -497,7 +498,7 @@ impl TabModule for ClipboardTab {
                     copy_payload_to_clipboard(item.payload.clone());
                     ctx.play_sound("button_click");
                     self.copied_id = Some(id);
-                    self.copied_gen = self.copied_gen.wrapping_add(1);
+                    self.copied_gen = self.copied_gen.wrapping_add(1).max(1);
                     let gen = self.copied_gen;
                     return Task::perform(
                         async move {
@@ -730,7 +731,16 @@ impl ClipboardTab {
         )
         .width(Length::Fill);
 
-        mouse_area(main_btn)
+        let pulse_gen = if self.copied_id == Some(item.id) {
+            self.copied_gen
+        } else {
+            0
+        };
+        let pulsed_btn = confirm_pulse(main_btn, pulse_gen, tokens.contrast_accent2())
+            .key(item.id)
+            .radius(tokens.button_radius);
+
+        mouse_area(pulsed_btn)
             .on_right_press(ClipboardMsg::OpenActionMenu(item.id))
             .into()
     }

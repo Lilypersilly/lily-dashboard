@@ -764,6 +764,8 @@ pub fn wrap_element_with_style_shaders_clipped<'a, M: Clone + 'a>(
         .clip(true)
         .style(container::transparent);
         layers = layers.push(backdrop_layer);
+    } else {
+        layers = layers.push(Space::new().width(Length::Fixed(0.0)).height(Length::Fixed(0.0)));
     }
     layers = layers.push(content_layer);
     if has_visible_shader && tokens.overlay_shader.is_some() {

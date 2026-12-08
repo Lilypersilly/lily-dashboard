@@ -45,14 +45,14 @@ use crate::core::module::{
 use crate::core::storage::write_atomic;
 use crate::core::{bin_exists, home_dir, lily_config_dir};
 use crate::style::frame::{
-    make_cached_bg_image, rgba_image, CachedBgImage, FrameStyle, ImageFit, StyledFrame,
+    make_cached_bg_image, CachedBgImage, FrameStyle, ImageFit, StyledFrame,
 };
 use crate::style::widgets::{
     fav_item_btn, icon_text, line_del_btn, plan_fmt_btn, popover_card, primary_btn, score_badge,
     search_bar, section_header, subnote, sys_card, themed_input, themed_scrollable, themed_slider,
-    themed_slider_f64,
 };
 use crate::style::StyleTokens;
+use crate::widgets::{fade_in_image, smooth_scrubber};
 
 pub const MUSIC_SEARCH_INPUT_ID: &str = "music-search-input";
 const MPV_SOCKET: &str = "/tmp/lily-ymusic-mpv.sock";
@@ -3936,19 +3936,20 @@ impl TabModule for MusicTab {
 
 impl MusicTab {
     fn view_thumb<'a>(&'a self, tokens: &'a StyleTokens, url: &str) -> Element<'a, MusicMsg> {
-        if !url.is_empty() {
-            if let Some(img) = self.thumb_cache.get(url) {
-                if validate_rgba_thumb(img.width, img.height, &img.rgba) {
-                    return rgba_image(Arc::clone(img), 36.0, 36.0, 6.0, ImageFit::Cover);
-                }
-            }
-        }
+        let cached = if !url.is_empty() {
+            self.thumb_cache
+                .get(url)
+                .filter(|img| validate_rgba_thumb(img.width, img.height, &img.rgba))
+                .cloned()
+        } else {
+            None
+        };
 
         let mut style = FrameStyle::default();
         style.radius = Radius::from(6.0);
         style.background = Some(Background::Color(tokens.bg_recessed(1.0)));
 
-        StyledFrame::new(
+        let placeholder = StyledFrame::new(
             icon_text(tokens, "󰝚", 14.0)
                 .color(tokens.accent2(0.85)),
         )
@@ -3956,8 +3957,18 @@ impl MusicTab {
         .height(Length::Fixed(36.0))
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(style)
-        .into()
+        .style(style);
+
+        let img = fade_in_image(cached, placeholder)
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(36.0))
+            .radius(6.0)
+            .fit(ImageFit::Cover);
+        if !url.is_empty() {
+            img.key(url).into()
+        } else {
+            img.into()
+        }
     }
 
     fn view_kind_bar<'a>(&'a self, tokens: &'a StyleTokens, kind: MediaKind) -> Element<'a, MusicMsg> {
@@ -4528,7 +4539,13 @@ impl MusicTab {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        let seek_slider = themed_slider_f64(tokens, 0.0..=dur, pos, MusicMsg::SeekTo)
+        let track_key = self
+            .current_track
+            .as_ref()
+            .map(|t| t.id.as_str())
+            .unwrap_or("");
+        let seek_slider = smooth_scrubber(tokens, 0.0..=dur, pos, MusicMsg::SeekTo)
+            .key(track_key)
             .step(1.0)
             .width(Length::Fill);
 

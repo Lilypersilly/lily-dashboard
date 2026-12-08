@@ -15,13 +15,14 @@ use crate::core::events::CoreEvent;
 use crate::core::module::ModuleContext;
 use crate::core::themes;
 use crate::style::frame::{
-    make_cached_bg_image, CachedBgImage, FrameStyle, PerSideBorders, StyledFrame,
+    make_cached_bg_image, CachedBgImage, FrameStyle, ImageFit, PerSideBorders, StyledFrame,
 };
 use crate::style::widgets::{
     fav_item_btn, icon_text, plan_fmt_btn, popover_card, score_badge, section_header, subnote,
     wall_tile_btn,
 };
 use crate::style::StyleTokens;
+use crate::widgets::fade_in_image;
 
 pub const WALL_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 const THUMB_W: u32 = 166;
@@ -735,33 +736,36 @@ impl WallpapersState {
             let mut r = row![].spacing(8);
             for wall in chunk {
                 let thumb = self.thumbs.get(&wall.path).cloned();
-                let thumb_frame = StyledFrame::new(if thumb.is_some() {
-                    Element::from(Space::new().width(Length::Fill).height(Length::Fixed(94.0)))
-                } else {
-                    container(icon_text(tokens, "󰸉", 20.0).color(tokens.fg_muted()))
-                        .width(Length::Fill)
-                        .height(Length::Fixed(94.0))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .into()
-                })
-                .width(Length::Fill)
-                .height(Length::Fixed(94.0))
-                .clip(true)
-                .style(FrameStyle {
-                    background: Some(Background::Color(tokens.bg_recessed(1.0))),
-                    background_image: thumb,
-                    borders: PerSideBorders::uniform(
-                        1.0,
-                        if wall.is_active {
-                            tokens.accent2(0.85)
-                        } else {
-                            tokens.selection(1.0)
-                        },
-                    ),
-                    radius: border::Radius::from((8.0 * tokens.rounding_scale).max(0.0)),
-                    ..FrameStyle::default()
-                });
+                let radius = border::Radius::from((8.0 * tokens.rounding_scale).max(0.0));
+                let placeholder = container(icon_text(tokens, "󰸉", 20.0).color(tokens.fg_muted()))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(94.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center);
+                let thumb_el = fade_in_image(thumb, placeholder)
+                    .key(&wall.path)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(94.0))
+                    .radius(radius)
+                    .fit(ImageFit::Cover);
+                let thumb_frame = StyledFrame::new(thumb_el)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(94.0))
+                    .clip(true)
+                    .style(FrameStyle {
+                        background: Some(Background::Color(tokens.bg_recessed(1.0))),
+                        background_image: None,
+                        borders: PerSideBorders::uniform(
+                            1.0,
+                            if wall.is_active {
+                                tokens.accent2(0.85)
+                            } else {
+                                tokens.selection(1.0)
+                            },
+                        ),
+                        radius,
+                        ..FrameStyle::default()
+                    });
 
                 let mut meta_row = row![
                     text(&wall.name)

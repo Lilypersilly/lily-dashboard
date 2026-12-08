@@ -840,17 +840,14 @@ impl TabModule for LauncherTab {
         .width(Length::Fill)
         .height(Length::Fill);
 
+        let mut root = stack![base];
         if let Some(ref target) = self.action_menu_app {
             let dismiss_layer = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
                 .on_press(LauncherMsg::CloseActionMenu);
             let menu = self.view_action_overlay(tokens, target);
-            stack![base, dismiss_layer, menu]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            base.into()
+            root = root.push(dismiss_layer).push(menu);
         }
+        root.width(Length::Fill).height(Length::Fill).into()
     }
 
     fn subscription(&self, _drawer_open: bool) -> Subscription<Self::Message> {

@@ -1,4 +1,159 @@
 ================================================================================
+
+                  LILY DASHBOARD — PATCH NOTES
+
+Version 7 (2026-12-08)
+
+================================================================================
+
+
+
+FEATURE 1: ZERO-IDLE MICRO-ANIMATION ENGINE & TACTILE UI POLISH (`lily-iced-spike`)
+
+================================================================================
+
+
+
+- **Widget-Local Motion Core (`lily-iced-spike/src/widgets/`)**:
+
+  - Built a shared widget-local `MotionValue` / `AnimFloat` animation core
+
+    driven by monitor-Hz delta-time on `window::Event::RedrawRequested(now)`,
+
+    snapping cleanly within epsilon and halting redraw requests immediately to
+
+    preserve strict `0 Hz` idle (`Subscription::none()` when settled).
+
+  - Added smooth hover, press, and active color fades (~110–140ms) across
+
+    shared buttons, sidebar tabs, sub-tab rows, workspace pills, and power
+
+    controls, plus tactile press depth and slider hover/drag thumb feedback.
+
+  - Added `AnimatedToggler` (sliding thumb + track color crossfade, ~150ms),
+
+    `Revealer` vertical height + clipping accordions (`Settings` sections and
+
+    sidebar `Misc` group), and monochrome `AnimatedChevron` (`▸` -> `▾`,
+
+    ~170ms) rotating in lockstep with `Revealer` progress.
+
+  - Added gliding active indicators for the sidebar tab rail (~120ms) and top
+
+    Hyprland workspace strip (~110–120ms) that snap cleanly on initial mount
+
+    or workspace list changes.
+
+  - Added `FadeInImage` (~120ms opacity crossfade when freshly decoded `Music`
+
+    album art and `Wallpapers` previews replace placeholders; already-cached
+
+    images render immediately at `1.0`).
+
+  - Added `SmoothBar` (~90ms exponential decay, zero overshoot) for `OSD`
+
+    volume/brightness bars, `Overview` / sidebar gauges, and passive `Music`
+
+    progress updates, automatically bypassing interpolation 1:1 during manual
+
+    dragging/scrubbing.
+
+  - Added ultra-tight interpolated mouse-wheel scrolling (`smooth_scrollable`:
+
+    ~70–90ms exponential decay on `ScrollDelta::Lines`, 1:1 passthrough on
+
+    `ScrollDelta::Pixels`, cancelling cleanly on scrollbar drags or
+
+    programmatic jumps).
+
+  - Added a lightweight one-shot tactile confirmation pulse (~260ms ease-out)
+
+    for `Save`, `Reload File`, and `Clipboard` copy actions.
+
+
+
+FEATURE 2: VISUAL DEPTH, CONTRAST & FLOATING SURFACE TRANSITIONS
+
+================================================================================
+
+
+
+- **Borderless Tonal Depth & Overlay Polish (`lily-iced-spike/src/style/`,
+
+  `src/chrome/`)**:
+
+  - Refined dark charcoal button tones, muted plum tonal accents, flat
+
+    high-contrast accordion headers, recessed input/status wells, and soft
+
+    drop shadows + hairline highlights on floating `stack!` popups and
+
+    pop-out windows.
+
+  - Added animated `text_input` focus rings (~110ms), fading slim overlay
+
+    scrollbars (appear on hover/scroll without shifting layout, fade to
+
+    `0 Hz` idle), and subtle vertical-settle + opacity micro-entrances
+
+    (~100ms) on `stack!` popups.
+
+
+
+- **Notification Stack Reflow & Pop-Out Transitions
+
+  (`lily-iced-spike/src/surfaces/notifications.rs`, `src/surfaces/`,
+
+  `src/main.rs`)**:
+
+  - Added smooth vertical stack reflow to `notifications`: dismissing or
+
+    expiring toasts collapse height and opacity (~140ms) with clean clipping
+
+    before removal so remaining toasts glide into place, clearing `WlRegion`
+
+    and dropping to `0 Hz` idle once empty.
+
+  - Added ~100ms opacity + 4px settle hide/restore fades (with clean
+
+    `WlRegion` clearing when hidden) and tactile monochrome pin-button toggle
+
+    feedback on movable/pinnable pop-out windows.
+
+  - Kept `media_popout` intentionally anchored, non-movable, and non-pinnable.
+
+
+
+BUG FIXES (`lily-iced-spike`)
+
+================================================================================
+
+
+
+- **`--tab run` Keybind Auto-Focus & Drawer-Settle Handoff
+
+  (`lily-iced-spike/src/main.rs`, `modules/run.rs`)**:
+
+  - Fixed opening the `Run` launcher from a closed state via keybind
+
+    (`SUPER + SPACE` / `--tab run`) losing keyboard focus after ~0.5s when
+
+    the drawer slide-in settled. Stabilized the `text_input` widget-tree path
+
+    and Wayland keyboard focus handoff so typing and pressing `Enter` works
+
+    immediately with zero mouse interaction.
+
+
+
+- **`Music` Async Thumbnail Loading (`lily-iced-spike/modules/music.rs`)**:
+
+  - Fixed album thumbnails stalling on the `♫` placeholder past the first few
+
+    tracks in large YouTube Music playlists while preserving the color-coded
+
+    left vertical indicator bar (song / album / playlist).
+================================================================================
                   LILY DASHBOARD — PATCH NOTES
 Version 6 (2026-12-08)
 ================================================================================

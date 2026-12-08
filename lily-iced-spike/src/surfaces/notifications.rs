@@ -17,13 +17,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::mouse;
+use iced::advanced::overlay;
+use iced::advanced::renderer;
+use iced::advanced::widget::tree::{self, Tree};
+use iced::advanced::widget::Operation;
+use iced::advanced::{Clipboard, Shell, Widget};
 use iced::futures::channel::mpsc as futures_mpsc;
 use iced::widget::{button, column, container, mouse_area, row, text, Space};
 use iced::window::Id;
 use iced::{
-    border, stream, Alignment, Background, Border, Color, Element, Length, Subscription, Task,
+    border, stream, Alignment, Background, Border, Color, Element, Event, Length, Rectangle, Size,
+    Subscription, Task, Vector,
 };
 use iced_exwlshell::reexport::{
     Anchor, KeyboardInteractivity, Layer, LayerSize, Margin, NewLayerShellSettings, OutputOption,
@@ -45,6 +53,7 @@ use crate::style::frame::{
     load_bg_image_cached, make_cached_bg_image, CachedBgImage, FrameStyle, PerSideBorders,
     StyledFrame,
 };
+use crate::style::motion::{clamp_alpha, scale_color_alpha, with_popup_opacity, MotionValue};
 use crate::style::widgets::{icon_text, line_del_btn, plan_fmt_btn, subnote, themed_scrollable};
 use crate::style::StyleTokens;
 use crate::surfaces::async_sleep;
@@ -53,6 +62,7 @@ pub const NOTIF_TOAST_NAMESPACE: &str = "lily-iced-notifications";
 pub const NOTIF_CENTER_NAMESPACE: &str = "lily-iced-notification-center";
 pub const TOAST_WIDTH: u32 = 360;
 pub const TOAST_GAP: i32 = 10;
+pub const TOAST_EXIT_DURATION: Duration = Duration::from_millis(140);
 pub const CENTER_WIDTH: u32 = 380;
 pub const CENTER_MAX_HEIGHT: u32 = 640;
 
@@ -60,6 +70,8 @@ const DBUS_NAME: &str = "org.freedesktop.Notifications";
 const DBUS_PATH: &str = "/org/freedesktop/Notifications";
 const MAX_IMAGE_DIM: i32 = 512;
 const COPIED_BADGE_MS: u64 = 1400;
+const EXIT_BLUR_MIN_HEIGHT: i32 = 4;
+const EXIT_BLUR_MIN_OPACITY: f32 = 0.12;
 
 // ==========================================
 // 1. PUBLIC STATUS & LOCK-FREE STATE
@@ -1241,6 +1253,31 @@ struct LiveToast {
     timeout_ms: u32,
     timeout_gen: u64,
     hovered: bool,
+    exiting: bool,
+    collapse_motion: MotionValue,
+}
+
+impl LiveToast {
+    fn collapse_factor(&self) -> f32 {
+        if self.exiting {
+            clamp_alpha(self.collapse_motion.value())
+        } else {
+            1.0
+        }
+    }
+
+    fn visible_height(&self) -> f32 {
+        (self.height as f32 * self.collapse_factor())
+            .round()
+            .max(0.0)
+    }
+
+    fn start_exit(&mut self) {
+        self.exiting = true;
+        self.hovered = false;
+        self.timeout_gen = self.timeout_gen.wrapping_add(1);
+        self.collapse_motion = MotionValue::starting_from(1.0, 0.0, TOAST_EXIT_DURATION);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1292,7 +1329,13 @@ pub enum NotifAction {
         id: Id,
         corner: String,
         height: u32,
-        rects: Vec<ResolvedRect>,
+        input_rects: Vec<ResolvedRect>,
+        blur_rects: Vec<ResolvedRect>,
+    },
+    UpdateToastRegions {
+        id: Id,
+        input_rects: Vec<ResolvedRect>,
+        blur_rects: Vec<ResolvedRect>,
     },
     CloseToast(Id),
     SpawnCenter {
@@ -1322,6 +1365,9 @@ pub struct NotificationsState {
     copied_gen_seq: u64,
     center_open: bool,
     last_toast_size: (u32, u32),
+    last_toast_corner: String,
+    last_toast_input_rects: Vec<ResolvedRect>,
+    last_toast_blur_rects: Vec<ResolvedRect>,
     last_center_height: u32,
 }
 
@@ -1347,6 +1393,9 @@ impl NotificationsState {
             copied_gen_seq: 0,
             center_open: false,
             last_toast_size: (0, 0),
+            last_toast_corner: String::new(),
+            last_toast_input_rects: Vec::new(),
+            last_toast_blur_rects: Vec::new(),
             last_center_height: 0,
         }
     }
@@ -1359,9 +1408,16 @@ impl NotificationsState {
         self.center_open
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.live_toasts.iter().any(|t| t.exiting)
+    }
+
     pub fn handle_toast_window_closed(&mut self) {
         self.toast_window_id = None;
         self.last_toast_size = (0, 0);
+        self.last_toast_corner.clear();
+        self.last_toast_input_rects.clear();
+        self.last_toast_blur_rects.clear();
         for t in &mut self.live_toasts {
             t.timeout_gen = t.timeout_gen.wrapping_add(1);
         }
@@ -1385,29 +1441,127 @@ impl NotificationsState {
         }
     }
 
+    /// Computes ordered `(toast_idx, collapse_factor, visible_height_px, gap_after_px)`
+    /// entries so collapsing any toast smoothly shrinks both its height and adjacent gap.
+    fn ordered_toast_layout_entries(&self) -> Vec<(usize, f32, i32, i32)> {
+        let indices = self.ordered_toast_indices();
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        let factors: Vec<f32> = indices
+            .iter()
+            .map(|&idx| self.live_toasts[idx].collapse_factor())
+            .collect();
+        let anchor = indices
+            .iter()
+            .position(|&idx| !self.live_toasts[idx].exiting)
+            .unwrap_or_else(|| {
+                factors
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
+
+        let mut entries = Vec::with_capacity(indices.len());
+        for (pos, &idx) in indices.iter().enumerate() {
+            let factor = factors[pos];
+            let vis_h_px = self.live_toasts[idx].visible_height() as i32;
+            let gap_after_px = if pos + 1 < indices.len() {
+                let gf = if pos < anchor {
+                    factors[pos]
+                } else {
+                    factors[pos + 1]
+                };
+                (TOAST_GAP as f32 * gf).round().max(0.0) as i32
+            } else {
+                0
+            };
+            entries.push((idx, factor, vis_h_px, gap_after_px));
+        }
+        entries
+    }
+
     /// Computes total toast-stack window height and exact per-toast `ResolvedRect`s,
     /// preserving 10px transparent click-through gaps between stacked cards.
     pub fn toast_card_rects(&self) -> (u32, Vec<ResolvedRect>) {
-        let indices = self.ordered_toast_indices();
-        if indices.is_empty() {
+        let entries = self.ordered_toast_layout_entries();
+        if entries.is_empty() {
             return (0, Vec::new());
         }
-        let mut rects = Vec::with_capacity(indices.len());
+        let mut rects = Vec::with_capacity(entries.len());
         let mut y: i32 = 0;
-        for (pos, idx) in indices.iter().enumerate() {
-            let h = self.live_toasts[*idx].height as i32;
-            rects.push(ResolvedRect {
-                x: 0,
-                y,
-                w: TOAST_WIDTH as i32,
-                h,
-            });
-            y += h;
-            if pos + 1 < indices.len() {
-                y += TOAST_GAP;
+        for (_, _, vis_h, gap_after) in entries {
+            if vis_h > 0 {
+                rects.push(ResolvedRect {
+                    x: 0,
+                    y,
+                    w: TOAST_WIDTH as i32,
+                    h: vis_h,
+                });
             }
+            y += vis_h + gap_after;
         }
         (y.max(1) as u32, rects)
+    }
+
+    fn toast_surface_regions_for_height(
+        &self,
+        surface_height_override: Option<u32>,
+    ) -> (u32, Vec<ResolvedRect>, Vec<ResolvedRect>) {
+        let entries = self.ordered_toast_layout_entries();
+        if entries.is_empty() {
+            return (0, Vec::new(), Vec::new());
+        }
+        let stack_h: u32 = entries
+            .iter()
+            .map(|(_, _, vis_h, gap_after)| (*vis_h + *gap_after).max(0) as u32)
+            .sum();
+        let surface_h = surface_height_override
+            .unwrap_or_else(|| self.last_toast_size.1.max(stack_h))
+            .max(1);
+        let is_bottom = self.corner.trim().to_ascii_lowercase().starts_with("bottom");
+        let y_offset = if is_bottom {
+            (surface_h as i32 - stack_h as i32).max(0)
+        } else {
+            0
+        };
+
+        let mut input_rects = Vec::with_capacity(entries.len());
+        let mut blur_rects = Vec::with_capacity(entries.len());
+        let mut y = y_offset;
+        for (idx, factor, vis_h, gap_after) in entries {
+            let toast = &self.live_toasts[idx];
+            if !toast.exiting && vis_h > 0 {
+                let rect = ResolvedRect {
+                    x: 0,
+                    y,
+                    w: TOAST_WIDTH as i32,
+                    h: vis_h,
+                };
+                input_rects.push(rect);
+                blur_rects.push(rect);
+            } else if toast.exiting
+                && vis_h >= EXIT_BLUR_MIN_HEIGHT
+                && factor >= EXIT_BLUR_MIN_OPACITY
+            {
+                blur_rects.push(ResolvedRect {
+                    x: 0,
+                    y,
+                    w: TOAST_WIDTH as i32,
+                    h: vis_h,
+                });
+            }
+            y += vis_h + gap_after;
+        }
+        (stack_h, input_rects, blur_rects)
+    }
+
+    /// Computes `(stack_height, input_rects, blur_rects)` relative to the current toast surface.
+    /// Exiting toasts are immediately excluded from `input_rects` so clicks pass through.
+    pub fn toast_surface_regions(&self) -> (u32, Vec<ResolvedRect>, Vec<ResolvedRect>) {
+        self.toast_surface_regions_for_height(None)
     }
 
     pub fn center_height(&self) -> u32 {
@@ -1427,28 +1581,89 @@ impl NotificationsState {
     fn sync_toast_window_action(&mut self) -> NotifAction {
         if self.live_toasts.is_empty() {
             self.last_toast_size = (0, 0);
+            self.last_toast_corner.clear();
+            self.last_toast_input_rects.clear();
+            self.last_toast_blur_rects.clear();
             if let Some(id) = self.toast_window_id.take() {
                 return NotifAction::CloseToast(id);
             }
             return NotifAction::None;
         }
-        let (h, rects) = self.toast_card_rects();
+
+        let entries = self.ordered_toast_layout_entries();
+        let stack_h: u32 = entries
+            .iter()
+            .map(|(_, _, vis_h, gap_after)| (*vis_h + *gap_after).max(0) as u32)
+            .sum();
+
         match self.toast_window_id {
             None => {
-                self.last_toast_size = (TOAST_WIDTH, h);
+                let target_h = stack_h.max(1);
+                let (_, input_rects, blur_rects) =
+                    self.toast_surface_regions_for_height(Some(target_h));
+                self.last_toast_size = (TOAST_WIDTH, target_h);
+                self.last_toast_corner = self.corner.clone();
+                self.last_toast_input_rects = input_rects;
+                self.last_toast_blur_rects = blur_rects.clone();
                 NotifAction::SpawnToast {
                     corner: self.corner.clone(),
-                    height: h,
-                    rects,
+                    height: target_h,
+                    rects: blur_rects,
                 }
             }
             Some(id) => {
-                self.last_toast_size = (TOAST_WIDTH, h);
-                NotifAction::UpdateToast {
-                    id,
-                    corner: self.corner.clone(),
-                    height: h,
-                    rects,
+                if self.is_animating() {
+                    let target_h = self.last_toast_size.1.max(stack_h).max(1);
+                    let (_, input_rects, blur_rects) =
+                        self.toast_surface_regions_for_height(Some(target_h));
+                    if target_h > self.last_toast_size.1 || self.last_toast_corner != self.corner {
+                        self.last_toast_size = (TOAST_WIDTH, target_h);
+                        self.last_toast_corner = self.corner.clone();
+                        self.last_toast_input_rects = input_rects.clone();
+                        self.last_toast_blur_rects = blur_rects.clone();
+                        NotifAction::UpdateToast {
+                            id,
+                            corner: self.corner.clone(),
+                            height: target_h,
+                            input_rects,
+                            blur_rects,
+                        }
+                    } else if input_rects != self.last_toast_input_rects
+                        || blur_rects != self.last_toast_blur_rects
+                    {
+                        self.last_toast_input_rects = input_rects.clone();
+                        self.last_toast_blur_rects = blur_rects.clone();
+                        NotifAction::UpdateToastRegions {
+                            id,
+                            input_rects,
+                            blur_rects,
+                        }
+                    } else {
+                        NotifAction::None
+                    }
+                } else {
+                    let target_h = stack_h.max(1);
+                    let (_, input_rects, blur_rects) =
+                        self.toast_surface_regions_for_height(Some(target_h));
+                    if target_h != self.last_toast_size.1
+                        || self.last_toast_corner != self.corner
+                        || input_rects != self.last_toast_input_rects
+                        || blur_rects != self.last_toast_blur_rects
+                    {
+                        self.last_toast_size = (TOAST_WIDTH, target_h);
+                        self.last_toast_corner = self.corner.clone();
+                        self.last_toast_input_rects = input_rects.clone();
+                        self.last_toast_blur_rects = blur_rects.clone();
+                        NotifAction::UpdateToast {
+                            id,
+                            corner: self.corner.clone(),
+                            height: target_h,
+                            input_rects,
+                            blur_rects,
+                        }
+                    } else {
+                        NotifAction::None
+                    }
                 }
             }
         }
@@ -1485,21 +1700,45 @@ impl NotificationsState {
 
     fn clear_live_toasts(&mut self, emit_closed: bool) -> NotifAction {
         for t in self.live_toasts.drain(..) {
-            if emit_closed {
+            if emit_closed && !t.exiting {
                 send_worker_cmd(WorkerCmd::EmitClosed(t.record.id, 2));
             }
         }
         self.sync_toast_window_action()
     }
 
+    fn start_exit_toast(&mut self, id: u32, reason: u32) -> bool {
+        let Some(toast) = self.live_toasts.iter_mut().find(|t| t.record.id == id) else {
+            return false;
+        };
+        if toast.exiting {
+            return false;
+        }
+        toast.start_exit();
+        send_worker_cmd(WorkerCmd::EmitClosed(id, reason));
+        true
+    }
+
     fn dismiss_toast(&mut self, id: u32, reason: u32) -> NotifAction {
-        if let Some(pos) = self.live_toasts.iter().position(|t| t.record.id == id) {
-            self.live_toasts.remove(pos);
-            send_worker_cmd(WorkerCmd::EmitClosed(id, reason));
+        if self.start_exit_toast(id, reason) {
             self.sync_toast_window_action()
         } else {
             NotifAction::None
         }
+    }
+
+    pub fn tick_animations(&mut self, now: Instant) -> NotifAction {
+        if !self.is_animating() {
+            return NotifAction::None;
+        }
+        for toast in &mut self.live_toasts {
+            if toast.exiting {
+                let _ = toast.collapse_motion.advance(now);
+            }
+        }
+        self.live_toasts
+            .retain(|t| !t.exiting || t.collapse_motion.is_animating());
+        self.sync_toast_window_action()
     }
 
     fn handle_incoming(&mut self, incoming: IncomingNotification) -> (Task<NotifMsg>, NotifAction) {
@@ -1565,9 +1804,13 @@ impl NotificationsState {
             }
 
             let max_visible = cfg.notifications.max_visible_toasts.max(1);
-            while self.live_toasts.len() >= max_visible {
-                let oldest = self.live_toasts.remove(0);
-                send_worker_cmd(WorkerCmd::EmitClosed(oldest.record.id, 1));
+            while self.live_toasts.iter().filter(|t| !t.exiting).count() >= max_visible {
+                if let Some(pos) = self.live_toasts.iter().position(|t| !t.exiting) {
+                    let oldest = self.live_toasts.remove(pos);
+                    send_worker_cmd(WorkerCmd::EmitClosed(oldest.record.id, 1));
+                } else {
+                    break;
+                }
             }
 
             let height = estimate_toast_height(&record);
@@ -1579,6 +1822,8 @@ impl NotificationsState {
                 timeout_ms,
                 timeout_gen: gen,
                 hovered: false,
+                exiting: false,
+                collapse_motion: MotionValue::new(1.0, TOAST_EXIT_DURATION),
             });
 
             if timeout_ms > 0 {
@@ -1691,8 +1936,14 @@ impl NotificationsState {
                     }
                 });
                 let mut actions = Vec::new();
+                let mut any_exited = false;
                 for id in removed_ids {
-                    let t_act = self.dismiss_toast(id, 2);
+                    if self.start_exit_toast(id, 2) {
+                        any_exited = true;
+                    }
+                }
+                if any_exited {
+                    let t_act = self.sync_toast_window_action();
                     if t_act != NotifAction::None {
                         actions.push(t_act);
                     }
@@ -1754,6 +2005,14 @@ impl NotificationsState {
                 is_toast,
                 resident,
             } => {
+                if is_toast {
+                    let Some(toast) = self.live_toasts.iter().find(|t| t.record.id == id) else {
+                        return (Task::none(), NotifAction::None);
+                    };
+                    if toast.exiting {
+                        return (Task::none(), NotifAction::None);
+                    }
+                }
                 send_worker_cmd(WorkerCmd::EmitAction(id, key));
                 if resident {
                     return (Task::none(), NotifAction::None);
@@ -1765,13 +2024,17 @@ impl NotificationsState {
                 }
             }
             NotifMsg::ClickToastBody(id) => {
-                if let Some(toast) = self.live_toasts.iter().find(|t| t.record.id == id) {
-                    let resident = toast.record.resident;
-                    if let Some(key) = toast.record.default_action_key().map(str::to_string) {
-                        send_worker_cmd(WorkerCmd::EmitAction(id, key));
-                        if resident {
-                            return (Task::none(), NotifAction::None);
-                        }
+                let Some(toast) = self.live_toasts.iter().find(|t| t.record.id == id) else {
+                    return (Task::none(), NotifAction::None);
+                };
+                if toast.exiting {
+                    return (Task::none(), NotifAction::None);
+                }
+                let resident = toast.record.resident;
+                if let Some(key) = toast.record.default_action_key().map(str::to_string) {
+                    send_worker_cmd(WorkerCmd::EmitAction(id, key));
+                    if resident {
+                        return (Task::none(), NotifAction::None);
                     }
                 }
                 let act = self.dismiss_toast(id, 2);
@@ -1798,7 +2061,11 @@ impl NotificationsState {
                 (Task::none(), NotifAction::None)
             }
             NotifMsg::ToastHover(id, hovering) => {
-                if let Some(toast) = self.live_toasts.iter_mut().find(|t| t.record.id == id) {
+                if let Some(toast) = self
+                    .live_toasts
+                    .iter_mut()
+                    .find(|t| t.record.id == id && !t.exiting)
+                {
                     toast.hovered = hovering;
                     toast.timeout_gen = toast.timeout_gen.wrapping_add(1);
                     if !hovering && toast.timeout_ms > 0 {
@@ -1818,7 +2085,7 @@ impl NotificationsState {
                     .live_toasts
                     .iter()
                     .find(|t| t.record.id == id)
-                    .is_some_and(|t| t.timeout_gen == gen && !t.hovered);
+                    .is_some_and(|t| !t.exiting && t.timeout_gen == gen && !t.hovered);
                 if should_close {
                     let act = self.dismiss_toast(id, 1);
                     (Task::none(), act)
@@ -1870,7 +2137,9 @@ impl NotificationsState {
         tokens: &'a StyleTokens,
         record: &'a NotifRecord,
         is_toast: bool,
+        opacity: f32,
     ) -> Element<'a, NotifMsg> {
+        let op = clamp_alpha(opacity);
         let dismiss_msg = if is_toast {
             NotifMsg::DismissToast(record.id)
         } else {
@@ -1881,12 +2150,12 @@ impl NotificationsState {
             text(&record.app_name)
                 .size(tokens.fs(11.0))
                 .font(tokens.ui_font_bold())
-                .color(tokens.fg_muted())
+                .color(scale_color_alpha(tokens.fg_muted(), op))
                 .width(Length::Fill),
             text(&record.timestamp_label)
                 .size(tokens.fs(11.0))
                 .font(tokens.mono_font_face())
-                .color(tokens.fg_muted()),
+                .color(scale_color_alpha(tokens.fg_muted(), op)),
             line_del_btn(tokens, "×", dismiss_msg),
         ]
         .spacing(8)
@@ -1898,17 +2167,20 @@ impl NotificationsState {
                 text(&record.summary)
                     .size(tokens.fs(14.0))
                     .font(tokens.ui_font_bold())
-                    .color(tokens.fg_main()),
+                    .color(scale_color_alpha(tokens.fg_main(), op)),
             );
         }
         if !record.body.is_empty() {
             text_col = text_col.push(
                 text(&record.body)
                     .size(tokens.fs(13.0))
-                    .color(Color {
-                        a: 0.90,
-                        ..tokens.fg_main()
-                    }),
+                    .color(scale_color_alpha(
+                        Color {
+                            a: 0.90,
+                            ..tokens.fg_main()
+                        },
+                        op,
+                    )),
             );
         }
 
@@ -1917,6 +2189,7 @@ impl NotificationsState {
             let mut img_style = FrameStyle::default();
             img_style.background_image = Some(Arc::clone(img));
             img_style.radius = border::Radius::from((8.0 * tokens.rounding_scale).max(0.0));
+            img_style.opacity = op;
             content_row = content_row.push(
                 StyledFrame::new(Space::new().width(40).height(40))
                     .width(Length::Fixed(40.0))
@@ -1939,14 +2212,17 @@ impl NotificationsState {
                 } else {
                     format!("󰆏 Copy {}", code)
                 };
-                let otp_bg = if copied {
-                    tokens.accent(0.38)
-                } else {
-                    tokens.accent(0.24)
-                };
-                let otp_hover = tokens.accent(0.38);
-                let otp_border = tokens.accent2(1.0);
-                let otp_fg = tokens.accent2(1.0);
+                let otp_bg = scale_color_alpha(
+                    if copied {
+                        tokens.accent(0.38)
+                    } else {
+                        tokens.accent(0.24)
+                    },
+                    op,
+                );
+                let otp_hover = scale_color_alpha(tokens.accent(0.38), op);
+                let otp_border = scale_color_alpha(tokens.accent2(1.0), op);
+                let otp_fg = scale_color_alpha(tokens.accent2(1.0), op);
                 let r = (9.0 * tokens.rounding_scale).max(0.0);
                 act_row = act_row.push(
                     button(
@@ -2000,7 +2276,7 @@ impl NotificationsState {
                     StyledFrame::new(
                         text(label)
                             .size(tokens.fs(12.0))
-                            .color(tokens.fg_main()),
+                            .color(scale_color_alpha(tokens.fg_main(), op)),
                     )
                     .on_press(NotifMsg::InvokeAction {
                         id,
@@ -2022,7 +2298,7 @@ impl NotificationsState {
     }
 
     pub fn has_live_toasts(&self) -> bool {
-        !self.live_toasts.is_empty()
+        self.live_toasts.iter().any(|t| !t.exiting)
     }
 
     pub fn view_toasts<'a>(
@@ -2032,51 +2308,73 @@ impl NotificationsState {
         backdrop: Option<&BackdropShader>,
         overlay: Option<&OverlayShader>,
     ) -> Element<'a, NotifMsg> {
-        let indices = self.ordered_toast_indices();
-        if indices.is_empty() {
+        let entries = self.ordered_toast_layout_entries();
+        if entries.is_empty() {
             return Space::new().width(Length::Fill).height(Length::Fill).into();
         }
 
-        let mut col = column![]
-            .spacing(TOAST_GAP as u32)
-            .width(Length::Fixed(TOAST_WIDTH as f32));
+        let is_bottom = self.corner.trim().to_ascii_lowercase().starts_with("bottom");
+        let mut col = column![].spacing(0).width(Length::Fixed(TOAST_WIDTH as f32));
 
-        for (i, idx) in indices.into_iter().enumerate() {
+        for (i, (idx, factor, vis_h, gap_after)) in entries.into_iter().enumerate() {
             let toast = &self.live_toasts[idx];
             let rec = &toast.record;
+            let card_shaders = shaders_active && !toast.exiting;
             let mut style = tokens.panel_frame_style(
                 &["layout-block", "floating-surface", "notif-toast"],
-                shaders_active,
+                card_shaders,
             );
             let border_col = rec.urgency.border_color(tokens);
             style.borders = crate::style::frame::PerSideBorders::uniform(2.0, border_col);
 
             let card = wrap_element_with_style_shaders(
-                self.view_card_content(tokens, rec, true),
+                self.view_card_content(tokens, rec, true, factor),
                 style,
                 [12, 14],
                 false,
                 TOAST_WIDTH as f32,
                 toast.height as f32,
                 20 + (i % 12),
-                shaders_active,
+                card_shaders,
                 tokens,
                 backdrop,
                 overlay,
             );
 
             let id = rec.id;
-            let interactive = mouse_area(card)
-                .on_enter(NotifMsg::ToastHover(id, true))
-                .on_exit(NotifMsg::ToastHover(id, false))
-                .on_press(NotifMsg::ClickToastBody(id));
+            let inner: Element<'a, NotifMsg> = if toast.exiting {
+                card
+            } else {
+                mouse_area(card)
+                    .on_enter(NotifMsg::ToastHover(id, true))
+                    .on_exit(NotifMsg::ToastHover(id, false))
+                    .on_press(NotifMsg::ClickToastBody(id))
+                    .into()
+            };
 
-            col = col.push(interactive);
+            let revealer: Element<'a, NotifMsg> = ToastCollapseRevealer {
+                content: inner,
+                full_height: toast.height as f32,
+                visible_height: vis_h as f32,
+                opacity: factor,
+                interactive: !toast.exiting,
+            }
+            .into();
+
+            col = col.push(revealer);
+            if gap_after > 0 {
+                col = col.push(Space::new().height(Length::Fixed(gap_after as f32)));
+            }
         }
 
         container(col)
             .width(Length::Fill)
             .height(Length::Fill)
+            .align_y(if is_bottom {
+                Alignment::End
+            } else {
+                Alignment::Start
+            })
             .style(container::transparent)
             .into()
     }
@@ -2174,7 +2472,7 @@ impl NotificationsState {
                         item.urgency.history_border_color(tokens),
                     );
                     items_col = items_col.push(
-                        StyledFrame::new(self.view_card_content(tokens, item, false))
+                        StyledFrame::new(self.view_card_content(tokens, item, false, 1.0))
                             .padding([8, 10])
                             .width(Length::Fill)
                             .style(item_style),
@@ -2219,6 +2517,215 @@ fn collapse_actions(mut actions: Vec<NotifAction>) -> NotifAction {
         0 => NotifAction::None,
         1 => actions.pop().unwrap_or(NotifAction::None),
         _ => NotifAction::Batch(actions),
+    }
+}
+
+/// Vertically clips an exiting toast card to `visible_height` without squishing
+/// or reflowing its text layout, while scaling its opacity cleanly (`1.0 -> 0.0`).
+struct ToastCollapseRevealer<'a, Message> {
+    content: Element<'a, Message>,
+    full_height: f32,
+    visible_height: f32,
+    opacity: f32,
+    interactive: bool,
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
+    for ToastCollapseRevealer<'a, Message>
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(
+            Length::Fixed(TOAST_WIDTH as f32),
+            Length::Fixed(self.visible_height.max(0.0)),
+        )
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        let width = TOAST_WIDTH as f32;
+        let full_h = self.full_height.max(1.0);
+        let child_limits = layout::Limits::new(Size::new(width, full_h), Size::new(width, full_h));
+        let child_node =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &child_limits);
+        layout::Node::with_children(
+            Size::new(width, self.visible_height.max(0.0)),
+            vec![child_node],
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if !self.interactive {
+            return;
+        }
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                child_layout,
+                renderer,
+                operation,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if !self.interactive {
+            return;
+        }
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if !self.interactive {
+            return mouse::Interaction::None;
+        }
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget().mouse_interaction(
+                &tree.children[0],
+                child_layout,
+                cursor,
+                viewport,
+                renderer,
+            )
+        } else {
+            mouse::Interaction::None
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        renderer_style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        let op = clamp_alpha(self.opacity);
+        if self.visible_height < 0.5 || op <= 0.001 {
+            return;
+        }
+        let Some(child_layout) = layout.children().next() else {
+            return;
+        };
+        let bounds = layout.bounds();
+        let Some(clip_bounds) = bounds.intersection(viewport) else {
+            return;
+        };
+
+        if op < 0.999 || (self.visible_height - self.full_height).abs() > 0.5 {
+            let child_style = renderer::Style {
+                text_color: scale_color_alpha(renderer_style.text_color, op),
+            };
+            renderer.with_layer(clip_bounds, |clipped| {
+                with_popup_opacity(op, || {
+                    self.content.as_widget().draw(
+                        &tree.children[0],
+                        clipped,
+                        theme,
+                        &child_style,
+                        child_layout,
+                        cursor,
+                        &clip_bounds,
+                    );
+                });
+            });
+        } else {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                renderer_style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        if !self.interactive {
+            return None;
+        }
+        let child_layout = layout.children().next()?;
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<ToastCollapseRevealer<'a, Message>> for Element<'a, Message> {
+    fn from(r: ToastCollapseRevealer<'a, Message>) -> Self {
+        Element::new(r)
     }
 }
 
@@ -2424,9 +2931,234 @@ mod tests {
         assert_eq!(act2, NotifAction::None);
         assert_eq!(st.live_toasts.len(), 1);
 
-        // Current gen=3 dismisses the toast and closes the window
+        // Current gen=3 starts the exiting collapse and clears input regions immediately
         let (_t3, act3) = st.update(NotifMsg::ToastTimeout { id: 30, gen: 3 });
-        assert_eq!(act3, NotifAction::CloseToast(win_id));
+        assert!(st.is_animating());
+        assert!(!st.has_live_toasts());
+        assert!(matches!(
+            act3,
+            NotifAction::UpdateToastRegions {
+                id,
+                ref input_rects,
+                ..
+            } if id == win_id && input_rects.is_empty()
+        ));
+
+        // Step across 140ms (<= 50ms per frame per MotionValue::advance dt clamp)
+        let mut now = Instant::now();
+        let mut close_act = NotifAction::None;
+        for step in [0u64, 45, 45, 45, 20] {
+            now += Duration::from_millis(step);
+            let act = st.tick_animations(now);
+            if matches!(act, NotifAction::CloseToast(_)) {
+                close_act = act;
+            }
+        }
+        assert_eq!(close_act, NotifAction::CloseToast(win_id));
         assert!(st.live_toasts.is_empty());
+        assert!(!st.is_animating());
+    }
+
+    #[test]
+    fn dismiss_exits_smoothly_ignores_repeated_clicks_and_reflows_stack() {
+        let mut st = NotificationsState::new();
+        st.dnd = false;
+        st.corner = "top-right".to_string();
+
+        let _ = st.update(NotifMsg::BusEvent(NotifBusEvent::Incoming(mk_incoming(
+            41,
+            "AppA",
+            "Bottom toast",
+        ))));
+        let win_id = Id::unique();
+        st.toast_window_id = Some(win_id);
+        let _ = st.update(NotifMsg::BusEvent(NotifBusEvent::Incoming(mk_incoming(
+            42,
+            "AppB",
+            "Top toast",
+        ))));
+
+        let remaining_h = st.live_toasts[0].height;
+        let full_top_h = st.live_toasts[1].height;
+        let initial_total_h = remaining_h + TOAST_GAP as u32 + full_top_h;
+        assert_eq!(st.last_toast_size.1, initial_total_h);
+
+        // Dismiss top toast (id=42): enters exiting state instead of snapping
+        let (_t, act) = st.update(NotifMsg::DismissToast(42));
+        assert!(st.is_animating());
+        assert_eq!(st.live_toasts.len(), 2);
+        assert!(st.live_toasts[1].exiting);
+        assert!(matches!(
+            act,
+            NotifAction::UpdateToastRegions {
+                id,
+                ref input_rects,
+                ..
+            } if id == win_id && input_rects.len() == 1
+        ));
+
+        // Repeated dismiss / body click / hover on already-exiting toast are no-ops
+        assert_eq!(st.update(NotifMsg::DismissToast(42)).1, NotifAction::None);
+        assert_eq!(st.update(NotifMsg::ClickToastBody(42)).1, NotifAction::None);
+        assert_eq!(
+            st.update(NotifMsg::ToastHover(42, true)).1,
+            NotifAction::None
+        );
+
+        // Prime first tick, then advance mid-collapse (~45ms)
+        let t0 = Instant::now();
+        let _ = st.tick_animations(t0);
+        let t1 = t0 + Duration::from_millis(45);
+        let mid_act = st.tick_animations(t1);
+        assert!(st.is_animating());
+        assert_eq!(st.live_toasts.len(), 2);
+        let mid_factor = st.live_toasts[1].collapse_factor();
+        let mid_vis_h = st.live_toasts[1].visible_height();
+        assert!(mid_factor > 0.0 && mid_factor < 1.0);
+        assert!(mid_vis_h > 0.0 && mid_vis_h < full_top_h as f32);
+        assert!(matches!(
+            mid_act,
+            NotifAction::UpdateToastRegions {
+                id,
+                ref input_rects,
+                ..
+            } if id == win_id && input_rects.len() == 1 && input_rects[0].y < (full_top_h as i32 + TOAST_GAP)
+        ));
+
+        // Complete collapse across remaining duration
+        let mut final_act = NotifAction::None;
+        let mut now = t1;
+        for step in [45u64, 45, 20] {
+            now += Duration::from_millis(step);
+            let act = st.tick_animations(now);
+            if act != NotifAction::None {
+                final_act = act;
+            }
+        }
+        assert!(!st.is_animating());
+        assert_eq!(st.live_toasts.len(), 1);
+        assert_eq!(st.live_toasts[0].record.id, 41);
+        assert_eq!(
+            final_act,
+            NotifAction::UpdateToast {
+                id: win_id,
+                corner: "top-right".to_string(),
+                height: remaining_h,
+                input_rects: vec![ResolvedRect {
+                    x: 0,
+                    y: 0,
+                    w: TOAST_WIDTH as i32,
+                    h: remaining_h as i32,
+                }],
+                blur_rects: vec![ResolvedRect {
+                    x: 0,
+                    y: 0,
+                    w: TOAST_WIDTH as i32,
+                    h: remaining_h as i32,
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn multiple_simultaneous_and_staggered_collapsing_toasts() {
+        let mut st = NotificationsState::new();
+        st.dnd = false;
+        st.corner = "top-right".to_string();
+
+        for (id, app) in [(51, "App1"), (52, "App2"), (53, "App3")] {
+            let _ = st.update(NotifMsg::BusEvent(NotifBusEvent::Incoming(mk_incoming(
+                id, app, "Msg",
+            ))));
+            if st.toast_window_id.is_none() {
+                st.toast_window_id = Some(Id::unique());
+            }
+        }
+        let win_id = st.toast_window_id.unwrap();
+        let survivor_h = st.live_toasts[0].height;
+
+        // Dismiss toast 53 at t0
+        let _ = st.update(NotifMsg::DismissToast(53));
+        let t0 = Instant::now();
+        let _ = st.tick_animations(t0);
+        let t1 = t0 + Duration::from_millis(40);
+        let _ = st.tick_animations(t1);
+
+        // Dismiss toast 52 mid-flight at t1
+        let _ = st.update(NotifMsg::DismissToast(52));
+        assert!(st.is_animating());
+        assert_eq!(st.live_toasts.iter().filter(|t| t.exiting).count(), 2);
+
+        // Advance until toast 53 finishes (~100ms more) while toast 52 is still collapsing
+        let t2 = t1 + Duration::from_millis(45);
+        let _ = st.tick_animations(t2);
+        let t3 = t2 + Duration::from_millis(45);
+        let _ = st.tick_animations(t3);
+        let t4 = t3 + Duration::from_millis(25);
+        let _ = st.tick_animations(t4);
+
+        assert!(st.live_toasts.iter().all(|t| t.record.id != 53));
+        assert!(st.live_toasts.iter().any(|t| t.record.id == 52 && t.exiting));
+        assert!(st.is_animating());
+
+        // Finish toast 52 collapse
+        let t5 = t4 + Duration::from_millis(45);
+        let _ = st.tick_animations(t5);
+        let t6 = t5 + Duration::from_millis(20);
+        let settled_act = st.tick_animations(t6);
+
+        assert!(!st.is_animating());
+        assert_eq!(st.live_toasts.len(), 1);
+        assert_eq!(st.live_toasts[0].record.id, 51);
+        assert!(matches!(
+            settled_act,
+            NotifAction::UpdateToast { id, height, .. } if id == win_id && height == survivor_h
+        ));
+    }
+
+    #[test]
+    fn empty_stack_cleanup_and_zero_hz_idle_after_collapse() {
+        let mut st = NotificationsState::new();
+        st.dnd = false;
+        st.corner = "top-right".to_string();
+
+        let _ = st.update(NotifMsg::BusEvent(NotifBusEvent::Incoming(mk_incoming(
+            61,
+            "Mail",
+            "Only toast",
+        ))));
+        let win_id = Id::unique();
+        st.toast_window_id = Some(win_id);
+
+        let (_t, dismiss_act) = st.update(NotifMsg::DismissToast(61));
+        assert!(st.is_animating());
+        assert!(!st.has_live_toasts());
+        assert!(matches!(
+            dismiss_act,
+            NotifAction::UpdateToastRegions {
+                id,
+                ref input_rects,
+                ..
+            } if id == win_id && input_rects.is_empty()
+        ));
+
+        let mut now = Instant::now();
+        let mut closed = false;
+        for step in [0u64, 45, 45, 45, 20] {
+            now += Duration::from_millis(step);
+            if st.tick_animations(now) == NotifAction::CloseToast(win_id) {
+                closed = true;
+            }
+        }
+        assert!(closed);
+        assert!(st.toast_window_id.is_none());
+        assert!(st.live_toasts.is_empty());
+        assert!(!st.is_animating());
+        assert!(!st.has_live_toasts());
+        assert_eq!(st.toast_surface_regions(), (0, Vec::new(), Vec::new()));
+        assert_eq!(
+            st.tick_animations(now + Duration::from_millis(16)),
+            NotifAction::None
+        );
     }
 }

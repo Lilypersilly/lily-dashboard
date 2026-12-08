@@ -1,4 +1,4 @@
-use iced::widget::{column, container, progress_bar, row, text, Space};
+use iced::widget::{column, container, row, text, Space};
 use iced::{border, Alignment, Background, Border, Color, Element, Length, Task};
 use std::fs;
 use std::process::Command;
@@ -12,6 +12,7 @@ use crate::style::widgets::{
     sys_card,
 };
 use crate::style::StyleTokens;
+use crate::widgets::smooth_bar;
 
 use super::{build_capture_command, run_color_picker, CaptureMode};
 
@@ -294,8 +295,9 @@ impl OverviewState {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            progress_bar(0.0..=100.0, (snap.cpu_pct as f32).clamp(0.0, 100.0))
-                .girth(10)
+            smooth_bar(0.0..=100.0, (snap.cpu_pct as f32).clamp(0.0, 100.0))
+                .key("overview-cpu")
+                .girth(10.0)
                 .style(tokens.progress_style()),
             row![
                 text("Memory")
@@ -310,8 +312,9 @@ impl OverviewState {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            progress_bar(0.0..=1.0, (snap.mem_frac as f32).clamp(0.0, 1.0))
-                .girth(10)
+            smooth_bar(0.0..=1.0, (snap.mem_frac as f32).clamp(0.0, 1.0))
+                .key("overview-mem")
+                .girth(10.0)
                 .style(tokens.progress_style()),
         ]
         .spacing(7);
@@ -341,8 +344,9 @@ impl OverviewState {
                     metrics_col = metrics_col
                         .push(subnote(tokens, format!("VRAM: {} / {} MiB", used, total)))
                         .push(
-                            progress_bar(0.0..=1.0, frac)
-                                .girth(10)
+                            smooth_bar(0.0..=1.0, frac)
+                                .key("overview-vram")
+                                .girth(10.0)
                                 .style(tokens.progress_style()),
                         );
                 }

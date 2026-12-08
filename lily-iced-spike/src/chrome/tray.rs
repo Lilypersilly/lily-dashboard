@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -37,9 +39,13 @@ use crate::shader::{BackdropShader, OverlayShader};
 use crate::style::frame::{make_cached_bg_image, rgba_image, CachedBgImage, ImageFit};
 use crate::style::widgets::{
     fav_item_btn, icon_text, line_del_btn, primary_btn, section_header,
-    sidebar_footer_btn, subnote, themed_scrollable, tray_icon_btn, ws_pill_btn,
+    sidebar_footer_btn, subnote, themed_scrollable, tray_icon_btn, ws_pill_active_style,
+    ws_pill_btn_gliding,
 };
 use crate::style::StyleTokens;
+use crate::widgets::{
+    gliding_hash, gliding_indicator, gliding_target, GLIDING_WORKSPACE_DURATION,
+};
 
 // ==========================================
 // DATA MODELS
@@ -50,6 +56,16 @@ pub struct WorkspaceItem {
     pub id: i32,
     pub name: String,
     pub active: bool,
+}
+
+pub fn workspace_list_signature(workspaces: &[WorkspaceItem]) -> u64 {
+    let mut h = DefaultHasher::new();
+    workspaces.len().hash(&mut h);
+    for ws in workspaces {
+        ws.id.hash(&mut h);
+        ws.name.hash(&mut h);
+    }
+    h.finish()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -605,8 +621,12 @@ impl TrayState {
 
     pub fn view_workspace_pills<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, TrayMsg> {
         let mut ws_row = row![].spacing(5).align_y(Alignment::Center);
+        let mut active_key = None;
         for ws in &self.workspaces {
-            let pill = ws_pill_btn(
+            if ws.active && active_key.is_none() {
+                active_key = Some(gliding_hash(ws.id));
+            }
+            let pill = ws_pill_btn_gliding(
                 tokens,
                 text(ws.name.as_str())
                     .font(tokens.mono_font_bold())
@@ -617,10 +637,15 @@ impl TrayState {
             let wrapped = mouse_area(pill)
                 .on_enter(TrayMsg::HoverWsPreview(ws.id, ws.name.clone()))
                 .on_right_press(TrayMsg::RequestWsPreview(ws.id, ws.name.clone()));
-            ws_row = ws_row.push(wrapped);
+            ws_row = ws_row.push(gliding_target(wrapped, ws.active));
         }
 
-        mouse_area(ws_row)
+        let list_sig = workspace_list_signature(&self.workspaces);
+        let gliding = gliding_indicator(ws_row, list_sig, active_key)
+            .pill_style(ws_pill_active_style(tokens))
+            .duration(GLIDING_WORKSPACE_DURATION);
+
+        mouse_area(gliding)
             .on_scroll(|delta| match delta {
                 iced::mouse::ScrollDelta::Lines { y, .. }
                 | iced::mouse::ScrollDelta::Pixels { y, .. } => {

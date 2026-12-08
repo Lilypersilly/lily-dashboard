@@ -22,6 +22,7 @@ use crate::core::blur;
 use crate::core::layout::ResolvedRect;
 use crate::style::StyleTokens;
 use crate::surfaces::async_sleep;
+use crate::widgets::smooth_bar;
 
 pub const OSD_NAMESPACE: &str = "lily-iced-osd";
 pub const OSD_WIDTH: u32 = 300;
@@ -303,8 +304,9 @@ impl OsdState {
             let radius = (6.0 * tokens.rounding_scale).max(0.0);
             let level = f32::from(req.level);
             col = col.push(
-                progress_bar(0.0..=100.0, level)
-                    .girth(8)
+                smooth_bar(0.0..=100.0, level)
+                    .key(req.kind as u8)
+                    .girth(8.0)
                     .style(move |_theme: &Theme| progress_bar::Style {
                         background: Background::Color(trough_bg),
                         bar: Background::Color(bar_fill),

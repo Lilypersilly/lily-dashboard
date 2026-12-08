@@ -20,6 +20,7 @@ use crate::style::widgets::{
     themed_slider_f64,
 };
 use crate::style::StyleTokens;
+use crate::widgets::confirm_pulse;
 
 use super::themes::{import_theme_json_or_def, parse_hex_rgb, ImportedJsonKind};
 use super::SystemSection;
@@ -230,6 +231,7 @@ pub struct SettingsState {
     in_flight: bool,
     gen: u64,
     pub status_note: Option<String>,
+    action_pulse_gen: HashMap<&'static str, u64>,
 
     // Draft UI values
     font_scale_pct: f64,
@@ -470,6 +472,7 @@ impl SettingsState {
             in_flight: false,
             gen: 1,
             status_note: None,
+            action_pulse_gen: HashMap::new(),
             font_scale_pct: (cfg.font_scale.clamp(0.75, 1.50) * 100.0).round(),
             lock_cmd_draft: cfg.power.lock_cmd.clone(),
             panel_width_draft: cfg.layout.panel_width.clamp(340, 560) as f64,
@@ -516,6 +519,15 @@ impl SettingsState {
         };
         st.sync_drafts_from_config(&cfg);
         st
+    }
+
+    fn bump_pulse(&mut self, id: &'static str) {
+        let entry = self.action_pulse_gen.entry(id).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+    }
+
+    fn pulse_gen(&self, id: &'static str) -> u64 {
+        self.action_pulse_gen.get(id).copied().unwrap_or(0)
     }
 
     pub fn invalidate(&mut self) {
@@ -666,6 +678,7 @@ impl SettingsState {
                 ctx.events.publish(CoreEvent::LayoutChanged);
                 ctx.events.publish(CoreEvent::StyleReloaded);
                 ctx.events.publish(CoreEvent::ThemeChanged);
+                self.bump_pulse("reload_file");
                 self.status_note = Some("Reloaded config.json & applied Hyprland settings.".to_string());
                 self.trigger_refresh()
             }
@@ -757,6 +770,7 @@ impl SettingsState {
                 ctx.play_sound("button_click");
                 let cmd = self.lock_cmd_draft.trim().to_string();
                 config::update(|c| c.power.lock_cmd = cmd);
+                self.bump_pulse("save_lock_cmd");
                 self.status_note = Some("Saved lock command.".to_string());
                 Task::none()
             }
@@ -1466,6 +1480,7 @@ impl SettingsState {
                     c.tools.screenshot_full_cmd = cmds[2].clone();
                     c.tools.screenshot_ocr_cmd = cmds[3].clone();
                 });
+                self.bump_pulse("save_screenshot_cmds");
                 self.status_note = Some("Saved custom screenshot commands.".to_string());
                 Task::none()
             }
@@ -1482,6 +1497,7 @@ impl SettingsState {
                 ctx.play_sound("button_click");
                 let cmd = self.color_picker_cmd.clone();
                 config::update(|c| c.tools.color_picker_cmd = cmd);
+                self.bump_pulse("save_color_picker_cmd");
                 self.status_note = Some("Saved color picker command.".to_string());
                 Task::none()
             }
@@ -1498,6 +1514,7 @@ impl SettingsState {
                 ctx.play_sound("button_click");
                 let cmd = self.wallpaper_custom_cmd.clone();
                 config::update(|c| c.tools.wallpaper_custom_cmd = cmd);
+                self.bump_pulse("save_wallpaper_cmd");
                 self.status_note = Some("Saved custom wallpaper command.".to_string());
                 Task::none()
             }
@@ -1552,6 +1569,7 @@ impl SettingsState {
                 ctx.play_sound("button_click");
                 let cmd = self.clock_click_cmd.clone();
                 config::update(|c| c.tools.clock_click_cmd = cmd);
+                self.bump_pulse("save_clock_click_cmd");
                 self.status_note = Some("Saved clock click command.".to_string());
                 Task::none()
             }
@@ -1610,6 +1628,7 @@ impl SettingsState {
                     c.paths.source_repo_dir = pf[5].trim().to_string();
                 });
                 ctx.events.publish(CoreEvent::ThemeChanged);
+                self.bump_pulse("save_paths");
                 self.status_note = Some("Saved paths!".to_string());
                 Task::none()
             }
@@ -1641,13 +1660,19 @@ impl SettingsState {
                             SettingsMsg::OpenConfigFile,
                         )
                         .width(Length::Fill),
-                        plan_fmt_btn(
-                            tokens,
-                            text("Reload File").size(tokens.fs(11.0)),
-                            false,
-                            SettingsMsg::ReloadConfigFile,
+                        confirm_pulse(
+                            plan_fmt_btn(
+                                tokens,
+                                text("Reload File").size(tokens.fs(11.0)),
+                                false,
+                                SettingsMsg::ReloadConfigFile,
+                            )
+                            .width(Length::Fill),
+                            self.pulse_gen("reload_file"),
+                            tokens.contrast_accent2(),
                         )
-                        .width(Length::Fill),
+                        .key("reload_file")
+                        .radius(tokens.button_radius),
                     ]
                     .spacing(6),
                 ]
@@ -1892,11 +1917,11 @@ impl SettingsState {
             SettingsMsg::ToggleSection(key),
         );
 
-        let mut next = col.push(hdr);
+        let mut section_col = column![hdr].spacing(8).width(Length::Fill);
         if open {
-            next = next.push(build_body());
+            section_col = section_col.push(build_body());
         }
-        next
+        col.push(section_col)
     }
 
     fn view_font_section<'a>(
@@ -2097,12 +2122,18 @@ impl SettingsState {
                     )
                     .on_submit(SettingsMsg::SaveLockCmd)
                     .width(Length::Fill),
-                    plan_fmt_btn(
-                        tokens,
-                        text("Save").size(tokens.fs(11.0)),
-                        false,
-                        SettingsMsg::SaveLockCmd,
-                    ),
+                    confirm_pulse(
+                        plan_fmt_btn(
+                            tokens,
+                            text("Save").size(tokens.fs(11.0)),
+                            false,
+                            SettingsMsg::SaveLockCmd,
+                        ),
+                        self.pulse_gen("save_lock_cmd"),
+                        tokens.contrast_accent2(),
+                    )
+                    .key("save_lock_cmd")
+                    .radius(tokens.button_radius),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -3106,12 +3137,18 @@ impl SettingsState {
                 ));
             }
             col = col.push(
-                primary_btn(
-                    tokens,
-                    "Save Custom Screenshot Commands",
-                    SettingsMsg::SaveScreenshotCmds,
+                confirm_pulse(
+                    primary_btn(
+                        tokens,
+                        "Save Custom Screenshot Commands",
+                        SettingsMsg::SaveScreenshotCmds,
+                    )
+                    .width(Length::Fill),
+                    self.pulse_gen("save_screenshot_cmds"),
+                    tokens.contrast_accent2(),
                 )
-                .width(Length::Fill),
+                .key("save_screenshot_cmds")
+                .radius(tokens.button_radius),
             );
         }
 
@@ -3137,12 +3174,18 @@ impl SettingsState {
                     SettingsMsg::ColorPickerCmdChanged,
                 ))
                 .push(
-                    primary_btn(
-                        tokens,
-                        "Save Picker Command",
-                        SettingsMsg::SaveColorPickerCmd,
+                    confirm_pulse(
+                        primary_btn(
+                            tokens,
+                            "Save Picker Command",
+                            SettingsMsg::SaveColorPickerCmd,
+                        )
+                        .width(Length::Fill),
+                        self.pulse_gen("save_color_picker_cmd"),
+                        tokens.contrast_accent2(),
                     )
-                    .width(Length::Fill),
+                    .key("save_color_picker_cmd")
+                    .radius(tokens.button_radius),
                 );
         }
 
@@ -3169,12 +3212,18 @@ impl SettingsState {
                     SettingsMsg::WallpaperCmdChanged,
                 ))
                 .push(
-                    primary_btn(
-                        tokens,
-                        "Save Wallpaper Command",
-                        SettingsMsg::SaveWallpaperCmd,
+                    confirm_pulse(
+                        primary_btn(
+                            tokens,
+                            "Save Wallpaper Command",
+                            SettingsMsg::SaveWallpaperCmd,
+                        )
+                        .width(Length::Fill),
+                        self.pulse_gen("save_wallpaper_cmd"),
+                        tokens.contrast_accent2(),
                     )
-                    .width(Length::Fill),
+                    .key("save_wallpaper_cmd")
+                    .radius(tokens.button_radius),
                 );
         }
 
@@ -3284,12 +3333,18 @@ impl SettingsState {
                     SettingsMsg::ClockClickCmdChanged,
                 ))
                 .push(
-                    primary_btn(
-                        tokens,
-                        "Save Clock Command",
-                        SettingsMsg::SaveClockClickCmd,
+                    confirm_pulse(
+                        primary_btn(
+                            tokens,
+                            "Save Clock Command",
+                            SettingsMsg::SaveClockClickCmd,
+                        )
+                        .width(Length::Fill),
+                        self.pulse_gen("save_clock_click_cmd"),
+                        tokens.contrast_accent2(),
                     )
-                    .width(Length::Fill),
+                    .key("save_clock_click_cmd")
+                    .radius(tokens.button_radius),
                 );
         }
 
@@ -3357,7 +3412,13 @@ impl SettingsState {
             ));
         }
         col = col.push(
-            primary_btn(tokens, "Save Paths", SettingsMsg::SavePaths).width(Length::Fill),
+            confirm_pulse(
+                primary_btn(tokens, "Save Paths", SettingsMsg::SavePaths).width(Length::Fill),
+                self.pulse_gen("save_paths"),
+                tokens.contrast_accent2(),
+            )
+            .key("save_paths")
+            .radius(tokens.button_radius),
         );
 
         sys_card(tokens, col).into()

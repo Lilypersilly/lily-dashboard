@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::advanced::layout as iced_layout;
 use iced::advanced::mouse;
@@ -17,19 +17,16 @@ use iced::advanced::renderer;
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::widget::Operation;
 use iced::advanced::{Clipboard, Shell, Widget};
-use iced::widget::container;
-use iced::{
-    border, Alignment, Background, Element, Event, Length, Point, Rectangle, Size, Vector,
-};
+use iced::window;
+use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 use iced_exwlshell::reexport::Margin;
 use serde::{Deserialize, Serialize};
 
 use crate::core::lily_config_dir;
 use crate::core::storage::ModuleStorage;
-use crate::style::css::WidgetState;
-use crate::style::frame::{PerSideBorders, StyledFrame};
-use crate::style::widgets::icon_text;
+use crate::style::motion::{clamp_alpha, scale_color_alpha, with_popup_opacity, MotionValue};
 use crate::style::StyleTokens;
+use crate::widgets::{animated_pin_button, AnimatedPinButton};
 
 /// Clamps `(x, y)` so a window of size `(win_w, win_h)` stays wholly inside `(monitor_w, monitor_h)`.
 pub fn clamp_to_monitor(
@@ -566,63 +563,417 @@ pub fn popout_drag_handle<'a, M: 'a>(
     PopoutDragHandle::new(content, dragging, on_start).into()
 }
 
-/// Compact monochrome pin toggle button for pop-out window headers.
+/// Duration of the unpinned pop-out hide/restore fade & vertical settle transition.
+pub const POPOUT_FADE_DURATION: Duration = Duration::from_millis(100);
+/// Subtle vertical settle offset (px) during pop-out hide/restore transitions.
+pub const POPOUT_SETTLE_OFFSET_Y: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopoutFadePhase {
+    Hidden,
+    Showing,
+    Visible,
+    Hiding,
+}
+
+/// Pure, `0 Hz` idle state machine for unpinned pop-out hide/restore fade + settle transitions.
+#[derive(Clone, Copy, Debug)]
+pub struct PopoutFadeTransition {
+    phase: PopoutFadePhase,
+    opacity: MotionValue,
+}
+
+impl Default for PopoutFadeTransition {
+    fn default() -> Self {
+        Self::hidden()
+    }
+}
+
+impl PopoutFadeTransition {
+    pub fn visible() -> Self {
+        Self {
+            phase: PopoutFadePhase::Visible,
+            opacity: MotionValue::new(1.0, POPOUT_FADE_DURATION),
+        }
+    }
+
+    pub fn hidden() -> Self {
+        Self {
+            phase: PopoutFadePhase::Hidden,
+            opacity: MotionValue::new(0.0, POPOUT_FADE_DURATION),
+        }
+    }
+
+    #[inline]
+    pub fn phase(&self) -> PopoutFadePhase {
+        self.phase
+    }
+
+    #[inline]
+    pub fn opacity(&self) -> f32 {
+        clamp_alpha(self.opacity.value())
+    }
+
+    #[inline]
+    pub fn offset_y(&self) -> f32 {
+        POPOUT_SETTLE_OFFSET_Y * (1.0 - self.opacity())
+    }
+
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        self.opacity.is_animating()
+    }
+
+    #[inline]
+    pub fn is_hiding(&self) -> bool {
+        self.phase == PopoutFadePhase::Hiding
+    }
+
+    #[inline]
+    pub fn is_hidden(&self) -> bool {
+        self.phase == PopoutFadePhase::Hidden
+    }
+
+    #[inline]
+    pub fn should_have_surface(&self) -> bool {
+        self.phase != PopoutFadePhase::Hidden
+    }
+
+    #[inline]
+    pub fn input_region_active(&self) -> bool {
+        matches!(self.phase, PopoutFadePhase::Showing | PopoutFadePhase::Visible)
+    }
+
+    pub fn snap_visible(&mut self) {
+        self.phase = PopoutFadePhase::Visible;
+        self.opacity.set_duration(POPOUT_FADE_DURATION);
+        self.opacity.snap(1.0);
+    }
+
+    pub fn snap_hidden(&mut self) {
+        self.phase = PopoutFadePhase::Hidden;
+        self.opacity.set_duration(POPOUT_FADE_DURATION);
+        self.opacity.snap(0.0);
+    }
+
+    /// Starts or reverses into a restore fade-in (or snaps to visible if `!animate`).
+    pub fn begin_show(&mut self, animate: bool) {
+        if !animate {
+            self.snap_visible();
+            return;
+        }
+        match self.phase {
+            PopoutFadePhase::Visible | PopoutFadePhase::Showing => {}
+            PopoutFadePhase::Hidden => {
+                self.phase = PopoutFadePhase::Showing;
+                self.opacity = MotionValue::starting_from(0.0, 1.0, POPOUT_FADE_DURATION);
+            }
+            PopoutFadePhase::Hiding => {
+                self.phase = PopoutFadePhase::Showing;
+                self.opacity.set_duration(POPOUT_FADE_DURATION);
+                let _ = self.opacity.set_target(1.0);
+            }
+        }
+    }
+
+    /// Starts a hide fade-out. Returns `true` if the surface should unmap immediately
+    /// (e.g. `!animate` or opacity already at `0.0`).
+    pub fn begin_hide(&mut self, animate: bool) -> bool {
+        if !animate {
+            self.snap_hidden();
+            return true;
+        }
+        match self.phase {
+            PopoutFadePhase::Hidden | PopoutFadePhase::Hiding => false,
+            PopoutFadePhase::Visible | PopoutFadePhase::Showing => {
+                if self.opacity() <= 0.001 {
+                    self.snap_hidden();
+                    true
+                } else {
+                    self.phase = PopoutFadePhase::Hiding;
+                    self.opacity.set_duration(POPOUT_FADE_DURATION);
+                    let _ = self.opacity.set_target(0.0);
+                    false
+                }
+            }
+        }
+    }
+
+    /// Advances the fade using `now`. Returns `true` ONLY on the tick where `Hiding` reaches
+    /// `0.0` and settles into `Hidden` (signalling the caller to unmap the surface).
+    pub fn advance(&mut self, now: Instant) -> bool {
+        if !self.is_animating() {
+            return match self.phase {
+                PopoutFadePhase::Showing => {
+                    self.phase = PopoutFadePhase::Visible;
+                    false
+                }
+                PopoutFadePhase::Hiding => {
+                    self.phase = PopoutFadePhase::Hidden;
+                    true
+                }
+                PopoutFadePhase::Hidden | PopoutFadePhase::Visible => false,
+            };
+        }
+        let still = self.opacity.advance(now);
+        if !still {
+            match self.phase {
+                PopoutFadePhase::Showing => {
+                    self.phase = PopoutFadePhase::Visible;
+                    false
+                }
+                PopoutFadePhase::Hiding => {
+                    self.phase = PopoutFadePhase::Hidden;
+                    true
+                }
+                PopoutFadePhase::Hidden | PopoutFadePhase::Visible => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Deterministic delta-time advance (for unit tests). Returns `true` when `Hiding -> Hidden`.
+    pub fn advance_dt(&mut self, dt_secs: f32) -> bool {
+        if !self.is_animating() {
+            return match self.phase {
+                PopoutFadePhase::Showing => {
+                    self.phase = PopoutFadePhase::Visible;
+                    false
+                }
+                PopoutFadePhase::Hiding => {
+                    self.phase = PopoutFadePhase::Hidden;
+                    true
+                }
+                PopoutFadePhase::Hidden | PopoutFadePhase::Visible => false,
+            };
+        }
+        let still = self.opacity.advance_dt(dt_secs);
+        if !still {
+            match self.phase {
+                PopoutFadePhase::Showing => {
+                    self.phase = PopoutFadePhase::Visible;
+                    false
+                }
+                PopoutFadePhase::Hiding => {
+                    self.phase = PopoutFadePhase::Hidden;
+                    true
+                }
+                PopoutFadePhase::Hidden | PopoutFadePhase::Visible => false,
+            }
+        } else {
+            false
+        }
+    }
+}
+
+/// Stateless wrapper applying `PopoutFadeTransition` opacity + vertical settle (`~4px`)
+/// and suppressing interactive events while hiding.
+pub struct PopoutFadeFrame<'a, Message> {
+    opacity: f32,
+    offset_y: f32,
+    interactive: bool,
+    content: Element<'a, Message>,
+}
+
+impl<'a, Message: 'a> PopoutFadeFrame<'a, Message> {
+    pub fn new(
+        opacity: f32,
+        offset_y: f32,
+        interactive: bool,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Self {
+        Self {
+            opacity: clamp_alpha(opacity),
+            offset_y: if offset_y.is_finite() { offset_y } else { 0.0 },
+            interactive,
+            content: content.into(),
+        }
+    }
+}
+
+pub fn popout_fade_frame<'a, M: 'a>(
+    opacity: f32,
+    offset_y: f32,
+    interactive: bool,
+    content: impl Into<Element<'a, M>>,
+) -> Element<'a, M> {
+    PopoutFadeFrame::new(opacity, offset_y, interactive, content).into()
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for PopoutFadeFrame<'a, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &iced_layout::Limits,
+    ) -> iced_layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: iced_layout::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if !self.interactive && !matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+            return;
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if !self.interactive {
+            return mouse::Interaction::None;
+        }
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        renderer_style: &renderer::Style,
+        layout: iced_layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        let op = clamp_alpha(self.opacity);
+        if op <= 0.001 {
+            return;
+        }
+        if op < 0.999 || self.offset_y.abs() > 0.01 {
+            let child_style = renderer::Style {
+                text_color: scale_color_alpha(renderer_style.text_color, op),
+            };
+            renderer.with_translation(Vector::new(0.0, self.offset_y), |renderer| {
+                with_popup_opacity(op, || {
+                    self.content.as_widget().draw(
+                        &tree.children[0],
+                        renderer,
+                        theme,
+                        &child_style,
+                        layout,
+                        cursor,
+                        viewport,
+                    );
+                });
+            });
+        } else {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                renderer_style,
+                layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: iced_layout::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        if !self.interactive {
+            return None;
+        }
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<PopoutFadeFrame<'a, Message>> for Element<'a, Message> {
+    fn from(frame: PopoutFadeFrame<'a, Message>) -> Self {
+        Element::new(frame)
+    }
+}
+
+/// Compact tactile monochrome pin toggle button for pop-out window headers.
 ///
-/// Uses verified `MesloLGL Nerd Font` glyphs (`󰐃` pinned / `󰤰` unpinned),
-/// active accent fill/tint when pinned, and muted tonal style when unpinned.
-pub fn popout_pin_btn<'a, M: Clone + 'a>(
-    tokens: &'a StyleTokens,
+/// Uses [`AnimatedPinButton`] (`120ms` ease-out accent tint crossfade + pushpin orientation)
+/// at strict `0 Hz` idle once settled.
+pub fn popout_pin_btn<M: Clone>(
+    tokens: &StyleTokens,
     pinned: bool,
     on_press: M,
-) -> StyledFrame<'a, M> {
-    let state = WidgetState {
-        pinned,
-        selected: pinned,
-        active: pinned,
-        ..WidgetState::default()
-    };
-    let (mut idle, mut hover, mut pressed) =
-        tokens.secondary_btn_frame_styles(&["popout-pin-btn", "plan-fmt-btn"], state, pinned);
-
-    let radius = border::Radius::from((7.0 * tokens.rounding_scale).max(0.0));
-    idle.radius = radius;
-    hover.radius = radius;
-    pressed.radius = radius;
-
-    let (glyph, fg) = if pinned {
-        idle.background = Some(Background::Color(tokens.accent(0.28)));
-        idle.borders = PerSideBorders::uniform(1.0, tokens.accent2(0.85));
-        hover.background = Some(Background::Color(tokens.accent(0.38)));
-        hover.borders = PerSideBorders::uniform(1.0, tokens.accent2(1.0));
-        pressed.background = Some(Background::Color(tokens.accent(0.48)));
-        pressed.borders = PerSideBorders::uniform(1.0, tokens.accent2(1.0));
-        ("󰐃", tokens.accent2(1.0))
-    } else {
-        idle.background = Some(Background::Color(tokens.fg_alpha(0.08)));
-        idle.borders = PerSideBorders::uniform(1.0, tokens.fg_alpha(0.16));
-        hover.background = Some(Background::Color(tokens.fg_alpha(0.15)));
-        hover.borders = PerSideBorders::uniform(1.0, tokens.accent(0.50));
-        pressed.background = Some(Background::Color(tokens.fg_alpha(0.22)));
-        pressed.borders = PerSideBorders::uniform(1.0, tokens.accent(0.75));
-        ("󰤰", tokens.fg_muted())
-    };
-    idle.text_color = Some(fg);
-    hover.text_color = Some(if pinned { tokens.accent2(1.0) } else { tokens.fg_main() });
-    pressed.text_color = Some(tokens.fg_main());
-
-    StyledFrame::new(
-        container(icon_text(tokens, glyph, 12.0).color(fg))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(container::transparent),
-    )
-    .on_press(on_press)
-    .padding([3, 7])
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(idle)
-    .hover_style(hover)
-    .pressed_style(pressed)
+) -> AnimatedPinButton<M> {
+    animated_pin_button(tokens, pinned, on_press)
 }
 
 #[cfg(test)]
@@ -746,5 +1097,86 @@ mod tests {
             })
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn popout_fade_lifecycle_hide_restore_mid_cancel_and_zero_idle() {
+        let mut fade = PopoutFadeTransition::hidden();
+        assert_eq!(fade.phase(), PopoutFadePhase::Hidden);
+        assert_eq!(fade.opacity(), 0.0);
+        assert!(!fade.should_have_surface());
+        assert!(!fade.input_region_active());
+        assert!(!fade.is_animating());
+
+        // Restore fade: 0.0 -> 1.0 over 100ms, settling to Visible + 0 Hz idle
+        fade.begin_show(true);
+        assert_eq!(fade.phase(), PopoutFadePhase::Showing);
+        assert!(fade.should_have_surface());
+        assert!(fade.input_region_active());
+        assert!(fade.is_animating());
+
+        let t0 = Instant::now();
+        assert!(!fade.advance(t0));
+        let t1 = t0 + Duration::from_millis(45);
+        assert!(!fade.advance(t1));
+        assert!(fade.opacity() > 0.4 && fade.opacity() < 1.0);
+        assert!(fade.offset_y() > 0.0 && fade.offset_y() < POPOUT_SETTLE_OFFSET_Y);
+
+        let t2 = t1 + Duration::from_millis(40);
+        assert!(!fade.advance(t2));
+        let t3 = t2 + Duration::from_millis(25);
+        assert!(!fade.advance(t3));
+        assert_eq!(fade.phase(), PopoutFadePhase::Visible);
+        assert_eq!(fade.opacity(), 1.0);
+        assert_eq!(fade.offset_y(), 0.0);
+        assert!(!fade.is_animating());
+        assert!(!fade.advance(t3 + Duration::from_millis(16)));
+
+        // Hide fade: 1.0 -> 0.0 over 100ms, disabling input region immediately & signalling unmap at 0.0
+        assert!(!fade.begin_hide(true));
+        assert_eq!(fade.phase(), PopoutFadePhase::Hiding);
+        assert!(fade.is_hiding());
+        assert!(!fade.input_region_active());
+        assert!(fade.is_animating());
+
+        let th0 = t3;
+        assert!(!fade.advance(th0));
+        let th1 = th0 + Duration::from_millis(40);
+        assert!(!fade.advance(th1));
+        assert!(fade.opacity() > 0.0 && fade.opacity() < 0.7);
+        assert!(fade.offset_y() > 0.0 && fade.offset_y() < POPOUT_SETTLE_OFFSET_Y);
+
+        // Mid-hide restore reverses cleanly from current opacity back to Visible without unmapping
+        fade.begin_show(true);
+        assert_eq!(fade.phase(), PopoutFadePhase::Showing);
+        assert!(fade.input_region_active());
+        let mut tr = th1;
+        assert!(!fade.advance(tr));
+        for _ in 0..4 {
+            tr += Duration::from_millis(35);
+            assert!(!fade.advance(tr));
+        }
+        assert_eq!(fade.phase(), PopoutFadePhase::Visible);
+        assert_eq!(fade.opacity(), 1.0);
+        assert!(!fade.is_animating());
+
+        // Full hide settles to Hidden + returns true once to unmap, then 0 Hz idle
+        assert!(!fade.begin_hide(true));
+        let mut th = tr;
+        assert!(!fade.advance(th));
+        let mut unmapped = false;
+        for _ in 0..4 {
+            th += Duration::from_millis(35);
+            if fade.advance(th) {
+                unmapped = true;
+                break;
+            }
+        }
+        assert!(unmapped);
+        assert_eq!(fade.phase(), PopoutFadePhase::Hidden);
+        assert_eq!(fade.opacity(), 0.0);
+        assert!(!fade.should_have_surface());
+        assert!(!fade.is_animating());
+        assert!(!fade.advance(th + Duration::from_millis(16)));
     }
 }

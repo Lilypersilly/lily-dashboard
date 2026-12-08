@@ -4,8 +4,11 @@ mod modules_gen;
 mod shader;
 mod style;
 mod surfaces;
+mod widgets;
 
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,21 +60,25 @@ use crate::core::module_loader::{self, ModuleScanResult};
 use crate::core::sounds::{self, SoundEvent};
 use crate::core::themes;
 use crate::shader::{BackdropShader, OverlayShader, ShaderClock};
+use crate::style::motion::scale_color_alpha;
 use crate::style::widgets::{
     destructive_btn, fav_item_btn, icon_text, pill_badge, plan_close_btn, power_btn, primary_btn,
-    section_header, sidebar_folder_btn, sidebar_footer_btn, sidebar_nav_btn_with_focus, subnote,
-    sys_card, themed_input, themed_scrollable, top_tool_btn, vim_mode_pill, SlideOffset,
-    TriggerHandle,
+    section_header, sidebar_folder_btn_gliding, sidebar_footer_btn,
+    sidebar_nav_active_indicator_style, sidebar_nav_btn_gliding, subnote, sys_card, themed_input,
+    themed_scrollable, top_tool_btn, vim_mode_pill, SlideOffset, TriggerHandle,
 };
 use crate::style::{
     resolve_tokens_from_config, watch_style_packages, FrameStyle, PerSideBorders, PopupEntrance,
     SideBorder, StyleTokens, StyleWatchEvent, StyledFrame,
 };
+use crate::widgets::{
+    gliding_hash, gliding_indicator, gliding_target, GLIDING_SIDEBAR_DURATION,
+};
 use crate::surfaces::media_popout::{self, MediaPopoutAction, MediaPopoutMsg, MediaPopoutState};
 use crate::surfaces::notifications::{self, NotifAction, NotifMsg, NotificationsState};
 use crate::surfaces::osd::{self, OsdAction, OsdMsg, OsdState};
 use crate::surfaces::polkit::{self, PolkitAction, PolkitMsg, PolkitState};
-use crate::surfaces::popout::{self, PopoutStore, PopoutWindowState};
+use crate::surfaces::popout::{self, PopoutFadeTransition, PopoutStore, PopoutWindowState};
 use crate::surfaces::stickies::{self, StickiesMsg, StickiesState, StickyAction};
 use crate::surfaces::switcher::{self, SwitcherMsg, SwitcherState, SwitcherUiAction};
 
@@ -250,6 +257,7 @@ struct TabPopoutRecord {
     width: u32,
     height: u32,
     state: PopoutWindowState,
+    fade: PopoutFadeTransition,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,6 +327,7 @@ enum Message {
     LaunchCapture { monitor: bool },
     LaunchColorPicker,
     KeyboardCapturedSync,
+    SecondarySurfacePressed(Id),
     TabMod(&'static str, ErasedMsg),
     OverlayMod(&'static str, ErasedMsg),
     ShellMod(&'static str, ErasedMsg),
@@ -332,6 +341,12 @@ struct LilyIcedApp {
     main_shell_initialized: bool,
     main_window_focused: bool,
     run_focus_pending: bool,
+    last_main_keyboard_interactivity: Option<KeyboardInteractivity>,
+    deferred_popout_keyboard_ids: HashSet<Id>,
+    #[cfg(test)]
+    run_focus_assert_count: usize,
+    #[cfg(test)]
+    main_kb_change_count: usize,
     run_follow_mouse: config::RunFollowMouseOverride,
     windows: HashMap<Id, WindowEntry>,
     window_size: Size,
@@ -658,6 +673,12 @@ impl LilyIcedApp {
             main_shell_initialized: false,
             main_window_focused: false,
             run_focus_pending: false,
+            last_main_keyboard_interactivity: None,
+            deferred_popout_keyboard_ids: HashSet::new(),
+            #[cfg(test)]
+            run_focus_assert_count: 0,
+            #[cfg(test)]
+            main_kb_change_count: 0,
             run_follow_mouse: config::RunFollowMouseOverride::new(init_surfaces),
             windows: HashMap::new(),
             window_size,
@@ -847,12 +868,54 @@ impl LilyIcedApp {
             .is_some_and(|rec| rec.state.is_visible(self.drawer_open))
     }
 
+    fn popouts_animated(&self) -> bool {
+        self.cfg.layout.anim_duration_ms > 0
+    }
+
+    fn has_animating_tab_popouts(&self) -> bool {
+        self.tab_popouts.values().any(|rec| rec.fade.is_animating())
+    }
+
+    fn is_popout_window_hiding(&self, id: Id) -> bool {
+        self.tab_popouts
+            .values()
+            .any(|rec| rec.window_id == Some(id) && rec.fade.is_hiding())
+            || self.stickies.is_window_hiding(id)
+    }
+
+    fn tick_tab_popout_animations(&mut self, now: Instant) -> Task<Message> {
+        let mut keys: Vec<&'static str> = self.tab_popouts.keys().copied().collect();
+        keys.sort_unstable();
+        let mut tasks = Vec::new();
+        let mut closed_any = false;
+        for tab_id in keys {
+            let mut finished_wid = None;
+            if let Some(rec) = self.tab_popouts.get_mut(&tab_id) {
+                if rec.fade.advance(now) {
+                    rec.state.drag = None;
+                    finished_wid = rec.window_id.take();
+                }
+            }
+            if let Some(wid) = finished_wid {
+                closed_any = true;
+                tasks.push(self.close_floating_surface(wid));
+            }
+        }
+        if closed_any {
+            self.reset_shader_clock_if_idle();
+        }
+        Task::batch(tasks)
+    }
+
     fn is_animating(&self) -> bool {
         (self.drawer_progress - self.drawer_anim_target).abs() > f32::EPSILON
             || (self.handle_hover_progress - self.handle_hover_target).abs() > f32::EPSILON
             || (self.tab_transition_progress - 1.0).abs() > f32::EPSILON
             || (self.detail_content_progress - 1.0).abs() > f32::EPSILON
             || (self.detail_slide_progress - self.detail_slide_target).abs() > f32::EPSILON
+            || self.notifications.is_animating()
+            || self.has_animating_tab_popouts()
+            || self.stickies.is_animating()
     }
 
     fn sync_shader_drawer_progress(&mut self) {
@@ -1692,8 +1755,12 @@ impl LilyIcedApp {
 
     fn apply_input_region_task(&mut self) -> Task<Message> {
         self.sync_run_follow_mouse_override();
+        let mut tasks = Vec::new();
+        if !self.should_auto_focus_run() && !self.deferred_popout_keyboard_ids.is_empty() {
+            tasks.push(self.flush_deferred_popout_keyboard_interactivity());
+        }
         let Some(id) = self.main_window_id else {
-            return Task::none();
+            return Task::batch(tasks);
         };
         let rects = self.input_rects();
         // exwlshellev-0.21.4 attaches ext_background_effect_surface_v1 unconditionally, so always
@@ -1701,24 +1768,58 @@ impl LilyIcedApp {
         // always_visible islands) even under Hyprland 0.56+.
         let blur_opt = blur::blur_option_for_rounded_rects(&self.blur_rects());
         let interactivity = self.main_keyboard_interactivity();
-        Task::batch([
-            Task::done(Message::SetInputRegion {
-                id,
-                callback: RegionActionCB::new(move |region| {
-                    for r in &rects {
-                        let _ = region.add(r.x, r.y, r.w, r.h);
-                    }
-                }),
+        tasks.push(Task::done(Message::SetInputRegion {
+            id,
+            callback: RegionActionCB::new(move |region| {
+                for r in &rects {
+                    let _ = region.add(r.x, r.y, r.w, r.h);
+                }
             }),
-            Task::done(Message::KeyboardInteractivityChange {
+        }));
+        if self.last_main_keyboard_interactivity != Some(interactivity) {
+            self.last_main_keyboard_interactivity = Some(interactivity);
+            #[cfg(test)]
+            {
+                self.main_kb_change_count += 1;
+            }
+            tasks.push(Task::done(Message::KeyboardInteractivityChange {
                 id,
                 keyboard_interactivity: interactivity,
-            }),
-            Task::done(Message::BlurOptionChange {
+            }));
+        }
+        tasks.push(Task::done(Message::BlurOptionChange {
+            id,
+            option: blur_opt,
+        }));
+        Task::batch(tasks)
+    }
+
+    fn flush_deferred_popout_keyboard_interactivity(&mut self) -> Task<Message> {
+        let mut ids: Vec<Id> = self.deferred_popout_keyboard_ids.drain().collect();
+        ids.sort();
+        let tasks: Vec<Task<Message>> = ids
+            .into_iter()
+            .filter(|id| self.windows.contains_key(id))
+            .map(|id| {
+                Task::done(Message::KeyboardInteractivityChange {
+                    id,
+                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                })
+            })
+            .collect();
+        Task::batch(tasks)
+    }
+
+    fn promote_deferred_popout_keyboard(&mut self, id: Id) -> Task<Message> {
+        if self.deferred_popout_keyboard_ids.remove(&id) && self.windows.contains_key(&id) {
+            self.run_focus_pending = false;
+            Task::done(Message::KeyboardInteractivityChange {
                 id,
-                option: blur_opt,
-            }),
-        ])
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            })
+        } else {
+            Task::none()
+        }
     }
 
     fn spawn_floating_surface(
@@ -1771,6 +1872,7 @@ impl LilyIcedApp {
 
     fn close_floating_surface(&mut self, id: Id) -> Task<Message> {
         self.windows.remove(&id);
+        self.deferred_popout_keyboard_ids.remove(&id);
         match self.active_drag {
             Some(ActivePopoutDrag::TabPopout { window_id, .. }) if window_id == id => {
                 self.active_drag = None;
@@ -1838,9 +1940,9 @@ impl LilyIcedApp {
                 WindowKind::FloatingSurface { ref namespace, .. } => {
                     let _ = blur::apply_surface_blur(namespace);
                     if namespace == notifications::NOTIF_TOAST_NAMESPACE {
-                        let (_, rects) = self.notifications.toast_card_rects();
+                        let (_, _, blur_rects) = self.notifications.toast_surface_regions();
                         let option = blur::blur_option_for_rects_with_radius(
-                            &rects,
+                            &blur_rects,
                             self.tokens.panel_radius,
                         );
                         tasks.push(Task::done(Message::BlurOptionChange { id, option }));
@@ -1850,7 +1952,7 @@ impl LilyIcedApp {
                             .layout_geometry(self.tokens.panel_radius);
                         let option = media_popout::blur_option_for_parts(&parts);
                         tasks.push(Task::done(Message::BlurOptionChange { id, option }));
-                    } else {
+                    } else if !self.is_popout_window_hiding(id) {
                         let w = entry.size.width.round() as i32;
                         let h = entry.size.height.round() as i32;
                         let option = blur::blur_option_for_rects_with_radius(
@@ -1862,13 +1964,15 @@ impl LilyIcedApp {
                 }
                 WindowKind::StandaloneTabPopout { .. } => {
                     let _ = blur::apply_surface_blur("lily-iced-popout");
-                    let w = entry.size.width.round() as i32;
-                    let h = entry.size.height.round() as i32;
-                    let option = blur::blur_option_for_rects_with_radius(
-                        &[ResolvedRect { x: 0, y: 0, w, h }],
-                        self.tokens.panel_radius,
-                    );
-                    tasks.push(Task::done(Message::BlurOptionChange { id, option }));
+                    if !self.is_popout_window_hiding(id) {
+                        let w = entry.size.width.round() as i32;
+                        let h = entry.size.height.round() as i32;
+                        let option = blur::blur_option_for_rects_with_radius(
+                            &[ResolvedRect { x: 0, y: 0, w, h }],
+                            self.tokens.panel_radius,
+                        );
+                        tasks.push(Task::done(Message::BlurOptionChange { id, option }));
+                    }
                 }
                 WindowKind::MainDashboard => {}
             }
@@ -1924,15 +2028,15 @@ impl LilyIcedApp {
                 id,
                 corner,
                 height,
-                rects,
+                input_rects,
+                blur_rects,
             } => {
                 let (anchor, margin, _) = notifications::corner_anchor_and_margin(&corner);
                 if let Some(entry) = self.windows.get_mut(&id) {
                     entry.size = Size::new(notifications::TOAST_WIDTH as f32, height as f32);
                 }
-                let input_rects = rects.clone();
                 let blur_opt =
-                    blur::blur_option_for_rects_with_radius(&rects, self.tokens.panel_radius);
+                    blur::blur_option_for_rects_with_radius(&blur_rects, self.tokens.panel_radius);
                 Task::batch([
                     Task::done(Message::LayoutChange {
                         id,
@@ -1940,6 +2044,28 @@ impl LilyIcedApp {
                         size: LayerSize::px(notifications::TOAST_WIDTH, height.max(1)),
                     }),
                     Task::done(Message::MarginChange { id, margin }),
+                    Task::done(Message::SetInputRegion {
+                        id,
+                        callback: RegionActionCB::new(move |region| {
+                            for r in &input_rects {
+                                let _ = region.add(r.x, r.y, r.w, r.h);
+                            }
+                        }),
+                    }),
+                    Task::done(Message::BlurOptionChange {
+                        id,
+                        option: blur_opt,
+                    }),
+                ])
+            }
+            NotifAction::UpdateToastRegions {
+                id,
+                input_rects,
+                blur_rects,
+            } => {
+                let blur_opt =
+                    blur::blur_option_for_rects_with_radius(&blur_rects, self.tokens.panel_radius);
+                Task::batch([
                     Task::done(Message::SetInputRegion {
                         id,
                         callback: RegionActionCB::new(move |region| {
@@ -2061,11 +2187,21 @@ impl LilyIcedApp {
     }
 
     fn handle_sticky_action(&mut self, action: StickyAction) -> Task<Message> {
+        self.handle_sticky_action_inner(action, false)
+    }
+
+    fn handle_sticky_action_inner(
+        &mut self,
+        action: StickyAction,
+        defer_keyboard: bool,
+    ) -> Task<Message> {
         match action {
             StickyAction::None => Task::none(),
             StickyAction::Batch(list) => {
-                let tasks: Vec<Task<Message>> =
-                    list.into_iter().map(|a| self.handle_sticky_action(a)).collect();
+                let tasks: Vec<Task<Message>> = list
+                    .into_iter()
+                    .map(|a| self.handle_sticky_action_inner(a, defer_keyboard))
+                    .collect();
                 Task::batch(tasks)
             }
             StickyAction::Spawn {
@@ -2075,13 +2211,19 @@ impl LilyIcedApp {
                 w,
                 h,
             } => {
-                let settings =
+                let mut settings =
                     stickies::layer_settings(x, y, w, h, self.tokens.card_radius);
+                if defer_keyboard {
+                    settings.keyboard_interactivity = KeyboardInteractivity::None;
+                }
                 let (id, task) = self.spawn_floating_surface(
                     format!("Lily Sticky {}", note_id),
                     stickies::STICKY_NAMESPACE,
                     settings,
                 );
+                if defer_keyboard {
+                    self.deferred_popout_keyboard_ids.insert(id);
+                }
                 self.stickies.register_window(note_id, id);
                 task
             }
@@ -2128,7 +2270,69 @@ impl LilyIcedApp {
                     }),
                 ])
             }
-            StickyAction::Close(id) => self.close_floating_surface(id),
+            StickyAction::BeginHide { id } => {
+                self.deferred_popout_keyboard_ids.remove(&id);
+                if matches!(self.active_drag, Some(ActivePopoutDrag::Sticky))
+                    && !self.stickies.has_active_drag()
+                {
+                    self.active_drag = None;
+                }
+                Task::batch([
+                    Task::done(Message::SetInputRegion {
+                        id,
+                        callback: RegionActionCB::new(|_| {}),
+                    }),
+                    Task::done(Message::BlurOptionChange {
+                        id,
+                        option: BlurOption::None,
+                    }),
+                    Task::done(Message::KeyboardInteractivityChange {
+                        id,
+                        keyboard_interactivity: KeyboardInteractivity::None,
+                    }),
+                ])
+            }
+            StickyAction::RestoreSurface { id, w, h } => {
+                let cw = w.max(200) as i32;
+                let ch = h.max(160) as i32;
+                let blur_opt = blur::blur_option_for_rects_with_radius(
+                    &[ResolvedRect {
+                        x: 0,
+                        y: 0,
+                        w: cw,
+                        h: ch,
+                    }],
+                    self.tokens.card_radius,
+                );
+                let kb = if defer_keyboard {
+                    self.deferred_popout_keyboard_ids.insert(id);
+                    KeyboardInteractivity::None
+                } else {
+                    self.deferred_popout_keyboard_ids.remove(&id);
+                    KeyboardInteractivity::OnDemand
+                };
+                Task::batch([
+                    Task::done(Message::SetInputRegion {
+                        id,
+                        callback: RegionActionCB::new(move |region| {
+                            let _ = region.add(0, 0, cw, ch);
+                        }),
+                    }),
+                    Task::done(Message::BlurOptionChange {
+                        id,
+                        option: blur_opt,
+                    }),
+                    Task::done(Message::KeyboardInteractivityChange {
+                        id,
+                        keyboard_interactivity: kb,
+                    }),
+                ])
+            }
+            StickyAction::Close(id) => {
+                let task = self.close_floating_surface(id);
+                self.reset_shader_clock_if_idle();
+                task
+            }
         }
     }
 
@@ -2250,6 +2454,8 @@ impl LilyIcedApp {
         let store_key = format!("tab:{}", tab_id);
         let saved = self.popout_store.get(&store_key).copied();
 
+        let animate = self.popouts_animated();
+        let mut restore_wid: Option<(Id, u32, u32)> = None;
         let rec = self
             .tab_popouts
             .entry(tab_id)
@@ -2264,6 +2470,7 @@ impl LilyIcedApp {
                     width: w,
                     height: h,
                     state,
+                    fade: PopoutFadeTransition::hidden(),
                 }
             });
 
@@ -2273,19 +2480,58 @@ impl LilyIcedApp {
         rec.state.visibility.open();
         rec.state.clamp_saved_pos((w as i32, h as i32), bounds);
 
-        if rec.window_id.is_some() {
-            self.status_note = format!("{} popout already open", tab_id);
-            return Task::none();
+        if let Some(wid) = rec.window_id {
+            if rec.fade.is_hiding() {
+                rec.fade.begin_show(animate);
+                restore_wid = Some((wid, w, h));
+            } else {
+                self.status_note = format!("{} popout already open", tab_id);
+                return Task::none();
+            }
+        }
+        if let Some((wid, rw, rh)) = restore_wid {
+            let cw = rw as i32;
+            let ch = rh as i32;
+            let blur_opt = blur::blur_option_for_rects_with_radius(
+                &[ResolvedRect {
+                    x: 0,
+                    y: 0,
+                    w: cw,
+                    h: ch,
+                }],
+                self.tokens.panel_radius,
+            );
+            return Task::batch([
+                Task::done(Message::SetInputRegion {
+                    id: wid,
+                    callback: RegionActionCB::new(move |region| {
+                        let _ = region.add(0, 0, cw, ch);
+                    }),
+                }),
+                Task::done(Message::BlurOptionChange {
+                    id: wid,
+                    option: blur_opt,
+                }),
+                Task::done(Message::KeyboardInteractivityChange {
+                    id: wid,
+                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                }),
+            ]);
         }
         if rec.state.is_visible(self.drawer_open) {
-            return self.map_tab_popout_window(tab_id);
+            return self.map_tab_popout_window(tab_id, false);
         }
         Task::none()
     }
 
-    fn map_tab_popout_window(&mut self, tab_id: &'static str) -> Task<Message> {
+    fn map_tab_popout_window(
+        &mut self,
+        tab_id: &'static str,
+        defer_keyboard: bool,
+    ) -> Task<Message> {
         self.ensure_tab_loaded(tab_id);
         let bounds = self.monitor_bounds();
+        let animate = self.popouts_animated();
         let Some(rec) = self.tab_popouts.get_mut(&tab_id) else {
             return Task::none();
         };
@@ -2297,6 +2543,7 @@ impl LilyIcedApp {
         let def_pos = popout::default_centered_pos(bounds.0, bounds.1, w as i32, h as i32);
         let (x, y) = rec.state.resolved_pos(def_pos, (w as i32, h as i32), bounds);
         rec.state.pos = Some((x, y));
+        rec.fade.begin_show(animate);
         let title = rec.title.clone();
 
         let id = Id::unique();
@@ -2317,13 +2564,20 @@ impl LilyIcedApp {
             anchor: Anchor::Top | Anchor::Left,
             exclusive_zone: Some(0),
             margin: Some(popout::top_left_margin(x, y)),
-            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            keyboard_interactivity: if defer_keyboard {
+                KeyboardInteractivity::None
+            } else {
+                KeyboardInteractivity::OnDemand
+            },
             output_option: OutputOption::Active,
             events_transparent: false,
             namespace: Some(popout_ns.to_string()),
             blur_option,
         };
         rec.window_id = Some(id);
+        if defer_keyboard {
+            self.deferred_popout_keyboard_ids.insert(id);
+        }
         self.windows.insert(
             id,
             WindowEntry {
@@ -2337,21 +2591,93 @@ impl LilyIcedApp {
     fn sync_tab_popouts_visibility(&mut self) -> Task<Message> {
         let mut keys: Vec<&'static str> = self.tab_popouts.keys().copied().collect();
         keys.sort_unstable();
+        let defer_keyboard = self.drawer_open && self.should_auto_focus_run();
+        let animate = self.popouts_animated();
         let mut tasks = Vec::new();
         for tab_id in keys {
-            let (should_show, win_id) = match self.tab_popouts.get(&tab_id) {
-                Some(rec) => (rec.state.is_visible(self.drawer_open), rec.window_id),
+            let (should_show, win_id, is_hiding, w, h) = match self.tab_popouts.get(&tab_id) {
+                Some(rec) => (
+                    rec.state.is_visible(self.drawer_open),
+                    rec.window_id,
+                    rec.fade.is_hiding(),
+                    rec.width.clamp(280, 1600) as i32,
+                    rec.height.clamp(220, 1200) as i32,
+                ),
                 None => continue,
             };
             if should_show && win_id.is_none() {
-                tasks.push(self.map_tab_popout_window(tab_id));
-            } else if !should_show {
+                tasks.push(self.map_tab_popout_window(tab_id, defer_keyboard));
+            } else if should_show && is_hiding {
                 if let Some(wid) = win_id {
                     if let Some(rec) = self.tab_popouts.get_mut(&tab_id) {
-                        rec.window_id = None;
-                        rec.state.drag = None;
+                        rec.fade.begin_show(animate);
                     }
-                    tasks.push(self.close_floating_surface(wid));
+                    let blur_opt = blur::blur_option_for_rects_with_radius(
+                        &[ResolvedRect {
+                            x: 0,
+                            y: 0,
+                            w,
+                            h,
+                        }],
+                        self.tokens.panel_radius,
+                    );
+                    let kb = if defer_keyboard {
+                        self.deferred_popout_keyboard_ids.insert(wid);
+                        KeyboardInteractivity::None
+                    } else {
+                        self.deferred_popout_keyboard_ids.remove(&wid);
+                        KeyboardInteractivity::OnDemand
+                    };
+                    tasks.push(Task::done(Message::SetInputRegion {
+                        id: wid,
+                        callback: RegionActionCB::new(move |region| {
+                            let _ = region.add(0, 0, w, h);
+                        }),
+                    }));
+                    tasks.push(Task::done(Message::BlurOptionChange {
+                        id: wid,
+                        option: blur_opt,
+                    }));
+                    tasks.push(Task::done(Message::KeyboardInteractivityChange {
+                        id: wid,
+                        keyboard_interactivity: kb,
+                    }));
+                }
+            } else if !should_show {
+                if let Some(wid) = win_id {
+                    let close_now = if let Some(rec) = self.tab_popouts.get_mut(&tab_id) {
+                        rec.state.drag = None;
+                        if matches!(
+                            self.active_drag,
+                            Some(ActivePopoutDrag::TabPopout { window_id, .. }) if window_id == wid
+                        ) {
+                            self.active_drag = None;
+                        }
+                        let immediate = rec.fade.begin_hide(animate);
+                        if immediate {
+                            rec.window_id = None;
+                        }
+                        immediate
+                    } else {
+                        true
+                    };
+                    if close_now {
+                        tasks.push(self.close_floating_surface(wid));
+                    } else {
+                        self.deferred_popout_keyboard_ids.remove(&wid);
+                        tasks.push(Task::done(Message::SetInputRegion {
+                            id: wid,
+                            callback: RegionActionCB::new(|_| {}),
+                        }));
+                        tasks.push(Task::done(Message::BlurOptionChange {
+                            id: wid,
+                            option: BlurOption::None,
+                        }));
+                        tasks.push(Task::done(Message::KeyboardInteractivityChange {
+                            id: wid,
+                            keyboard_interactivity: KeyboardInteractivity::None,
+                        }));
+                    }
                 }
             }
         }
@@ -2367,6 +2693,7 @@ impl LilyIcedApp {
             if let Some(rec) = self.tab_popouts.get_mut(&tid) {
                 rec.state.visibility.close_explicit();
                 rec.state.drag = None;
+                rec.fade.snap_hidden();
                 rec.window_id = None;
             }
         }
@@ -2505,7 +2832,9 @@ impl LilyIcedApp {
                 }
                 BusEvent::Core(CoreEvent::TabChanged(tab_id)) => {
                     if let Some(id) = self.find_tab_id(tab_id) {
-                        tasks.push(self.select_tab_internal(id));
+                        if self.active_tab != Some(id) {
+                            tasks.push(self.select_tab_internal(id));
+                        }
                         need_region_update = true;
                     }
                     if self.active_shell.is_some() {
@@ -2567,9 +2896,15 @@ impl LilyIcedApp {
                     );
                     tasks.push(mp_t.map(Message::MediaPopout));
                     tasks.push(self.handle_media_popout_action(mp_act));
+                    self.stickies.set_animate_transitions(self.popouts_animated());
                     let (st_t, st_act) = self.stickies.update(StickiesMsg::DashboardOpen(*open));
                     tasks.push(st_t.map(Message::Stickies));
-                    tasks.push(self.handle_sticky_action(st_act));
+                    tasks.push(
+                        self.handle_sticky_action_inner(
+                            st_act,
+                            *open && self.should_auto_focus_run(),
+                        ),
+                    );
                     tasks.push(self.sync_tab_popouts_visibility());
                     self.reset_shader_clock_if_idle();
                     if self.active_shell.is_some() {
@@ -2668,20 +3003,34 @@ impl LilyIcedApp {
             }
             CliCommand::Close => self.update(Message::CloseDrawer),
             CliCommand::Tab(id) => {
+                let target_tab = self.find_tab_id(&id);
+                let was_closed = !self.drawer_open;
                 let mut tasks = Vec::new();
-                if !self.drawer_open {
+                if was_closed {
+                    self.armed_power_slot = None;
+                    self.close_all_popovers();
                     self.start_drawer_transition(true);
                     self.vim.sync_on_drawer_open(&self.cfg.bindings);
                     self.trigger_shader_pulse(1.0);
                     sounds::play(SoundEvent::DashOpen);
                     tasks.push(self.tray.refresh_on_open(&self.cfg).map(Message::Tray));
                     tasks.push(self.weather.refresh_on_open().map(Message::Weather));
-                    self.event_bus.publish(CoreEvent::DrawerToggled(true));
-                    tasks.push(self.drain_events());
                 }
-                if let Some(tab) = self.find_tab_id(&id) {
-                    tasks.push(self.update(Message::SelectTab(tab)));
+                if let Some(tab) = target_tab {
+                    if was_closed {
+                        tasks.push(self.select_tab_internal(tab));
+                        self.event_bus.publish(CoreEvent::TabChanged(tab.to_string()));
+                        self.event_bus.publish(CoreEvent::DrawerToggled(true));
+                        tasks.push(self.drain_events());
+                        tasks.push(self.apply_input_region_task());
+                    } else {
+                        tasks.push(self.update(Message::SelectTab(tab)));
+                    }
                 } else {
+                    if was_closed {
+                        self.event_bus.publish(CoreEvent::DrawerToggled(true));
+                        tasks.push(self.drain_events());
+                    }
                     self.status_note = format!("Tab '{}' pending batch port", id);
                     eprintln!("[lily-iced] CLI --tab '{}' is not yet ported (see PARITY_CHECKLIST.md)", id);
                     tasks.push(self.request_run_focus());
@@ -2836,12 +3185,22 @@ impl LilyIcedApp {
             self.vim.mode = VimMode::Insert;
             self.vim.active_pane = VimPane::MainPanel;
         }
+        #[cfg(test)]
+        {
+            self.run_focus_assert_count += 1;
+        }
         widget_op::focus(WidgetId::new(input_id))
+    }
+
+    fn is_run_open_transitioning(&self) -> bool {
+        (self.drawer_open && (self.drawer_progress - 1.0).abs() > f32::EPSILON)
+            || (self.tab_transition_progress - 1.0).abs() > f32::EPSILON
     }
 
     fn request_run_focus(&mut self) -> Task<Message> {
         if self.should_auto_focus_run() {
-            self.run_focus_pending = !self.main_window_focused;
+            self.run_focus_pending =
+                !self.main_window_focused || self.is_run_open_transitioning();
             self.focus_run_input_task()
         } else {
             self.run_focus_pending = false;
@@ -2852,10 +3211,25 @@ impl LilyIcedApp {
     fn handle_main_window_focused(&mut self) -> Task<Message> {
         self.main_window_focused = true;
         if self.run_focus_pending && self.should_auto_focus_run() {
-            self.run_focus_pending = false;
+            if !self.is_run_open_transitioning() {
+                self.run_focus_pending = false;
+            }
             return self.focus_run_input_task();
         }
         self.run_focus_pending = false;
+        Task::none()
+    }
+
+    fn handle_run_transition_settled(&mut self) -> Task<Message> {
+        if self.run_focus_pending {
+            if self.should_auto_focus_run() {
+                if self.main_window_focused {
+                    self.run_focus_pending = false;
+                }
+                return self.focus_run_input_task();
+            }
+            self.run_focus_pending = false;
+        }
         Task::none()
     }
 
@@ -3178,27 +3552,32 @@ impl LilyIcedApp {
                         },
                     );
                     self.refresh_cached_layout();
-                    let reg_task = self.apply_input_region_task();
                     let mut tasks = vec![
-                        reg_task,
                         self.tray.refresh_on_open(&self.cfg).map(Message::Tray),
                         self.weather.refresh_on_open().map(Message::Weather),
                     ];
+                    for cmd in dbus::take_startup_commands() {
+                        tasks.push(self.apply_cli_command(cmd));
+                    }
                     let (mp_t, mp_act) = self.media_popout.update(
                         MediaPopoutMsg::DashboardOpen(self.drawer_open),
                         self.tokens.panel_radius,
                     );
                     tasks.push(mp_t.map(Message::MediaPopout));
                     tasks.push(self.handle_media_popout_action(mp_act));
+                    self.stickies.set_animate_transitions(self.popouts_animated());
                     let (st_t, st_act) = self
                         .stickies
                         .update(StickiesMsg::DashboardOpen(self.drawer_open));
                     tasks.push(st_t.map(Message::Stickies));
-                    tasks.push(self.handle_sticky_action(st_act));
+                    tasks.push(
+                        self.handle_sticky_action_inner(
+                            st_act,
+                            self.drawer_open && self.should_auto_focus_run(),
+                        ),
+                    );
                     tasks.push(self.sync_tab_popouts_visibility());
-                    for cmd in dbus::take_startup_commands() {
-                        tasks.push(self.apply_cli_command(cmd));
-                    }
+                    tasks.push(self.apply_input_region_task());
                     return Task::batch(tasks);
                 }
                 Task::none()
@@ -3225,6 +3604,9 @@ impl LilyIcedApp {
                     if Some(id) == self.main_window_id
                         || (self.main_window_id.is_none() && !self.windows.contains_key(&id))
                     {
+                        if is_opened || self.main_window_id != Some(id) {
+                            self.last_main_keyboard_interactivity = None;
+                        }
                         self.main_window_id = Some(id);
                         self.windows.entry(id).or_insert(WindowEntry {
                             kind: WindowKind::MainDashboard,
@@ -3245,6 +3627,9 @@ impl LilyIcedApp {
                         return Task::batch([shell_task, clamp_task, self.apply_input_region_task()]);
                     }
                     if is_popout {
+                        if self.is_popout_window_hiding(id) {
+                            return Task::none();
+                        }
                         let option = blur::blur_option_for_rects_with_radius(
                             &[ResolvedRect {
                                 x: 0,
@@ -3258,12 +3643,12 @@ impl LilyIcedApp {
                     }
                     if let Some(ns) = float_ns {
                         if ns == notifications::NOTIF_TOAST_NAMESPACE {
-                            let (_, rects) = self.notifications.toast_card_rects();
+                            let (_, input_rects, blur_rects) =
+                                self.notifications.toast_surface_regions();
                             let blur_opt = blur::blur_option_for_rects_with_radius(
-                                &rects,
+                                &blur_rects,
                                 self.tokens.panel_radius,
                             );
-                            let input_rects = rects.clone();
                             return Task::batch([
                                 Task::done(Message::BlurOptionChange {
                                     id,
@@ -3306,6 +3691,9 @@ impl LilyIcedApp {
                         } else {
                             self.tokens.panel_radius
                         };
+                        if ns == stickies::STICKY_NAMESPACE && self.is_popout_window_hiding(id) {
+                            return Task::none();
+                        }
                         let option = blur::blur_option_for_rects_with_radius(
                             &[ResolvedRect {
                                 x: 0,
@@ -3606,6 +3994,7 @@ impl LilyIcedApp {
                 Task::none()
             }
             Message::AnimationTick(now) => {
+                let was_run_transitioning = self.is_run_open_transitioning();
                 let mut region_settled = false;
                 let mut detail_settled = false;
 
@@ -3695,11 +4084,23 @@ impl LilyIcedApp {
                 if !self.drawer_open && self.drawer_progress == 0.0 && region_settled {
                     self.reset_shader_clock_if_idle();
                 }
+                let mut tasks = Vec::new();
                 if region_settled {
-                    self.apply_input_region_task()
-                } else {
-                    Task::none()
+                    tasks.push(self.apply_input_region_task());
                 }
+                if was_run_transitioning && !self.is_run_open_transitioning() {
+                    tasks.push(self.handle_run_transition_settled());
+                }
+                let notif_act = self.notifications.tick_animations(now);
+                if notif_act != NotifAction::None {
+                    tasks.push(self.handle_notif_action(notif_act));
+                }
+                tasks.push(self.tick_tab_popout_animations(now));
+                let sticky_act = self.stickies.tick_animations(now);
+                if sticky_act != StickyAction::None {
+                    tasks.push(self.handle_sticky_action(sticky_act));
+                }
+                Task::batch(tasks)
             }
             Message::ToggleDetailPane => {
                 self.detail_open = !self.detail_open;
@@ -3814,6 +4215,7 @@ impl LilyIcedApp {
                 if opens_pop {
                     self.context_menu = None;
                     self.vim.help_open = false;
+                    self.run_focus_pending = false;
                 }
                 let (task, act) = self.tray.update(m, &self.cfg, shader::cursor_pos());
                 let mut tasks = vec![task.map(Message::Tray)];
@@ -3861,10 +4263,12 @@ impl LilyIcedApp {
                         self.start_detail_slide(next_detail);
                         self.refresh_cached_layout();
                     }
-                    if self.weather.popover_open && self.weather.search_mode {
+                    if self.weather.popover_open {
                         self.run_focus_pending = false;
-                        self.vim.mode = VimMode::Insert;
-                        tasks.push(widget_op::focus(WidgetId::new(WEATHER_SEARCH_INPUT_ID)));
+                        if self.weather.search_mode {
+                            self.vim.mode = VimMode::Insert;
+                            tasks.push(widget_op::focus(WidgetId::new(WEATHER_SEARCH_INPUT_ID)));
+                        }
                     }
                 }
                 match act {
@@ -3942,6 +4346,7 @@ impl LilyIcedApp {
                     matches!(m, StickiesMsg::MoveEnd(_) | StickiesMsg::ResizeEnd(_));
                 let should_check_clock =
                     matches!(m, StickiesMsg::TogglePin(_) | StickiesMsg::DeleteSticky(_));
+                self.stickies.set_animate_transitions(self.popouts_animated());
                 let (task, act) = self.stickies.update(m);
                 if is_drag_start && self.stickies.has_active_drag() {
                     self.active_drag = Some(ActivePopoutDrag::Sticky);
@@ -4432,6 +4837,7 @@ impl LilyIcedApp {
                 });
                 self.update(Message::CloseDrawer)
             }
+            Message::SecondarySurfacePressed(id) => self.promote_deferred_popout_keyboard(id),
             Message::ShaderClickPulse(win_id) => {
                 let allow = if self.main_window_id == Some(win_id) {
                     self.main_shaders_active()
@@ -4550,6 +4956,9 @@ impl LilyIcedApp {
         }
         if self.has_active_popout_drag() {
             subs.push(iced::event::listen_with(listen_popout_drag_events));
+        }
+        if !self.deferred_popout_keyboard_ids.is_empty() {
+            subs.push(iced::event::listen_with(listen_deferred_popout_press));
         }
         if let Some(ref shell) = self.active_shell {
             subs.push(
@@ -4764,6 +5173,19 @@ fn listen_popout_drag_events(
     }
 }
 
+fn listen_deferred_popout_press(
+    event: Event,
+    _status: iced::event::Status,
+    id: Id,
+) -> Option<Message> {
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_)) => {
+            Some(Message::SecondarySurfacePressed(id))
+        }
+        _ => None,
+    }
+}
+
 fn map_tab_sub((id, msg): (&'static str, ErasedMsg)) -> Message {
     Message::TabMod(id, msg)
 }
@@ -4868,13 +5290,16 @@ impl LilyIcedApp {
         let rec = self.tab_popouts.get(&tab_id);
         let pinned = rec.is_some_and(|r| r.state.visibility.pinned);
         let is_dragging = rec.is_some_and(|r| r.state.is_dragging());
+        let opacity = rec.map_or(1.0, |r| r.fade.opacity());
+        let offset_y = rec.map_or(0.0, |r| r.fade.offset_y());
+        let interactive = rec.is_none_or(|r| !r.fade.is_hiding());
 
         let drag_title = popout::popout_drag_handle(
             row![
                 text(title)
                     .font(self.tokens.ui_font_bold())
                     .size(self.tokens.fs(16.0))
-                    .color(self.tokens.accent2(1.0)),
+                    .color(scale_color_alpha(self.tokens.accent2(1.0), opacity)),
                 Space::new().width(Length::Fill),
             ]
             .align_y(Alignment::Center)
@@ -4885,7 +5310,8 @@ impl LilyIcedApp {
 
         let header = row![
             drag_title,
-            popout::popout_pin_btn(&self.tokens, pinned, Message::ToggleTabPopoutPin(tab_id)),
+            popout::popout_pin_btn(&self.tokens, pinned, Message::ToggleTabPopoutPin(tab_id))
+                .key(tab_id),
             plan_close_btn(
                 &self.tokens,
                 text("×").size(self.tokens.fs(13.0)),
@@ -4913,7 +5339,14 @@ impl LilyIcedApp {
         if style.inset_shadows.is_empty() {
             style.inset_shadows.push(self.tokens.floating_top_highlight());
         }
-        let (bd_float, ov_float) = self.floating_shaders();
+        let (bd_float, ov_float) = if shaders_active {
+            (
+                self.backdrop.with_drawer_progress(opacity),
+                self.overlay.with_drawer_progress(opacity),
+            )
+        } else {
+            self.floating_shaders()
+        };
         let (bd_ref, ov_ref) = if shaders_active {
             (Some(&bd_float), Some(&ov_float))
         } else {
@@ -4926,7 +5359,7 @@ impl LilyIcedApp {
                 .position(|t| t.id == tab_id)
                 .map(|i| i % 4)
                 .unwrap_or(0);
-        self.wrap_floating_with_shaders(
+        let card_el = self.wrap_floating_with_shaders(
             body.into(),
             style,
             16,
@@ -4937,7 +5370,8 @@ impl LilyIcedApp {
             shaders_active,
             bd_ref,
             ov_ref,
-        )
+        );
+        popout::popout_fade_frame(opacity, offset_y, interactive, card_el)
     }
 
     fn main_shaders_active(&self) -> bool {
@@ -5297,11 +5731,7 @@ impl LilyIcedApp {
                     px,
                     py,
                 );
-                if dx.abs() < 0.01 {
-                    stage = stage.push(self.place_rect(animated_unified, panel_el));
-                } else {
-                    stage = stage.push(SlideOffset::new(px, py, panel_el));
-                }
+                stage = stage.push(SlideOffset::new(px, py, panel_el));
                 if let Some(trig) = resolved.blocks.get(&SlotId::Trigger) {
                     if trig.visible {
                         let protrude = self.trigger_protrude_px(trig.rect.h.max(40) as f32, true);
@@ -5312,23 +5742,13 @@ impl LilyIcedApp {
                             px + (animated_unified.w as f32) - 1.0
                         };
                         let handle_y = trig.rect.y as f32;
-                        let handle_rect = ResolvedRect {
-                            x: handle_x.round() as i32,
-                            y: trig.rect.y,
-                            w: handle_w.ceil() as i32,
-                            h: trig.rect.h,
-                        };
                         let trigger_ui = self.view_trigger_slot_protrude(
                             trig,
                             handle_w,
                             trig.rect.h.max(40) as f32,
                             handle_w,
                         );
-                        if handle_x >= 0.0 && handle_y >= 0.0 && dx.abs() < 0.01 {
-                            stage = stage.push(self.place_rect(handle_rect, trigger_ui));
-                        } else {
-                            stage = stage.push(SlideOffset::new(handle_x, handle_y, trigger_ui));
-                        }
+                        stage = stage.push(SlideOffset::new(handle_x, handle_y, trigger_ui));
                     }
                 }
             }
@@ -5380,11 +5800,7 @@ impl LilyIcedApp {
                         let px = block.rect.x as f32 + dx;
                         let py = block.rect.y as f32 + dy;
                         if let Some(el) = self.view_slot_at(resolved, block, px, py) {
-                            if dx.abs() < 0.01 && dy.abs() < 0.01 {
-                                stage = stage.push(self.place_block(block, el));
-                            } else {
-                                stage = stage.push(SlideOffset::new(px, py, el));
-                            }
+                            stage = stage.push(SlideOffset::new(px, py, el));
                         }
                     }
                 }
@@ -5700,13 +6116,13 @@ impl LilyIcedApp {
             },
         };
         let raw_tab_body = self.view_tab_body(self.active_tab);
-        let tab_body_inner: Element<'a, Message> = if self.tab_transition_progress < 1.0 {
+        let tab_dy = if self.tab_transition_progress < 1.0 {
             let t_eased = cubic_bezier_ease_out(self.tab_transition_progress);
-            let dy = (1.0 - t_eased) * 14.0 * self.tab_transition_dir;
-            SlideOffset::new(0.0, dy, raw_tab_body).into()
+            (1.0 - t_eased) * 14.0 * self.tab_transition_dir
         } else {
-            raw_tab_body
+            0.0
         };
+        let tab_body_inner: Element<'a, Message> = SlideOffset::new(0.0, tab_dy, raw_tab_body).into();
         let tab_body = StyledFrame::new(tab_body_inner)
             .style(FrameStyle {
                 background: tab_body_bg,
@@ -5797,10 +6213,8 @@ impl LilyIcedApp {
                 SlideOffset::new(slide_x, content_dy, raw_detail)
                     .child_width(inner_detail_w)
                     .into()
-            } else if content_dy.abs() > 0.05 {
-                SlideOffset::new(0.0, content_dy, raw_detail).into()
             } else {
-                raw_detail
+                SlideOffset::new(0.0, content_dy, raw_detail).into()
             };
             let detail_pane = StyledFrame::new(detail_inner)
                 .padding(12)
@@ -5819,8 +6233,16 @@ impl LilyIcedApp {
                     .height(Length::Fill)
                     .into()
             }
+        } else if is_right {
+            row![Space::new().width(Length::Fixed(0.0)), main_col]
+                .spacing(0)
+                .height(Length::Fill)
+                .into()
         } else {
-            main_col.into()
+            row![main_col]
+                .spacing(0)
+                .height(Length::Fill)
+                .into()
         };
 
         self.wrap_island_with_shaders_at(
@@ -6190,13 +6612,13 @@ impl LilyIcedApp {
                     shaders_active,
                 );
                 let raw_body = self.view_tab_body(self.active_tab);
-                let body: Element<'a, Message> = if self.tab_transition_progress < 1.0 {
+                let tab_dy = if self.tab_transition_progress < 1.0 {
                     let t_eased = cubic_bezier_ease_out(self.tab_transition_progress);
-                    let dy = (1.0 - t_eased) * 14.0 * self.tab_transition_dir;
-                    SlideOffset::new(0.0, dy, raw_body).into()
+                    (1.0 - t_eased) * 14.0 * self.tab_transition_dir
                 } else {
-                    raw_body
+                    0.0
                 };
+                let body: Element<'a, Message> = SlideOffset::new(0.0, tab_dy, raw_body).into();
                 Some(self.wrap_island_with_shaders_at(
                     body,
                     style,
@@ -6217,13 +6639,13 @@ impl LilyIcedApp {
                     extra,
                     shaders_active,
                 );
-                let detail: Element<'a, Message> = if self.detail_content_progress < 1.0 {
+                let dy = if self.detail_content_progress < 1.0 {
                     let c_eased = cubic_bezier_ease_out(self.detail_content_progress);
-                    let dy = (1.0 - c_eased) * 12.0;
-                    SlideOffset::new(0.0, dy, raw_detail).into()
+                    (1.0 - c_eased) * 12.0
                 } else {
-                    raw_detail
+                    0.0
                 };
+                let detail: Element<'a, Message> = SlideOffset::new(0.0, dy, raw_detail).into();
                 self.wrap_island_with_shaders_at(
                     detail,
                     style,
@@ -6287,7 +6709,7 @@ impl LilyIcedApp {
         let stateful = meta.lifecycle == ModuleLifecycle::Stateful;
         let loaded = slot.loaded;
         let badge = self.badges.get(meta.id).map(|s| s.as_str());
-        let btn = sidebar_nav_btn_with_focus(
+        let btn = sidebar_nav_btn_gliding(
             &self.tokens,
             meta.icon,
             meta.title,
@@ -6299,9 +6721,8 @@ impl LilyIcedApp {
             horizontal,
             Message::SelectTab(slot.id),
         );
-        mouse_area(btn)
-            .on_right_press(Message::OpenTabContextMenu(slot.id))
-            .into()
+        let item = mouse_area(btn).on_right_press(Message::OpenTabContextMenu(slot.id));
+        gliding_target(item, selected).into()
     }
 
     fn wrap_folder_children<'a>(
@@ -6345,10 +6766,15 @@ impl LilyIcedApp {
 
     fn build_sidebar_rail_items<'a>(&'a self) -> Element<'a, Message> {
         let mut rail = column![].spacing(1).padding([4, 0]).width(Length::Fill);
+        let mut sig_hasher = DefaultHasher::new();
+        let mut active_key: Option<u64> = None;
+        let popover_open = self.weather.popover_open;
+
         let has_custom_items = !self.cfg.layout.sidebar_items.is_empty()
             && self.cfg.layout.sidebar_items.iter().any(|it| {
                 config::is_sidebar_tab_id(it) && self.tabs.iter().any(|t| t.id == it.as_str())
             });
+        has_custom_items.hash(&mut sig_hasher);
 
         let make_sep = || -> Element<'a, Message> {
             let sep_color = self.tokens.accent(0.35);
@@ -6372,25 +6798,46 @@ impl LilyIcedApp {
                 has_active: bool,
                 children: Vec<Element<'a, Message>>,
             }
+            let flush_folder = |tokens: &'a StyleTokens,
+                                rail: iced::widget::Column<'a, Message>,
+                                prev: FolderAccum<'a>,
+                                sig_hasher: &mut DefaultHasher,
+                                active_key: &mut Option<u64>|
+             -> iced::widget::Column<'a, Message> {
+                "folder".hash(sig_hasher);
+                prev.name.hash(sig_hasher);
+                prev.collapsed.hash(sig_hasher);
+                let folder_active = prev.collapsed && prev.has_active && !popover_open;
+                if folder_active && active_key.is_none() {
+                    *active_key = Some(gliding_hash(("folder", prev.name.as_str())));
+                }
+                let btn = sidebar_folder_btn_gliding(
+                    tokens,
+                    prev.name.clone(),
+                    !prev.collapsed,
+                    folder_active,
+                    Message::ToggleGroup(prev.name),
+                );
+                let mut grp = column![gliding_target(btn, folder_active)]
+                    .spacing(1)
+                    .width(Length::Fill);
+                if !prev.collapsed && !prev.children.is_empty() {
+                    grp = grp.push(self.wrap_folder_children(prev.children));
+                }
+                rail.push(grp)
+            };
             let mut cur_folder: Option<FolderAccum<'a>> = None;
 
             for item in &self.cfg.layout.sidebar_items {
                 if let Some(raw) = item.strip_prefix("folder:") {
                     if let Some(prev) = cur_folder.take() {
-                        let lbl = if prev.collapsed {
-                            format!("▸ {}", prev.name)
-                        } else {
-                            format!("▾ {}", prev.name)
-                        };
-                        rail = rail.push(sidebar_folder_btn(
+                        rail = flush_folder(
                             &self.tokens,
-                            lbl,
-                            prev.collapsed && prev.has_active,
-                            Message::ToggleGroup(prev.name),
-                        ));
-                        if !prev.collapsed && !prev.children.is_empty() {
-                            rail = rail.push(self.wrap_folder_children(prev.children));
-                        }
+                            rail,
+                            prev,
+                            &mut sig_hasher,
+                            &mut active_key,
+                        );
                     }
                     let name = if raw.trim().is_empty() {
                         "Folder".to_string()
@@ -6406,27 +6853,22 @@ impl LilyIcedApp {
                     });
                 } else if item == "/folder" {
                     if let Some(prev) = cur_folder.take() {
-                        let lbl = if prev.collapsed {
-                            format!("▸ {}", prev.name)
-                        } else {
-                            format!("▾ {}", prev.name)
-                        };
-                        rail = rail.push(sidebar_folder_btn(
+                        rail = flush_folder(
                             &self.tokens,
-                            lbl,
-                            prev.collapsed && prev.has_active,
-                            Message::ToggleGroup(prev.name),
-                        ));
-                        if !prev.collapsed && !prev.children.is_empty() {
-                            rail = rail.push(self.wrap_folder_children(prev.children));
-                        }
+                            rail,
+                            prev,
+                            &mut sig_hasher,
+                            &mut active_key,
+                        );
                     }
                 } else if item == "---" {
                     if let Some(ref mut f) = cur_folder {
                         if !f.collapsed {
+                            "sep".hash(&mut sig_hasher);
                             f.children.push(make_sep());
                         }
                     } else {
+                        "sep".hash(&mut sig_hasher);
                         rail = rail.push(make_sep());
                     }
                 } else if let Some(slot) = self.tabs.iter().find(|t| t.id == item.as_str()) {
@@ -6436,28 +6878,31 @@ impl LilyIcedApp {
                             f.has_active = true;
                         }
                         if !f.collapsed {
+                            "tab".hash(&mut sig_hasher);
+                            slot.id.hash(&mut sig_hasher);
+                            if is_active && !popover_open && active_key.is_none() {
+                                active_key = Some(gliding_hash(("tab", slot.id)));
+                            }
                             f.children.push(self.view_tab_button(slot, false));
                         }
                     } else {
+                        "tab".hash(&mut sig_hasher);
+                        slot.id.hash(&mut sig_hasher);
+                        if is_active && !popover_open && active_key.is_none() {
+                            active_key = Some(gliding_hash(("tab", slot.id)));
+                        }
                         rail = rail.push(self.view_tab_button(slot, false));
                     }
                 }
             }
             if let Some(prev) = cur_folder.take() {
-                let lbl = if prev.collapsed {
-                    format!("▸ {}", prev.name)
-                } else {
-                    format!("▾ {}", prev.name)
-                };
-                rail = rail.push(sidebar_folder_btn(
+                rail = flush_folder(
                     &self.tokens,
-                    lbl,
-                    prev.collapsed && prev.has_active,
-                    Message::ToggleGroup(prev.name),
-                ));
-                if !prev.collapsed && !prev.children.is_empty() {
-                    rail = rail.push(self.wrap_folder_children(prev.children));
-                }
+                    rail,
+                    prev,
+                    &mut sig_hasher,
+                    &mut active_key,
+                );
             }
         } else {
             let misc_collapsed = self.collapsed_groups.iter().any(|g| g == "Misc");
@@ -6469,45 +6914,92 @@ impl LilyIcedApp {
 
             if !misc_tabs.is_empty() {
                 let misc_has_active = misc_tabs.iter().any(|t| self.active_tab == Some(t.id));
-                rail = rail.push(sidebar_folder_btn(
+                let folder_active = misc_collapsed && misc_has_active && !popover_open;
+                "folder".hash(&mut sig_hasher);
+                "Misc".hash(&mut sig_hasher);
+                misc_collapsed.hash(&mut sig_hasher);
+                if folder_active && active_key.is_none() {
+                    active_key = Some(gliding_hash(("folder", "Misc")));
+                }
+                let btn = sidebar_folder_btn_gliding(
                     &self.tokens,
-                    if misc_collapsed { "▸ Misc" } else { "▾ Misc" },
-                    misc_collapsed && misc_has_active,
+                    "Misc",
+                    !misc_collapsed,
+                    folder_active,
                     Message::ToggleGroup("Misc".to_string()),
-                ));
+                );
+                let mut misc_col = column![gliding_target(btn, folder_active)]
+                    .spacing(1)
+                    .width(Length::Fill);
                 if !misc_collapsed {
                     let ch = misc_tabs
                         .into_iter()
-                        .map(|s| self.view_tab_button(s, false))
+                        .map(|s| {
+                            "tab".hash(&mut sig_hasher);
+                            s.id.hash(&mut sig_hasher);
+                            if !popover_open && self.active_tab == Some(s.id) && active_key.is_none()
+                            {
+                                active_key = Some(gliding_hash(("tab", s.id)));
+                            }
+                            self.view_tab_button(s, false)
+                        })
                         .collect();
-                    rail = rail.push(self.wrap_folder_children(ch));
+                    misc_col = misc_col.push(self.wrap_folder_children(ch));
                 }
+                rail = rail.push(misc_col);
             }
 
             if !sys_tabs.is_empty() {
                 let sys_has_active = sys_tabs.iter().any(|t| self.active_tab == Some(t.id));
+                let folder_active = sys_collapsed && sys_has_active && !popover_open;
+                "folder".hash(&mut sig_hasher);
+                "System".hash(&mut sig_hasher);
+                sys_collapsed.hash(&mut sig_hasher);
+                if folder_active && active_key.is_none() {
+                    active_key = Some(gliding_hash(("folder", "System")));
+                }
                 rail = rail.push(Space::new().height(2));
-                rail = rail.push(sidebar_folder_btn(
+                let btn = sidebar_folder_btn_gliding(
                     &self.tokens,
-                    if sys_collapsed { "▸ System" } else { "▾ System" },
-                    sys_collapsed && sys_has_active,
+                    "System",
+                    !sys_collapsed,
+                    folder_active,
                     Message::ToggleGroup("System".to_string()),
-                ));
+                );
+                let mut sys_col = column![gliding_target(btn, folder_active)]
+                    .spacing(1)
+                    .width(Length::Fill);
                 if !sys_collapsed {
                     let ch = sys_tabs
                         .into_iter()
-                        .map(|s| self.view_tab_button(s, false))
+                        .map(|s| {
+                            "tab".hash(&mut sig_hasher);
+                            s.id.hash(&mut sig_hasher);
+                            if !popover_open && self.active_tab == Some(s.id) && active_key.is_none()
+                            {
+                                active_key = Some(gliding_hash(("tab", s.id)));
+                            }
+                            self.view_tab_button(s, false)
+                        })
                         .collect();
-                    rail = rail.push(self.wrap_folder_children(ch));
+                    sys_col = sys_col.push(self.wrap_folder_children(ch));
                 }
+                rail = rail.push(sys_col);
             }
         }
 
         if self.tabs.is_empty() {
+            "empty".hash(&mut sig_hasher);
             rail = rail.push(subnote(&self.tokens, "0 modules in modules/"));
         }
 
-        rail.into()
+        let list_sig = sig_hasher.finish();
+        let (pill_style, edge_bar) = sidebar_nav_active_indicator_style(&self.tokens, false);
+        gliding_indicator(rail, list_sig, active_key)
+            .pill_style(pill_style)
+            .maybe_edge_bar(edge_bar)
+            .duration(GLIDING_SIDEBAR_DURATION)
+            .into()
     }
 
     fn view_tab_rail_at(
@@ -6521,12 +7013,30 @@ impl LilyIcedApp {
     ) -> Element<'_, Message> {
         if orientation == LayoutOrientation::Horizontal {
             let mut r = row![].spacing(4).align_y(Alignment::Center);
+            let mut sig_hasher = DefaultHasher::new();
+            "horiz".hash(&mut sig_hasher);
+            self.tabs.len().hash(&mut sig_hasher);
+            let mut active_key = None;
             for slot in &self.tabs {
+                slot.id.hash(&mut sig_hasher);
+                if !self.weather.popover_open
+                    && self.active_tab == Some(slot.id)
+                    && active_key.is_none()
+                {
+                    active_key = Some(gliding_hash(("tab", slot.id)));
+                }
                 r = r.push(self.view_tab_button(slot, true));
             }
             if self.tabs.is_empty() {
+                "empty".hash(&mut sig_hasher);
                 r = r.push(subnote(&self.tokens, "No modules"));
             }
+            let list_sig = sig_hasher.finish();
+            let (pill_style, edge_bar) = sidebar_nav_active_indicator_style(&self.tokens, true);
+            let gliding = gliding_indicator(r, list_sig, active_key)
+                .pill_style(pill_style)
+                .maybe_edge_bar(edge_bar)
+                .duration(GLIDING_SIDEBAR_DURATION);
             let shaders_active = self.main_shaders_active();
             let style = self.panel_style_for_classes(
                 &["layout-block", "slot-tab-list"],
@@ -6534,7 +7044,7 @@ impl LilyIcedApp {
                 shaders_active,
             );
             return self.wrap_island_with_shaders_at(
-                scrollable(r)
+                scrollable(gliding)
                     .direction(scrollable::Direction::Horizontal(
                         scrollable::Scrollbar::hidden(),
                     ))
@@ -7416,6 +7926,94 @@ mod tests {
     }
 
     #[test]
+    fn tab_popout_animated_hide_restore_lifecycle_and_pinned_unaffected() {
+        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let orig_cfg = config::get();
+        config::update(|c| {
+            c.active_shell.clear();
+            c.layout.anim_duration_ms = 350;
+        });
+        let (mut app, _) = LilyIcedApp::new_with_descriptors(test_descriptors(), false);
+        app.window_size = Size::new(1920.0, 1080.0);
+        app.cfg.layout.anim_duration_ms = 350;
+
+        // Open unpinned "alpha" and pinned "beta"
+        let _ = app.update(Message::ContextPopoutTab("alpha"));
+        let _ = app.update(Message::ContextPopoutTab("beta"));
+        let _ = app.update(Message::ToggleTabPopoutPin("beta"));
+        let alpha_win = app
+            .tab_popouts
+            .get(&"alpha")
+            .and_then(|r| r.window_id)
+            .expect("alpha popout mapped");
+        let beta_win = app
+            .tab_popouts
+            .get(&"beta")
+            .and_then(|r| r.window_id)
+            .expect("beta popout mapped");
+
+        // Settle entrance fades to 0 Hz idle
+        let mut now = Instant::now();
+        let _ = app.update(Message::AnimationTick(now));
+        for _ in 0..4 {
+            now += Duration::from_millis(35);
+            let _ = app.update(Message::AnimationTick(now));
+        }
+        assert!(!app.has_animating_tab_popouts());
+        assert!(!app.is_animating());
+
+        // Closing drawer begins hide fade on unpinned "alpha"; pinned "beta" stays visible & untouched
+        let _ = app.update(Message::CloseDrawer);
+        assert!(!app.drawer_open);
+        assert!(app.is_animating());
+        assert!(app.has_animating_tab_popouts());
+        assert!(app.is_popout_window_hiding(alpha_win));
+        assert!(!app.is_popout_window_hiding(beta_win));
+        assert_eq!(app.tab_popouts.get(&"beta").unwrap().fade.opacity(), 1.0);
+        assert_eq!(app.tab_popouts.get(&"beta").unwrap().window_id, Some(beta_win));
+
+        // Step past 100ms hide fade + 350ms drawer close -> unpinned "alpha" unmaps & settles to 0 Hz idle
+        app.drawer_anim_last_tick = Some(now);
+        let _ = app.update(Message::AnimationTick(now));
+        for _ in 0..10 {
+            now += Duration::from_millis(45);
+            let _ = app.update(Message::AnimationTick(now));
+        }
+        assert_eq!(app.tab_popouts.get(&"alpha").unwrap().window_id, None);
+        assert!(!app.windows.contains_key(&alpha_win));
+        assert!(app.tab_popouts.get(&"alpha").unwrap().fade.is_hidden());
+        assert_eq!(app.tab_popouts.get(&"beta").unwrap().window_id, Some(beta_win));
+        assert_eq!(app.tab_popouts.get(&"beta").unwrap().fade.opacity(), 1.0);
+        assert!(!app.has_animating_tab_popouts());
+        assert!(!app.is_animating());
+
+        // Reopening drawer restores unpinned "alpha" with entrance fade and settles back to 0 Hz idle
+        let _ = app.update(Message::ToggleDrawer);
+        assert!(app.drawer_open);
+        let alpha_win_2 = app
+            .tab_popouts
+            .get(&"alpha")
+            .and_then(|r| r.window_id)
+            .expect("unpinned alpha should remap on restore");
+        assert!(app.windows.contains_key(&alpha_win_2));
+        assert!(app.is_animating());
+        assert!(app.has_animating_tab_popouts());
+        assert!(!app.is_popout_window_hiding(alpha_win_2));
+
+        app.drawer_anim_last_tick = Some(now);
+        let _ = app.update(Message::AnimationTick(now));
+        for _ in 0..10 {
+            now += Duration::from_millis(45);
+            let _ = app.update(Message::AnimationTick(now));
+        }
+        assert!(!app.has_animating_tab_popouts());
+        assert!(!app.is_animating());
+        assert_eq!(app.tab_popouts.get(&"alpha").unwrap().fade.opacity(), 1.0);
+
+        config::update(|c| *c = orig_cfg);
+    }
+
+    #[test]
     fn run_focus_pending_and_keyboard_interactivity_transitions() {
         let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let orig_cfg = config::get();
@@ -7564,5 +8162,307 @@ mod tests {
         assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::OnDemand);
 
         config::update(|c| *c = orig_cfg);
+    }
+
+    fn run_test_descriptors() -> Vec<ModuleDescriptor> {
+        let mut descriptors = vec![ModuleDescriptor {
+            id: "run",
+            title: "Run",
+            icon: "󰀻",
+            lifecycle: ModuleLifecycle::Stateless,
+            kind: ModuleKind::Tab,
+            is_headless: false,
+            system_tab_title: None,
+            build_tab: Some(build_run_test_tab),
+            build_overlay: None,
+            build_shell: None,
+            build_theme: None,
+            build_system_tab: None,
+            register_search: None,
+            init: None,
+        }];
+        descriptors.extend(test_descriptors());
+        descriptors
+    }
+
+    #[test]
+    fn run_focus_persists_across_drawer_slide_and_reasserts_on_settle() {
+        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let orig_cfg = config::get();
+        config::update(|c| {
+            c.active_shell.clear();
+            c.layout.anim_duration_ms = 350;
+            c.layout.default_tab = "alpha".to_string();
+            c.bindings.esc_to_close = true;
+            c.bindings.vim.enabled = false;
+            c.bindings.vim.start_in_normal = false;
+        });
+
+        let (mut app, _) = LilyIcedApp::new_with_descriptors(run_test_descriptors(), false);
+        let main_id = Id::unique();
+        app.main_window_id = Some(main_id);
+        let _ = app.apply_input_region_task();
+
+        // Close drawer cleanly and settle to 0.0
+        let _ = app.update(Message::CloseDrawer);
+        let mut now = Instant::now();
+        app.drawer_anim_last_tick = Some(now);
+        for _ in 0..25 {
+            now += Duration::from_millis(20);
+            let _ = app.update(Message::AnimationTick(now));
+        }
+        assert!(!app.drawer_open);
+        assert_eq!(app.drawer_progress, 0.0);
+        assert!(!app.is_animating());
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::None);
+
+        app.run_focus_assert_count = 0;
+        app.main_kb_change_count = 0;
+
+        // Open via --tab run while closed
+        let _ = app.apply_cli_command(CliCommand::Tab("run".to_string()));
+        assert!(app.drawer_open);
+        assert_eq!(app.active_tab, Some("run"));
+        assert_eq!(app.drawer_progress, 0.0);
+        assert!(app.run_focus_pending);
+        assert!(app.run_focus_assert_count >= 1);
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::Exclusive);
+        assert_eq!(app.main_kb_change_count, 1);
+
+        // Early Window::Event::Focused mid-slide must NOT clear run_focus_pending prematurely
+        let before_early_focus = app.run_focus_assert_count;
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Focused),
+            main_id,
+            false,
+        ));
+        assert!(app.main_window_focused);
+        assert!(app.run_focus_assert_count > before_early_focus);
+        assert!(app.run_focus_pending);
+
+        // Mid-slide Unfocused -> Focused keeps pending intent intact
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Unfocused),
+            main_id,
+            false,
+        ));
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Focused),
+            main_id,
+            false,
+        ));
+        assert!(app.run_focus_pending);
+
+        // Halfway through drawer slide: still pending, no redundant KeyboardInteractivityChange
+        app.drawer_anim_last_tick = Some(now);
+        app.tab_anim_last_tick = Some(now);
+        for _ in 0..8 {
+            now += Duration::from_millis(20);
+            let _ = app.update(Message::AnimationTick(now));
+        }
+        assert!(app.drawer_progress < 1.0);
+        assert!(app.run_focus_pending);
+        assert_eq!(app.main_kb_change_count, 1);
+
+        // Finish settling: focus re-asserted on settle, flag cleared, no extra interactivity churn, 0 Hz idle
+        let before_settle = app.run_focus_assert_count;
+        for _ in 0..20 {
+            now += Duration::from_millis(20);
+            let _ = app.update(Message::AnimationTick(now));
+        }
+        assert_eq!(app.drawer_progress, 1.0);
+        assert_eq!(app.tab_transition_progress, 1.0);
+        assert!(!app.is_animating());
+        assert!(!app.run_focus_pending);
+        assert_eq!(app.run_focus_assert_count, before_settle + 1);
+        assert_eq!(app.main_kb_change_count, 1);
+
+        // Subsequent Unfocused -> Focused once settled must not re-assert focus
+        let after_settle = app.run_focus_assert_count;
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Unfocused),
+            main_id,
+            false,
+        ));
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Focused),
+            main_id,
+            false,
+        ));
+        assert_eq!(app.run_focus_assert_count, after_settle);
+
+        // Closing restores KeyboardInteractivity::None
+        let _ = app.update(Message::CloseDrawer);
+        assert!(!app.drawer_open);
+        assert!(!app.run_focus_pending);
+        assert_eq!(app.main_keyboard_interactivity(), KeyboardInteractivity::None);
+        assert_eq!(app.main_kb_change_count, 2);
+
+        config::update(|c| *c = orig_cfg);
+    }
+
+    #[test]
+    fn run_focus_on_settle_cancelled_by_tab_switch_close_or_popover_and_slow_compositor() {
+        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let orig_cfg = config::get();
+        config::update(|c| {
+            c.active_shell.clear();
+            c.layout.anim_duration_ms = 350;
+            c.layout.default_tab = "alpha".to_string();
+            c.bindings.esc_to_close = true;
+            c.bindings.vim.enabled = false;
+            c.bindings.vim.start_in_normal = false;
+        });
+
+        let (mut app, _) = LilyIcedApp::new_with_descriptors(run_test_descriptors(), false);
+        let main_id = Id::unique();
+        app.main_window_id = Some(main_id);
+        let mut now = Instant::now();
+
+        let settle_all = |app: &mut LilyIcedApp, now: &mut Instant| {
+            app.drawer_anim_last_tick = Some(*now);
+            app.tab_anim_last_tick = Some(*now);
+            app.detail_slide_last_tick = Some(*now);
+            for _ in 0..30 {
+                *now += Duration::from_millis(20);
+                let _ = app.update(Message::AnimationTick(*now));
+            }
+        };
+
+        // Case A: tab switch before settle cancels focus re-assertion
+        let _ = app.update(Message::CloseDrawer);
+        settle_all(&mut app, &mut now);
+        let _ = app.apply_cli_command(CliCommand::Tab("run".to_string()));
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Focused),
+            main_id,
+            false,
+        ));
+        let _ = app.update(Message::SelectTab("alpha"));
+        assert!(!app.run_focus_pending);
+        let before_a = app.run_focus_assert_count;
+        settle_all(&mut app, &mut now);
+        assert_eq!(app.run_focus_assert_count, before_a);
+
+        // Case B: closing drawer before settle cancels focus re-assertion and settles to 0 Hz
+        let _ = app.update(Message::CloseDrawer);
+        settle_all(&mut app, &mut now);
+        let _ = app.apply_cli_command(CliCommand::Tab("run".to_string()));
+        assert!(app.run_focus_pending);
+        let _ = app.update(Message::CloseDrawer);
+        assert!(!app.run_focus_pending);
+        let before_b = app.run_focus_assert_count;
+        settle_all(&mut app, &mut now);
+        assert_eq!(app.run_focus_assert_count, before_b);
+        assert!(!app.is_animating());
+
+        // Case C: opening popover before settle cancels focus re-assertion
+        let _ = app.apply_cli_command(CliCommand::Tab("run".to_string()));
+        assert!(app.run_focus_pending);
+        let _ = app.update(Message::TogglePowerMenu);
+        assert!(!app.run_focus_pending);
+        let before_c = app.run_focus_assert_count;
+        settle_all(&mut app, &mut now);
+        assert_eq!(app.run_focus_assert_count, before_c);
+        let _ = app.update(Message::CloseAllPopovers);
+
+        // Case D: drawer settles before compositor sends Window::Event::Focused
+        let _ = app.update(Message::CloseDrawer);
+        settle_all(&mut app, &mut now);
+        let _ = app.apply_cli_command(CliCommand::Tab("run".to_string()));
+        assert!(!app.main_window_focused);
+        assert!(app.run_focus_pending);
+        let before_d_settle = app.run_focus_assert_count;
+        settle_all(&mut app, &mut now);
+        assert_eq!(app.run_focus_assert_count, before_d_settle + 1);
+        assert!(app.run_focus_pending);
+        let _ = app.update(Message::IcedEvent(
+            Event::Window(iced::window::Event::Focused),
+            main_id,
+            false,
+        ));
+        assert_eq!(app.run_focus_assert_count, before_d_settle + 2);
+        assert!(!app.run_focus_pending);
+
+        config::update(|c| *c = orig_cfg);
+    }
+
+    #[test]
+    fn unpinned_popouts_and_stickies_defer_keyboard_focus_on_run_open() {
+        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let orig_cfg = config::get();
+        config::update(|c| {
+            c.active_shell.clear();
+            c.layout.anim_duration_ms = 0;
+            c.layout.default_tab = "alpha".to_string();
+            c.bindings.vim.enabled = false;
+            c.bindings.vim.start_in_normal = false;
+        });
+
+        let (mut app, _) = LilyIcedApp::new_with_descriptors(run_test_descriptors(), false);
+        app.window_size = Size::new(1920.0, 1080.0);
+        let main_id = Id::unique();
+        app.main_window_id = Some(main_id);
+
+        let sticky_win = |app: &LilyIcedApp| -> Option<Id> {
+            app.windows.iter().find_map(|(&id, entry)| match &entry.kind {
+                WindowKind::FloatingSurface { namespace, .. }
+                    if namespace == stickies::STICKY_NAMESPACE =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+        };
+
+        // Spawn an unpinned tab popout and an unpinned sticky note, then close dashboard
+        let _ = app.update(Message::Stickies(StickiesMsg::DashboardOpen(true)));
+        let _ = app.update(Message::ContextPopoutTab("alpha"));
+        let _ = app.update(Message::Stickies(StickiesMsg::NewSticky));
+        assert!(app.tab_popouts.get(&"alpha").and_then(|r| r.window_id).is_some());
+        assert!(sticky_win(&app).is_some());
+
+        let _ = app.update(Message::CloseDrawer);
+        assert_eq!(app.tab_popouts.get(&"alpha").and_then(|r| r.window_id), None);
+        assert!(sticky_win(&app).is_none());
+
+        // Reopening onto --tab run remaps both, deferring their keyboard interactivity
+        let _ = app.apply_cli_command(CliCommand::Tab("run".to_string()));
+        let pop_id = app
+            .tab_popouts
+            .get(&"alpha")
+            .and_then(|r| r.window_id)
+            .expect("unpinned popout should remap on open");
+        let sticky_id = sticky_win(&app).expect("unpinned sticky should remap on open");
+        assert!(app.deferred_popout_keyboard_ids.contains(&pop_id));
+        assert!(app.deferred_popout_keyboard_ids.contains(&sticky_id));
+
+        // Pressing a deferred secondary surface promotes it and clears run_focus_pending
+        app.run_focus_pending = true;
+        let _ = app.update(Message::SecondarySurfacePressed(sticky_id));
+        assert!(!app.deferred_popout_keyboard_ids.contains(&sticky_id));
+        assert!(!app.run_focus_pending);
+        assert!(app.deferred_popout_keyboard_ids.contains(&pop_id));
+
+        // Switching away from Run flushes remaining deferred surfaces back to OnDemand
+        let _ = app.update(Message::SelectTab("alpha"));
+        assert!(app.deferred_popout_keyboard_ids.is_empty());
+
+        config::update(|c| *c = orig_cfg);
+    }
+
+    #[test]
+    fn slide_offset_tag_is_stateless_for_tree_stability() {
+        use iced::advanced::Widget;
+        let a = SlideOffset::new(0.0, 0.0, StyledFrame::new(text("x")));
+        let b = SlideOffset::new(10.0, 0.0, container(text("x")));
+        assert_eq!(
+            Widget::<Message, iced::Theme, iced::Renderer>::tag(&a),
+            iced::advanced::widget::tree::Tag::stateless()
+        );
+        assert_eq!(
+            Widget::<Message, iced::Theme, iced::Renderer>::tag(&b),
+            iced::advanced::widget::tree::Tag::stateless()
+        );
     }
 }

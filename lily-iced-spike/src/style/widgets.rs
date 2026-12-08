@@ -30,12 +30,13 @@ use iced::{
 };
 
 use crate::core::layout::DockEdge;
+use crate::widgets::{animated_chevron, GlidingEdgeBar, GlidingPillStyle};
 use super::css::{CssShadow, WidgetState};
 use super::frame::{ActiveIndicator, PerSideBorders, StyledFrame};
 use super::motion::{
-    clamp_alpha, current_popup_opacity, lerp_color, scale_color_alpha, MotionValue, RedrawNeed,
-    ScrollbarFadeState,
+    clamp_alpha, current_popup_opacity, lerp_color, scale_color_alpha, MotionValue,
 };
+pub use super::smooth_scroll::{smooth_scrollable, smooth_scrollable_end, SmoothScrollable};
 use super::tokens::ButtonVariant;
 use super::{StylePackPreview, StyleTokens};
 
@@ -234,250 +235,20 @@ pub fn thin_scrollbar() -> scrollable::Scrollbar {
         .margin(2)
 }
 
-/// Overlay scrollable wrapper that fades its slim pill scrollbar in on hover/scroll
-/// and fades cleanly back out to `0 Hz` idle without shifting row widths.
-pub struct FadingScrollable<'a, Message> {
-    inner: scrollable::Scrollable<'a, Message>,
-    fade_alpha: Arc<AtomicU32>,
-}
-
-impl<'a, Message: 'a> FadingScrollable<'a, Message> {
-    fn new(
-        content: impl Into<Element<'a, Message>>,
-        tokens: &'a StyleTokens,
-        scrollbar: scrollable::Scrollbar,
-    ) -> Self {
-        let fade_alpha = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
-        let inner = scrollable(content)
-            .direction(scrollable::Direction::Vertical(scrollbar))
-            .style(tokens.fading_scrollable_style(Arc::clone(&fade_alpha)));
-        Self { inner, fade_alpha }
-    }
-
-    pub fn id(mut self, id: impl Into<WidgetId>) -> Self {
-        self.inner = self.inner.id(id);
-        self
-    }
-
-    pub fn width(mut self, width: impl Into<Length>) -> Self {
-        self.inner = self.inner.width(width);
-        self
-    }
-
-    pub fn height(mut self, height: impl Into<Length>) -> Self {
-        self.inner = self.inner.height(height);
-        self
-    }
-
-    pub fn direction(mut self, direction: scrollable::Direction) -> Self {
-        self.inner = self.inner.direction(direction);
-        self
-    }
-
-    pub fn on_scroll(
-        mut self,
-        f: impl Fn(scrollable::Viewport) -> Message + 'a,
-    ) -> Self {
-        self.inner = self.inner.on_scroll(f);
-        self
-    }
-}
-
-impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
-    for FadingScrollable<'a, Message>
-{
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<ScrollbarFadeState>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(ScrollbarFadeState::new())
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        let inner_w: &dyn Widget<Message, iced::Theme, iced::Renderer> = &self.inner;
-        vec![Tree::new(inner_w)]
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        let inner_w: &dyn Widget<Message, iced::Theme, iced::Renderer> = &self.inner;
-        tree.diff_children(&[inner_w]);
-    }
-
-    fn size(&self) -> Size<Length> {
-        Widget::<Message, iced::Theme, iced::Renderer>::size(&self.inner)
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &iced::Renderer,
-        limits: &iced_layout::Limits,
-    ) -> iced_layout::Node {
-        Widget::<Message, iced::Theme, iced::Renderer>::layout(
-            &mut self.inner,
-            &mut tree.children[0],
-            renderer,
-            limits,
-        )
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: iced_layout::Layout<'_>,
-        renderer: &iced::Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        Widget::<Message, iced::Theme, iced::Renderer>::operate(
-            &mut self.inner,
-            &mut tree.children[0],
-            layout,
-            renderer,
-            operation,
-        );
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        layout: iced_layout::Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &iced::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        Widget::<Message, iced::Theme, iced::Renderer>::update(
-            &mut self.inner,
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
-
-        let fade = tree.state.downcast_mut::<ScrollbarFadeState>();
-        let bounds = layout.bounds();
-        let over_pane = cursor.is_over(bounds);
-        let over_rail = cursor
-            .position_over(bounds)
-            .is_some_and(|p| p.x >= bounds.x + bounds.width - 14.0);
-
-        let need = match event {
-            Event::Window(window::Event::RedrawRequested(now)) => fade.on_redraw(*now),
-            Event::Mouse(mouse::Event::WheelScrolled { .. }) if over_pane => {
-                fade.on_scroll(std::time::Instant::now())
-            }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over_rail => {
-                fade.on_drag_change(true, std::time::Instant::now())
-            }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if fade.dragging => {
-                fade.on_drag_change(false, std::time::Instant::now())
-            }
-            Event::Mouse(
-                mouse::Event::CursorMoved { .. }
-                | mouse::Event::CursorEntered
-                | mouse::Event::CursorLeft,
-            ) => fade.on_hover_change(over_pane, over_rail, std::time::Instant::now()),
-            _ => RedrawNeed::None,
-        };
-
-        match need {
-            RedrawNeed::None => {}
-            RedrawNeed::NextFrame => shell.request_redraw(),
-            RedrawNeed::At(deadline) => shell.request_redraw_at(deadline),
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: iced_layout::Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        Widget::<Message, iced::Theme, iced::Renderer>::mouse_interaction(
-            &self.inner,
-            &tree.children[0],
-            layout,
-            cursor,
-            viewport,
-            renderer,
-        )
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        renderer_style: &renderer::Style,
-        layout: iced_layout::Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let fade = tree.state.downcast_ref::<ScrollbarFadeState>();
-        let eff_alpha = clamp_alpha(fade.opacity() * current_popup_opacity());
-        self.fade_alpha.store(eff_alpha.to_bits(), Ordering::Relaxed);
-        Widget::<Message, iced::Theme, iced::Renderer>::draw(
-            &self.inner,
-            &tree.children[0],
-            renderer,
-            theme,
-            renderer_style,
-            layout,
-            cursor,
-            viewport,
-        );
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: iced_layout::Layout<'b>,
-        renderer: &iced::Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
-        Widget::<Message, iced::Theme, iced::Renderer>::overlay(
-            &mut self.inner,
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
-    }
-}
-
-impl<'a, Message: 'a> From<FadingScrollable<'a, Message>> for Element<'a, Message> {
-    fn from(s: FadingScrollable<'a, Message>) -> Self {
-        Element::new(s)
-    }
-}
+pub type FadingScrollable<'a, Message> = SmoothScrollable<'a, Message>;
 
 pub fn themed_scrollable<'a, M: 'a>(
     tokens: &'a StyleTokens,
     content: impl Into<Element<'a, M>>,
-) -> FadingScrollable<'a, M> {
-    FadingScrollable::new(content, tokens, thin_scrollbar())
+) -> SmoothScrollable<'a, M> {
+    smooth_scrollable(tokens, content)
 }
 
 pub fn themed_scrollable_end<'a, M: 'a>(
     tokens: &'a StyleTokens,
     content: impl Into<Element<'a, M>>,
-) -> FadingScrollable<'a, M> {
-    FadingScrollable::new(
-        content,
-        tokens,
-        thin_scrollbar().anchor(scrollable::Anchor::End),
-    )
+) -> SmoothScrollable<'a, M> {
+    smooth_scrollable_end(tokens, content)
 }
 
 pub fn section_header<'a, M: 'a>(tokens: &'a StyleTokens, label: &str) -> Element<'a, M> {
@@ -540,13 +311,15 @@ pub fn accordion_header_btn<'a, M: Clone + 'a>(
     summary: impl Into<String>,
     on_press: M,
 ) -> StyledFrame<'a, M> {
+    let title_str = title.into();
     let hdr_row = row![
-        text(if open { "▾" } else { "▸" })
-            .font(tokens.mono_font_bold())
+        animated_chevron(open)
+            .key(&title_str)
             .size(tokens.fs(12.0))
-            .color(tokens.contrast_accent2())
-            .width(Length::Fixed(14.0)),
-        text(title.into())
+            .width(Length::Fixed(tokens.fs(14.0)))
+            .height(Length::Fixed(tokens.fs(14.0)))
+            .color(tokens.contrast_accent2()),
+        text(title_str)
             .font(tokens.mono_font_bold())
             .size(tokens.fs(12.0))
             .color(tokens.fg_main())
@@ -626,18 +399,34 @@ pub fn power_btn<'a, M: Clone + 'a>(
         .pressed_style(pressed)
 }
 
-pub fn ws_pill_btn<'a, M: Clone + 'a>(
+pub fn ws_pill_active_style(tokens: &StyleTokens) -> GlidingPillStyle {
+    let state = WidgetState {
+        active: true,
+        ..WidgetState::default()
+    };
+    let (idle, _, _) = tokens.secondary_btn_frame_styles(&["ws-pill-btn"], state, true);
+    GlidingPillStyle::from_frame_style(&idle)
+}
+
+fn ws_pill_btn_inner<'a, M: Clone + 'a>(
     tokens: &'a StyleTokens,
     content: impl Into<Element<'a, M>>,
     active: bool,
     on_press: M,
+    gliding_managed: bool,
 ) -> StyledFrame<'a, M> {
     let state = WidgetState {
         active,
         ..WidgetState::default()
     };
-    let (idle, hover, pressed) =
+    let (mut idle, hover, pressed) =
         tokens.secondary_btn_frame_styles(&["ws-pill-btn"], state, active);
+    if gliding_managed && active {
+        idle.background = None;
+        idle.borders = PerSideBorders::default();
+        idle.outer_shadows.clear();
+        idle.inset_shadows.clear();
+    }
     StyledFrame::new(content)
         .on_press(on_press)
         .padding([2, 9])
@@ -646,6 +435,24 @@ pub fn ws_pill_btn<'a, M: Clone + 'a>(
         .style(idle)
         .hover_style(hover)
         .pressed_style(pressed)
+}
+
+pub fn ws_pill_btn<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    content: impl Into<Element<'a, M>>,
+    active: bool,
+    on_press: M,
+) -> StyledFrame<'a, M> {
+    ws_pill_btn_inner(tokens, content, active, on_press, false)
+}
+
+pub fn ws_pill_btn_gliding<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    content: impl Into<Element<'a, M>>,
+    active: bool,
+    on_press: M,
+) -> StyledFrame<'a, M> {
+    ws_pill_btn_inner(tokens, content, active, on_press, true)
 }
 
 pub fn top_tool_btn<'a, M: Clone + 'a>(
@@ -750,30 +557,67 @@ pub fn plan_close_btn<'a, M: Clone + 'a>(
         .pressed_style(pressed)
 }
 
-pub fn sidebar_folder_btn<'a, M: Clone + 'a>(
+fn sidebar_folder_btn_inner<'a, M: Clone + 'a>(
     tokens: &'a StyleTokens,
     label: impl Into<String>,
+    expanded: bool,
     has_active: bool,
     on_press: M,
+    gliding_managed: bool,
 ) -> StyledFrame<'a, M> {
     let state = WidgetState {
         selected: has_active,
         active: has_active,
         ..WidgetState::default()
     };
-    let (idle, hover, pressed) =
+    let (mut idle, hover, pressed) =
         tokens.secondary_btn_frame_styles(&["sidebar-folder-btn"], state, has_active);
-    StyledFrame::new(
-        text(label.into())
+    if gliding_managed && has_active {
+        idle.background = None;
+        idle.borders = PerSideBorders::default();
+        idle.outer_shadows.clear();
+        idle.inset_shadows.clear();
+    }
+    let label_str = label.into();
+    let content = row![
+        animated_chevron(expanded)
+            .key(&label_str)
+            .size(tokens.fs(11.0))
+            .width(Length::Fixed(tokens.fs(12.0)))
+            .height(Length::Fixed(tokens.fs(12.0))),
+        text(label_str)
             .font(tokens.ui_font_bold())
             .size(tokens.fs(13.0)),
-    )
-    .on_press(on_press)
-    .padding([5, 8])
-    .width(Length::Fill)
-    .style(idle)
-    .hover_style(hover)
-    .pressed_style(pressed)
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    StyledFrame::new(content)
+        .on_press(on_press)
+        .padding([5, 8])
+        .width(Length::Fill)
+        .style(idle)
+        .hover_style(hover)
+        .pressed_style(pressed)
+}
+
+pub fn sidebar_folder_btn<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    label: impl Into<String>,
+    expanded: bool,
+    has_active: bool,
+    on_press: M,
+) -> StyledFrame<'a, M> {
+    sidebar_folder_btn_inner(tokens, label, expanded, has_active, on_press, false)
+}
+
+pub fn sidebar_folder_btn_gliding<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    label: impl Into<String>,
+    expanded: bool,
+    has_active: bool,
+    on_press: M,
+) -> StyledFrame<'a, M> {
+    sidebar_folder_btn_inner(tokens, label, expanded, has_active, on_press, true)
 }
 
 pub fn sidebar_footer_btn<'a, M: Clone + 'a>(
@@ -984,6 +828,33 @@ pub fn sidebar_nav_btn<'a, M: Clone + 'a>(
     )
 }
 
+pub fn sidebar_nav_active_indicator_style(
+    tokens: &StyleTokens,
+    compact_horizontal: bool,
+) -> (GlidingPillStyle, Option<GlidingEdgeBar>) {
+    let state = WidgetState {
+        selected: true,
+        ..WidgetState::default()
+    };
+    let (idle, _, _) = tokens.secondary_btn_frame_styles(&["sidebar-nav-btn"], state, true);
+    let ind_color = if tokens.button_variant == ButtonVariant::Solid {
+        scale_color_alpha(tokens.on_accent_fg(), 0.85)
+    } else {
+        tokens.accent2(0.95)
+    };
+    let use_indicator = !compact_horizontal || tokens.button_variant != ButtonVariant::Ghost;
+    let edge_bar = if use_indicator {
+        Some(if compact_horizontal {
+            GlidingEdgeBar::bottom(ind_color)
+        } else {
+            GlidingEdgeBar::left(ind_color)
+        })
+    } else {
+        None
+    };
+    (GlidingPillStyle::from_frame_style(&idle), edge_bar)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sidebar_nav_btn_with_focus<'a, M: Clone + 'a>(
     tokens: &'a StyleTokens,
@@ -996,6 +867,63 @@ pub fn sidebar_nav_btn_with_focus<'a, M: Clone + 'a>(
     badge: Option<&str>,
     compact_horizontal: bool,
     on_press: M,
+) -> StyledFrame<'a, M> {
+    sidebar_nav_btn_inner(
+        tokens,
+        icon,
+        title,
+        selected,
+        focused,
+        stateful,
+        loaded,
+        badge,
+        compact_horizontal,
+        on_press,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sidebar_nav_btn_gliding<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    icon: &str,
+    title: &str,
+    selected: bool,
+    focused: bool,
+    stateful: bool,
+    loaded: bool,
+    badge: Option<&str>,
+    compact_horizontal: bool,
+    on_press: M,
+) -> StyledFrame<'a, M> {
+    sidebar_nav_btn_inner(
+        tokens,
+        icon,
+        title,
+        selected,
+        focused,
+        stateful,
+        loaded,
+        badge,
+        compact_horizontal,
+        on_press,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_nav_btn_inner<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    icon: &str,
+    title: &str,
+    selected: bool,
+    focused: bool,
+    stateful: bool,
+    loaded: bool,
+    badge: Option<&str>,
+    compact_horizontal: bool,
+    on_press: M,
+    gliding_managed: bool,
 ) -> StyledFrame<'a, M> {
     let mut r = row![].spacing(6).align_y(Alignment::Center);
 
@@ -1030,21 +958,17 @@ pub fn sidebar_nav_btn_with_focus<'a, M: Clone + 'a>(
     };
     let (mut idle, hover, pressed) =
         tokens.secondary_btn_frame_styles(&["sidebar-nav-btn"], state, selected);
+    if gliding_managed && selected {
+        idle.background = None;
+        idle.outer_shadows.clear();
+        idle.inset_shadows.clear();
+        if !focused {
+            idle.borders = PerSideBorders::default();
+        }
+    }
     if focused {
         idle.borders = PerSideBorders::uniform(1.5, tokens.accent2(0.95));
     }
-
-    let ind_color = if tokens.button_variant == ButtonVariant::Solid {
-        scale_color_alpha(tokens.on_accent_fg(), 0.85)
-    } else {
-        tokens.accent2(0.95)
-    };
-    let use_indicator = !compact_horizontal || tokens.button_variant != ButtonVariant::Ghost;
-    let indicator = if compact_horizontal {
-        ActiveIndicator::bottom_pill(ind_color, selected)
-    } else {
-        ActiveIndicator::left_pill(ind_color, selected)
-    };
 
     let mut btn = StyledFrame::new(r)
         .on_press(on_press)
@@ -1052,8 +976,22 @@ pub fn sidebar_nav_btn_with_focus<'a, M: Clone + 'a>(
         .style(idle)
         .hover_style(hover)
         .pressed_style(pressed);
-    if use_indicator {
-        btn = btn.active_indicator(indicator);
+
+    if !gliding_managed {
+        let ind_color = if tokens.button_variant == ButtonVariant::Solid {
+            scale_color_alpha(tokens.on_accent_fg(), 0.85)
+        } else {
+            tokens.accent2(0.95)
+        };
+        let use_indicator = !compact_horizontal || tokens.button_variant != ButtonVariant::Ghost;
+        let indicator = if compact_horizontal {
+            ActiveIndicator::bottom_pill(ind_color, selected)
+        } else {
+            ActiveIndicator::left_pill(ind_color, selected)
+        };
+        if use_indicator {
+            btn = btn.active_indicator(indicator);
+        }
     }
 
     if compact_horizontal {
@@ -2069,11 +2007,11 @@ impl<'a, Message: 'a> SlideOffset<'a, Message> {
 
 impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for SlideOffset<'a, Message> {
     fn tag(&self) -> tree::Tag {
-        self.content.as_widget().tag()
+        tree::Tag::stateless()
     }
 
     fn state(&self) -> tree::State {
-        self.content.as_widget().state()
+        tree::State::None
     }
 
     fn children(&self) -> Vec<Tree> {

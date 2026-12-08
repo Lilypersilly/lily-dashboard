@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::advanced::graphics::color as gfx_color;
 use iced::advanced::graphics::mesh::{Indexed, Mesh, Renderer as MeshRenderer, SolidVertex2D};
@@ -40,12 +40,14 @@ use crate::core::module::wrap_element_with_style_shaders;
 use crate::shader::{BackdropShader, OverlayShader};
 use crate::style::css::WidgetState;
 use crate::style::frame::{FrameStyle, PerSideBorders, SideBorder, StyledFrame};
+use crate::style::motion::{current_popup_opacity, scale_color_alpha};
 use crate::style::widgets::line_del_btn;
 use crate::style::StyleTokens;
 use crate::surfaces::async_sleep;
 pub use crate::surfaces::popout::hypr_cursor_pos;
 use crate::surfaces::popout::{
-    clamp_to_monitor, popout_drag_handle, popout_pin_btn, PopoutDragState, PopoutVisibility,
+    clamp_to_monitor, popout_drag_handle, popout_fade_frame, popout_pin_btn, PopoutDragState,
+    PopoutFadeTransition, PopoutVisibility,
 };
 
 pub const STICKY_NAMESPACE: &str = "lily-iced-sticky";
@@ -135,6 +137,7 @@ struct StickyRuntime {
     active_ink: usize,
     active_width: f64,
     drag: Option<ActiveDrag>,
+    fade: PopoutFadeTransition,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +185,14 @@ pub enum StickyAction {
         id: Id,
         x: i32,
         y: i32,
+        w: u32,
+        h: u32,
+    },
+    BeginHide {
+        id: Id,
+    },
+    RestoreSurface {
+        id: Id,
         w: u32,
         h: u32,
     },
@@ -303,6 +314,7 @@ pub struct StickiesState {
     window_to_note: HashMap<Id, u64>,
     pub dashboard_open: bool,
     pub monitor_bounds: (i32, i32),
+    animate_transitions: bool,
     save_gen: u64,
     dirty: bool,
     store_path: PathBuf,
@@ -335,6 +347,7 @@ impl StickiesState {
                     active_ink: 0,
                     active_width: 3.0,
                     drag: None,
+                    fade: PopoutFadeTransition::hidden(),
                 },
             );
         }
@@ -345,10 +358,48 @@ impl StickiesState {
             window_to_note: HashMap::new(),
             dashboard_open: false,
             monitor_bounds: (1920, 1080),
+            animate_transitions: true,
             save_gen: 0,
             dirty: false,
             store_path: path,
         }
+    }
+
+    pub fn set_animate_transitions(&mut self, enabled: bool) {
+        self.animate_transitions = enabled;
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.notes.values().any(|rt| rt.fade.is_animating())
+    }
+
+    pub fn is_window_hiding(&self, id: Id) -> bool {
+        self.window_to_note
+            .get(&id)
+            .and_then(|nid| self.notes.get(nid))
+            .is_some_and(|rt| rt.fade.is_hiding())
+    }
+
+    pub fn tick_animations(&mut self, now: Instant) -> StickyAction {
+        let mut ids: Vec<u64> = self.notes.keys().copied().collect();
+        ids.sort_unstable();
+        let mut actions = Vec::new();
+        for nid in ids {
+            let mut finished_hide = false;
+            if let Some(rt) = self.notes.get_mut(&nid) {
+                finished_hide = rt.fade.advance(now);
+                if finished_hide {
+                    rt.drag = None;
+                }
+            }
+            if finished_hide {
+                if let Some(win_id) = self.note_to_window.remove(&nid) {
+                    self.window_to_note.remove(&win_id);
+                    actions.push(StickyAction::Close(win_id));
+                }
+            }
+        }
+        collapse_actions(actions)
     }
 
     pub fn note_count(&self) -> usize {
@@ -406,6 +457,7 @@ impl StickiesState {
             self.note_to_window.remove(&note_id);
             if let Some(rt) = self.notes.get_mut(&note_id) {
                 rt.drag = None;
+                rt.fade.snap_hidden();
             }
         }
     }
@@ -576,32 +628,41 @@ impl StickiesState {
                 self.dashboard_open = open;
                 let mut ids: Vec<u64> = self.notes.keys().copied().collect();
                 ids.sort_unstable();
+                let animate = self.animate_transitions;
                 if open {
                     let mut actions = Vec::new();
                     for nid in ids {
-                        if !self.note_to_window.contains_key(&nid) {
+                        if let Some(&win_id) = self.note_to_window.get(&nid) {
                             if let Some(rt) = self.notes.get_mut(&nid) {
-                                if PopoutVisibility::new(true, rt.note.pinned).is_visible(true) {
-                                    let w = rt.note.w.max(200);
-                                    let h = rt.note.h.max(160);
-                                    let (cx, cy) = clamp_to_monitor(
-                                        rt.note.x,
-                                        rt.note.y,
-                                        w,
-                                        h,
-                                        self.monitor_bounds.0,
-                                        self.monitor_bounds.1,
-                                    );
-                                    rt.note.x = cx;
-                                    rt.note.y = cy;
-                                    actions.push(StickyAction::Spawn {
-                                        note_id: nid,
-                                        x: cx,
-                                        y: cy,
-                                        w: w as u32,
-                                        h: h as u32,
-                                    });
+                                if rt.fade.is_hiding() {
+                                    rt.fade.begin_show(animate);
+                                    let w = rt.note.w.max(200) as u32;
+                                    let h = rt.note.h.max(160) as u32;
+                                    actions.push(StickyAction::RestoreSurface { id: win_id, w, h });
                                 }
+                            }
+                        } else if let Some(rt) = self.notes.get_mut(&nid) {
+                            if PopoutVisibility::new(true, rt.note.pinned).is_visible(true) {
+                                let w = rt.note.w.max(200);
+                                let h = rt.note.h.max(160);
+                                let (cx, cy) = clamp_to_monitor(
+                                    rt.note.x,
+                                    rt.note.y,
+                                    w,
+                                    h,
+                                    self.monitor_bounds.0,
+                                    self.monitor_bounds.1,
+                                );
+                                rt.note.x = cx;
+                                rt.note.y = cy;
+                                rt.fade.begin_show(animate);
+                                actions.push(StickyAction::Spawn {
+                                    note_id: nid,
+                                    x: cx,
+                                    y: cy,
+                                    w: w as u32,
+                                    h: h as u32,
+                                });
                             }
                         }
                     }
@@ -612,12 +673,20 @@ impl StickiesState {
                     for nid in ids {
                         let pinned = self.notes.get(&nid).is_some_and(|rt| rt.note.pinned);
                         if !PopoutVisibility::new(true, pinned).is_visible(false) {
-                            if let Some(win_id) = self.note_to_window.remove(&nid) {
-                                self.window_to_note.remove(&win_id);
-                                if let Some(rt) = self.notes.get_mut(&nid) {
+                            if let Some(&win_id) = self.note_to_window.get(&nid) {
+                                let close_now = if let Some(rt) = self.notes.get_mut(&nid) {
                                     rt.drag = None;
+                                    rt.fade.begin_hide(animate)
+                                } else {
+                                    true
+                                };
+                                if close_now {
+                                    self.note_to_window.remove(&nid);
+                                    self.window_to_note.remove(&win_id);
+                                    actions.push(StickyAction::Close(win_id));
+                                } else {
+                                    actions.push(StickyAction::BeginHide { id: win_id });
                                 }
-                                actions.push(StickyAction::Close(win_id));
                             }
                         }
                     }
@@ -647,6 +716,10 @@ impl StickiesState {
                     text: String::new(),
                     strokes: Vec::new(),
                 };
+                let mut fade = PopoutFadeTransition::hidden();
+                if self.dashboard_open {
+                    fade.begin_show(self.animate_transitions);
+                }
                 self.notes.insert(
                     id,
                     StickyRuntime {
@@ -656,6 +729,7 @@ impl StickiesState {
                         active_ink: 0,
                         active_width: 3.0,
                         drag: None,
+                        fade,
                     },
                 );
                 self.save_immediate();
@@ -685,17 +759,32 @@ impl StickiesState {
                 }
             }
             StickiesMsg::TogglePin(note_id) => {
-                let mut close_win = None;
+                let mut act = StickyAction::None;
                 let mut changed = false;
+                let animate = self.animate_transitions;
                 if let Some(rt) = self.notes.get_mut(&note_id) {
                     rt.note.pinned = !rt.note.pinned;
                     changed = true;
                     if !PopoutVisibility::new(true, rt.note.pinned).is_visible(self.dashboard_open)
                     {
-                        if let Some(win_id) = self.note_to_window.remove(&note_id) {
-                            self.window_to_note.remove(&win_id);
+                        if let Some(&win_id) = self.note_to_window.get(&note_id) {
                             rt.drag = None;
-                            close_win = Some(win_id);
+                            if rt.fade.begin_hide(animate) {
+                                self.note_to_window.remove(&note_id);
+                                self.window_to_note.remove(&win_id);
+                                act = StickyAction::Close(win_id);
+                            } else {
+                                act = StickyAction::BeginHide { id: win_id };
+                            }
+                        }
+                    } else if rt.fade.is_hiding() {
+                        if let Some(&win_id) = self.note_to_window.get(&note_id) {
+                            rt.fade.begin_show(animate);
+                            act = StickyAction::RestoreSurface {
+                                id: win_id,
+                                w: rt.note.w.max(200) as u32,
+                                h: rt.note.h.max(160) as u32,
+                            };
                         }
                     }
                 }
@@ -704,7 +793,6 @@ impl StickiesState {
                 } else {
                     Task::none()
                 };
-                let act = close_win.map_or(StickyAction::None, StickyAction::Close);
                 (task, act)
             }
             StickiesMsg::ToggleDrawMode(note_id) => {
@@ -856,6 +944,10 @@ impl StickiesState {
             return Space::new().width(Length::Fill).height(Length::Fill).into();
         };
 
+        let opacity = rt.fade.opacity();
+        let offset_y = rt.fade.offset_y();
+        let interactive = !rt.fade.is_hiding();
+
         let (card_bg, card_border, dot_col) = sticky_tint_colors(tokens, rt.note.tint);
         let card_r = tokens.card_radius;
         let btn_r = (7.0 * tokens.rounding_scale).max(0.0);
@@ -870,9 +962,10 @@ impl StickiesState {
             StickiesMsg::ToggleDrawMode(note_id),
         );
 
+        let dot_col_faded = scale_color_alpha(dot_col, opacity);
         let tint_btn = mini_btn(
             tokens,
-            text("●").size(tokens.fs(12.0)).color(dot_col),
+            text("●").size(tokens.fs(12.0)).color(dot_col_faded),
             false,
             Some(dot_col),
             btn_r,
@@ -885,7 +978,8 @@ impl StickiesState {
             move |pos| StickiesMsg::MoveStart(note_id, pos),
         );
 
-        let pin_btn = popout_pin_btn(tokens, rt.note.pinned, StickiesMsg::TogglePin(note_id));
+        let pin_btn = popout_pin_btn(tokens, rt.note.pinned, StickiesMsg::TogglePin(note_id))
+            .key(note_id);
 
         let del_btn = line_del_btn(tokens, "×", StickiesMsg::DeleteSticky(note_id));
 
@@ -982,7 +1076,7 @@ impl StickiesState {
                 left: 10.0,
             })
             .height(Length::Fill)
-            .style(sticky_editor_style(tokens));
+            .style(sticky_editor_style(tokens, opacity));
 
         let draw_canvas = Element::new(StickyDrawCanvas {
             note_id,
@@ -1009,6 +1103,8 @@ impl StickiesState {
         card_style.outer_shadows = vec![tokens.floating_elevation_shadow()];
         card_style.inset_shadows = vec![tokens.floating_top_highlight()];
 
+        let bd_scaled = backdrop.map(|b| b.with_drawer_progress(opacity));
+        let ov_scaled = overlay.map(|o| o.with_drawer_progress(opacity));
         let card_frame = wrap_element_with_style_shaders(
             card_col.into(),
             card_style,
@@ -1019,8 +1115,8 @@ impl StickiesState {
             32 + (note_id as usize % 32),
             shaders_active,
             tokens,
-            backdrop,
-            overlay,
+            bd_scaled.as_ref(),
+            ov_scaled.as_ref(),
         );
 
         let is_resizing = |c: ResizeCorner| {
@@ -1072,10 +1168,10 @@ impl StickiesState {
             }),
         );
 
-        stack![card_frame, tl, tr, bl, br]
+        let content = stack![card_frame, tl, tr, bl, br]
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        popout_fade_frame(opacity, offset_y, interactive, content)
     }
 }
 
@@ -1122,24 +1218,25 @@ fn mini_btn<'a>(
             tokens.fg_main()
         }
     });
-    StyledFrame::new(container(content).style(move |_| container::Style {
-        text_color: Some(fg),
-        ..Default::default()
-    }))
-    .on_press(on_press)
-    .padding([2, 7])
-    .style(idle)
-    .hover_style(hover)
-    .pressed_style(pressed)
-    .into()
+    idle.text_color = Some(fg);
+    hover.text_color = Some(fg);
+    pressed.text_color = Some(fg);
+    StyledFrame::new(container(content).style(container::transparent))
+        .on_press(on_press)
+        .padding([2, 7])
+        .style(idle)
+        .hover_style(hover)
+        .pressed_style(pressed)
+        .into()
 }
 
 fn sticky_editor_style<'a>(
     tokens: &'a StyleTokens,
+    opacity: f32,
 ) -> impl Fn(&iced::Theme, text_editor::Status) -> text_editor::Style + 'a {
-    let fg = tokens.fg_main();
-    let muted = tokens.fg_muted();
-    let sel = tokens.selection(0.45);
+    let fg = scale_color_alpha(tokens.fg_main(), opacity);
+    let muted = scale_color_alpha(tokens.fg_muted(), opacity);
+    let sel = scale_color_alpha(tokens.selection(0.45), opacity);
     move |_theme, _status| text_editor::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border::default(),
@@ -1320,7 +1417,7 @@ fn tessellate_strokes_to_mesh(
             stroke.color[0].clamp(0.0, 1.0) as f32,
             stroke.color[1].clamp(0.0, 1.0) as f32,
             stroke.color[2].clamp(0.0, 1.0) as f32,
-            0.92,
+            0.92 * current_popup_opacity(),
         );
         let packed = gfx_color::pack(col);
         let half_w = (stroke.width as f32 * 0.5).max(0.6);
@@ -1522,6 +1619,15 @@ mod tests {
         let win_id = Id::unique();
         st.register_window(2, win_id);
 
+        // Settle entrance fade to visible (opacity == 1.0)
+        let mut t = Instant::now();
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        for _ in 0..4 {
+            t += Duration::from_millis(35);
+            let _ = st.tick_animations(t);
+        }
+        assert!(!st.is_animating());
+
         // Undo & clear strokes + tint cycle
         let _ = st.update(StickiesMsg::CycleTint(2));
         assert_eq!(st.notes.get(&2).unwrap().note.tint, 4);
@@ -1536,9 +1642,22 @@ mod tests {
         let _ = st.update(StickiesMsg::ClearStrokes(2));
         assert!(st.notes.get(&2).unwrap().note.strokes.is_empty());
 
-        // Closing dashboard flushes & closes window
+        // Closing dashboard starts fade-out and closes window after ~100ms settle
         let (_t2, act2) = st.update(StickiesMsg::DashboardOpen(false));
-        assert_eq!(act2, StickyAction::Close(win_id));
+        assert_eq!(act2, StickyAction::BeginHide { id: win_id });
+        assert!(st.is_animating());
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        let mut closed_act = StickyAction::None;
+        for _ in 0..4 {
+            t += Duration::from_millis(35);
+            let act = st.tick_animations(t);
+            if act != StickyAction::None {
+                closed_act = act;
+                break;
+            }
+        }
+        assert_eq!(closed_act, StickyAction::Close(win_id));
+        assert!(!st.is_animating());
 
         let reloaded = load_store_from(&path);
         assert_eq!(reloaded.notes[0].tint, 4);
@@ -1611,12 +1730,34 @@ mod tests {
         let win2 = Id::unique();
         st.register_window(n2, win2);
 
-        // Pin note 1, leave note 2 unpinned
+        // Pin note 1, leave note 2 unpinned, and settle entrance animations
         let _ = st.update(StickiesMsg::TogglePin(n1));
+        let mut t = Instant::now();
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        for _ in 0..4 {
+            t += Duration::from_millis(35);
+            let _ = st.tick_animations(t);
+        }
+        assert!(!st.is_animating());
 
-        // Closing dashboard only closes unpinned note 2; pinned note 1 stays mapped
+        // Closing dashboard starts hide fade on unpinned note 2; pinned note 1 stays mapped & idle
         let (_, close_act) = st.update(StickiesMsg::DashboardOpen(false));
-        assert_eq!(close_act, StickyAction::Close(win2));
+        assert_eq!(close_act, StickyAction::BeginHide { id: win2 });
+        assert!(st.is_window_hiding(win2));
+        assert!(!st.is_window_hiding(win1));
+
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        let mut settled_close = StickyAction::None;
+        for _ in 0..4 {
+            t += Duration::from_millis(35);
+            let act = st.tick_animations(t);
+            if act != StickyAction::None {
+                settled_close = act;
+                break;
+            }
+        }
+        assert_eq!(settled_close, StickyAction::Close(win2));
+        assert!(!st.is_animating());
         assert_eq!(st.note_id_for_window(win1), Some(n1));
         assert_eq!(st.note_id_for_window(win2), None);
 
@@ -1628,12 +1769,95 @@ mod tests {
         ));
         let win2_reopened = Id::unique();
         st.register_window(n2, win2_reopened);
+        for _ in 0..5 {
+            t += Duration::from_millis(35);
+            let _ = st.tick_animations(t);
+        }
+        assert!(!st.is_animating());
 
-        // Unpinning note 1 while dashboard is closed immediately closes it
+        // Unpinning note 1 while dashboard is closed fades it out and closes it
         let _ = st.update(StickiesMsg::DashboardOpen(false));
         let (_, unpin_act) = st.update(StickiesMsg::TogglePin(n1));
-        assert_eq!(unpin_act, StickyAction::Close(win1));
+        assert_eq!(unpin_act, StickyAction::BeginHide { id: win1 });
+        assert!(st.is_window_hiding(win1));
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        let mut unpin_closed = false;
+        for _ in 0..4 {
+            t += Duration::from_millis(35);
+            if matches!(st.tick_animations(t), StickyAction::Batch(ref list) if list.contains(&StickyAction::Close(win1)))
+            {
+                unpin_closed = true;
+                break;
+            }
+        }
+        assert!(unpin_closed);
+        assert!(!st.is_animating());
         assert_eq!(st.note_id_for_window(win1), None);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unpinned_sticky_fade_hide_restore_and_pinned_unaffected() {
+        let path = temp_store_path("fade_lifecycle");
+        let mut st = StickiesState::load_from_path(path.clone());
+        st.monitor_bounds = (1920, 1080);
+        let _ = st.update(StickiesMsg::DashboardOpen(true));
+
+        let (_, spawn1) = st.update(StickiesMsg::NewSticky);
+        let StickyAction::Spawn { note_id: n1, .. } = spawn1 else {
+            panic!("expected Spawn for pinned note");
+        };
+        let win1 = Id::unique();
+        st.register_window(n1, win1);
+        let _ = st.update(StickiesMsg::TogglePin(n1));
+
+        let (_, spawn2) = st.update(StickiesMsg::NewSticky);
+        let StickyAction::Spawn { note_id: n2, .. } = spawn2 else {
+            panic!("expected Spawn for unpinned note");
+        };
+        let win2 = Id::unique();
+        st.register_window(n2, win2);
+
+        // Settle initial entrance animations to 0 Hz idle
+        let mut t = Instant::now();
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        for _ in 0..4 {
+            t += Duration::from_millis(35);
+            let _ = st.tick_animations(t);
+        }
+        assert!(!st.is_animating());
+        assert_eq!(st.notes.get(&n1).unwrap().fade.opacity(), 1.0);
+        assert_eq!(st.notes.get(&n2).unwrap().fade.opacity(), 1.0);
+
+        // Close dashboard -> unpinned note 2 begins hide fade; pinned note 1 unaffected
+        let (_, act) = st.update(StickiesMsg::DashboardOpen(false));
+        assert_eq!(act, StickyAction::BeginHide { id: win2 });
+        assert!(st.is_animating());
+        assert!(st.is_window_hiding(win2));
+        assert!(!st.is_window_hiding(win1));
+        assert_eq!(st.notes.get(&n1).unwrap().fade.opacity(), 1.0);
+
+        // Reopen mid-hide -> restores existing window without respawn and settles cleanly
+        t += Duration::from_millis(35);
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        let (_, restore_act) = st.update(StickiesMsg::DashboardOpen(true));
+        assert_eq!(
+            restore_act,
+            StickyAction::RestoreSurface {
+                id: win2,
+                w: 270,
+                h: 250,
+            }
+        );
+        assert!(!st.is_window_hiding(win2));
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        for _ in 0..4 {
+            t += Duration::from_millis(35);
+            let _ = st.tick_animations(t);
+        }
+        assert!(!st.is_animating());
+        assert_eq!(st.notes.get(&n2).unwrap().fade.opacity(), 1.0);
 
         let _ = fs::remove_file(&path);
     }
