@@ -45,14 +45,15 @@ use crate::core::module::{
 use crate::core::storage::write_atomic;
 use crate::core::{bin_exists, home_dir, lily_config_dir};
 use crate::style::frame::{
-    make_cached_bg_image, CachedBgImage, FrameStyle, ImageFit, StyledFrame,
+    make_cached_bg_image, CachedBgImage, FrameStyle, ImageFit, PerSideBorders, StyledFrame,
 };
 use crate::style::widgets::{
     fav_item_btn, icon_text, line_del_btn, plan_fmt_btn, popover_card, primary_btn, score_badge,
-    search_bar, section_header, subnote, sys_card, themed_input, themed_scrollable, themed_slider,
+    search_bar, section_header, segmented_picker_row, subnote, sys_card, themed_input,
+    themed_scrollable, themed_slider,
 };
 use crate::style::StyleTokens;
-use crate::widgets::{fade_in_image, smooth_scrubber};
+use crate::widgets::{confirm_pulse, fade_in_image, marquee_text, smooth_scrubber};
 
 pub const MUSIC_SEARCH_INPUT_ID: &str = "music-search-input";
 const MPV_SOCKET: &str = "/tmp/lily-ymusic-mpv.sock";
@@ -3860,23 +3861,24 @@ impl TabModule for MusicTab {
             ));
         }
 
-        let top_nav = row![
-            plan_fmt_btn(
-                tokens,
-                text("Home").size(tokens.fs(12.0)),
-                self.view == MusicView::Home,
-                MusicMsg::SwitchView(MusicView::Home),
-            )
-            .width(Length::Fill),
-            plan_fmt_btn(
-                tokens,
-                text("Playlists").size(tokens.fs(12.0)),
-                self.view == MusicView::Playlists,
-                MusicMsg::SwitchView(MusicView::Playlists),
-            )
-            .width(Length::Fill),
-        ]
-        .spacing(6);
+        let top_nav = segmented_picker_row(
+            tokens,
+            vec![
+                (
+                    "Home".to_string(),
+                    self.view == MusicView::Home,
+                    MusicMsg::SwitchView(MusicView::Home),
+                ),
+                (
+                    "Playlists".to_string(),
+                    self.view == MusicView::Playlists,
+                    MusicMsg::SwitchView(MusicView::Playlists),
+                ),
+            ],
+            12.0,
+            6.0,
+            true,
+        );
 
         let search_placeholder = if self.view == MusicView::Playlists {
             "Filter your playlists..."
@@ -4126,16 +4128,26 @@ impl MusicTab {
                     MediaKind::Playlist
                 };
                 let thumb_url = effective_playlist_thumb(pl);
+                let title_box = container(
+                    text(pl.title.clone())
+                        .size(tokens.fs(13.0))
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true);
                 let row_ui = row![
                     self.view_kind_bar(tokens, kind),
                     self.view_thumb(tokens, &thumb_url),
-                    text(pl.title.clone()).size(tokens.fs(13.0)).width(Length::Fill),
+                    title_box,
                     subnote(tokens, "->"),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
                 let btn = fav_item_btn(tokens, row_ui, false, MusicMsg::OpenPlaylist(pl.clone()))
-                    .width(Length::Fill);
+                    .width(Length::Fill)
+                    .height(Length::Fixed(PLAYLIST_ROW_HEIGHT))
+                    .align_y(alignment::Vertical::Center)
+                    .clip(true);
                 col = col.push(
                     mouse_area(btn).on_right_press(MusicMsg::OpenPlaylistMenu(pl.clone())),
                 );
@@ -4159,14 +4171,26 @@ impl MusicTab {
                     .as_ref()
                     .is_some_and(|c| c.id == tr.id);
                 let thumb_url = effective_track_thumb(&tr);
+                let title_box = container(
+                    text(tr.title.clone())
+                        .size(tokens.fs(13.0))
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true);
+                let artist_box = container(
+                    text(tr.uploader.clone())
+                        .size(tokens.fs(12.0))
+                        .color(tokens.subnote_color())
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true);
                 let inner_col = column![
-                    row![
-                        text(tr.title.clone()).size(tokens.fs(13.0)).width(Length::Fill),
-                        subnote(tokens, tr.duration_str.clone()),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    subnote(tokens, tr.uploader.clone()),
+                    row![title_box, subnote(tokens, tr.duration_str.clone())]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    artist_box,
                 ]
                 .spacing(2)
                 .width(Length::Fill);
@@ -4185,7 +4209,10 @@ impl MusicTab {
                     is_playing,
                     MusicMsg::PlayTrackNow(tr.clone()),
                 )
-                .width(Length::Fill);
+                .width(Length::Fill)
+                .height(Length::Fixed(TRACK_ROW_HEIGHT))
+                .align_y(alignment::Vertical::Center)
+                .clip(true);
                 col = col.push(mouse_area(btn).on_right_press(MusicMsg::OpenTrackMenu {
                     track: tr,
                     is_top100: false,
@@ -4508,8 +4535,19 @@ impl MusicTab {
             like_btn = like_btn.disabled(true);
         }
 
+        let like_btn = confirm_pulse(like_btn, 0, tokens.accent2(1.0))
+            .key("music_like")
+            .soft(true)
+            .trigger_on_click(self.current_track.is_some())
+            .nudge(0.0, -1.5)
+            .duration(Duration::from_millis(210))
+            .radius(tokens.button_radius);
+
         let title_btn = mouse_area(
-            container(text(now_title).size(tokens.fs(13.0)).color(tokens.fg_main())).width(Length::Fill),
+            marquee_text(now_title)
+                .size(tokens.fs(13.0))
+                .color(tokens.fg_main())
+                .width(Length::Fill),
         )
         .on_press(MusicMsg::CopyCurrentTrackMeta);
 
@@ -4530,7 +4568,10 @@ impl MusicTab {
         let pos = self.pos_secs.min(dur);
 
         let meta_row = row![
-            container(subnote(tokens, now_artist)).width(Length::Fill),
+            marquee_text(now_artist)
+                .size(tokens.fs(12.0))
+                .color(tokens.subnote_color())
+                .width(Length::Fill),
             subnote(
                 tokens,
                 format!("{} / {}", format_mm_ss(pos), format_mm_ss(self.dur_secs))
@@ -4549,38 +4590,84 @@ impl MusicTab {
             .step(1.0)
             .width(Length::Fill);
 
-        let controls = row![
+        let play_glyph = if self.current_track.is_some() && !self.is_paused {
+            "󰏤"
+        } else {
+            "󰐊"
+        };
+        let (mut pp_idle, mut pp_hover, mut pp_pressed) = tokens.primary_btn_frame_styles();
+        pp_idle.borders = PerSideBorders::uniform(1.0, tokens.accent2(0.55));
+        pp_hover.borders = PerSideBorders::uniform(1.0, tokens.accent2(0.85));
+        pp_pressed.borders = PerSideBorders::uniform(1.0, tokens.accent2(1.0));
+        let pp_fg = pp_idle.text_color.unwrap_or_else(|| tokens.bg_contrast(1.0));
+        let play_btn = StyledFrame::new(
+            container(
+                text(play_glyph)
+                    .size(tokens.fs(14.0))
+                    .font(tokens.mono_font_bold())
+                    .color(pp_fg),
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+        )
+        .on_press(MusicMsg::TogglePause)
+        .padding([6, 12])
+        .width(Length::Fill)
+        .style(pp_idle)
+        .hover_style(pp_hover)
+        .pressed_style(pp_pressed);
+
+        let prev_btn = confirm_pulse(
             plan_fmt_btn(
                 tokens,
-                container(icon_text(tokens, "󰒮", 13.0))
+                container(icon_text(tokens, "󰒮", 14.0))
                     .width(Length::Fill)
                     .align_x(Alignment::Center),
                 false,
                 MusicMsg::PrevTrack,
             )
             .width(Length::Fill),
-            primary_btn(
-                tokens,
-                if self.current_track.is_some() && !self.is_paused {
-                    "Pause"
-                } else {
-                    "Play / Pause"
-                },
-                MusicMsg::TogglePause,
-            )
-            .width(Length::Fill),
+            0,
+            tokens.accent2(1.0),
+        )
+        .key("music_prev")
+        .soft(true)
+        .trigger_on_click(true)
+        .nudge(-2.0, 0.0)
+        .duration(Duration::from_millis(190))
+        .radius(tokens.button_radius);
+
+        let play_btn = confirm_pulse(play_btn, 0, tokens.accent2(1.0))
+            .key("music_play")
+            .soft(true)
+            .trigger_on_click(true)
+            .nudge(0.0, 1.5)
+            .duration(Duration::from_millis(200))
+            .radius(tokens.button_radius);
+
+        let next_btn = confirm_pulse(
             plan_fmt_btn(
                 tokens,
-                container(icon_text(tokens, "󰒭", 13.0))
+                container(icon_text(tokens, "󰒭", 14.0))
                     .width(Length::Fill)
                     .align_x(Alignment::Center),
                 false,
                 MusicMsg::NextTrack,
             )
             .width(Length::Fill),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+            0,
+            tokens.accent2(1.0),
+        )
+        .key("music_next")
+        .soft(true)
+        .trigger_on_click(true)
+        .nudge(2.0, 0.0)
+        .duration(Duration::from_millis(190))
+        .radius(tokens.button_radius);
+
+        let controls = row![prev_btn, play_btn, next_btn]
+            .spacing(8)
+            .align_y(Alignment::Center);
 
         let vol_row = row![
             subnote(tokens, "Vol"),

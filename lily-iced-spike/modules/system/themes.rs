@@ -24,7 +24,7 @@ use crate::core::module::ModuleContext;
 use crate::core::themes::{self, ThemeDefinition};
 use crate::style::widgets::{
     fav_item_btn, flat_section, line_del_btn, plan_fmt_btn, primary_btn, score_badge,
-    section_header, subnote, themed_input,
+    section_header, segmented_picker_row, subnote, themed_input,
 };
 use crate::style::StyleTokens;
 
@@ -1169,30 +1169,29 @@ impl ThemesState {
                     ),
                 ]
                 .align_y(Alignment::Center),
-                row![
-                    plan_fmt_btn(
-                        tokens,
-                        text("Off").size(tokens.fs(11.0)),
-                        cur_sync != "dash" && cur_sync != "global",
-                        ThemesMsg::SetTieSync("off".to_string()),
-                    )
-                    .width(Length::Fill),
-                    plan_fmt_btn(
-                        tokens,
-                        text("Tie: Dash").size(tokens.fs(11.0)),
-                        cur_sync == "dash",
-                        ThemesMsg::SetTieSync("dash".to_string()),
-                    )
-                    .width(Length::Fill),
-                    plan_fmt_btn(
-                        tokens,
-                        text("Tie: Global").size(tokens.fs(11.0)),
-                        cur_sync == "global",
-                        ThemesMsg::SetTieSync("global".to_string()),
-                    )
-                    .width(Length::Fill),
-                ]
-                .spacing(6),
+                segmented_picker_row(
+                    tokens,
+                    vec![
+                        (
+                            "Off".to_string(),
+                            cur_sync != "dash" && cur_sync != "global",
+                            ThemesMsg::SetTieSync("off".to_string()),
+                        ),
+                        (
+                            "Tie: Dash".to_string(),
+                            cur_sync == "dash",
+                            ThemesMsg::SetTieSync("dash".to_string()),
+                        ),
+                        (
+                            "Tie: Global".to_string(),
+                            cur_sync == "global",
+                            ThemesMsg::SetTieSync("global".to_string()),
+                        ),
+                    ],
+                    11.0,
+                    6.0,
+                    true,
+                ),
             ]
             .spacing(7),
         );

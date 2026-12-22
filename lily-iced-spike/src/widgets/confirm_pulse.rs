@@ -17,6 +17,7 @@ use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::widget::Operation;
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::border::Radius;
+use iced::touch;
 use iced::window;
 use iced::{Background, Border, Color, Element, Event, Length, Rectangle, Shadow, Size, Vector};
 
@@ -36,6 +37,7 @@ fn hash_key<K: Hash>(key: K) -> u64 {
 pub struct ConfirmPulseState {
     key: Option<u64>,
     last_gen: u64,
+    pressed_inside: bool,
     intensity: MotionValue,
 }
 
@@ -44,8 +46,15 @@ impl ConfirmPulseState {
         Self {
             key,
             last_gen: pulse_gen,
+            pressed_inside: false,
             intensity: MotionValue::new(0.0, duration),
         }
+    }
+
+    /// Manually starts a one-shot pulse (used by click-triggered soft animations).
+    pub fn trigger(&mut self, duration: Duration) -> bool {
+        self.intensity = MotionValue::starting_from(1.0, 0.0, duration);
+        self.intensity.is_animating()
     }
 
     #[inline]
@@ -103,6 +112,9 @@ pub struct ConfirmPulse<'a, Message> {
     accent: Color,
     radius: Radius,
     duration: Duration,
+    soft: bool,
+    trigger_on_click: bool,
+    nudge: Vector,
 }
 
 pub fn confirm_pulse<'a, Message: 'a>(
@@ -117,6 +129,9 @@ pub fn confirm_pulse<'a, Message: 'a>(
         accent,
         radius: Radius::from(0.0),
         duration: CONFIRM_PULSE_DURATION,
+        soft: false,
+        trigger_on_click: false,
+        nudge: Vector::ZERO,
     }
 }
 
@@ -138,6 +153,21 @@ impl<'a, Message: 'a> ConfirmPulse<'a, Message> {
 
     pub fn duration(mut self, duration: Duration) -> Self {
         self.duration = duration;
+        self
+    }
+
+    pub fn soft(mut self, soft: bool) -> Self {
+        self.soft = soft;
+        self
+    }
+
+    pub fn trigger_on_click(mut self, enabled: bool) -> Self {
+        self.trigger_on_click = enabled;
+        self
+    }
+
+    pub fn nudge(mut self, dx: f32, dy: f32) -> Self {
+        self.nudge = Vector::new(dx, dy);
         self
     }
 }
@@ -215,6 +245,23 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for ConfirmPu
         );
 
         let st = tree.state.downcast_mut::<ConfirmPulseState>();
+        if self.trigger_on_click {
+            let over = cursor.is_over(layout.bounds());
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                    st.pressed_inside = over;
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerLifted { .. }) => {
+                    if st.pressed_inside && over && st.trigger(self.duration) {
+                        shell.request_redraw();
+                    }
+                    st.pressed_inside = false;
+                }
+                _ => {}
+            }
+        }
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             if st.advance(*now) {
                 shell.request_redraw();
@@ -253,33 +300,50 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for ConfirmPu
     ) {
         use iced::advanced::Renderer as _;
 
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            renderer_style,
-            layout,
-            cursor,
-            viewport,
-        );
-
         let st = *tree.state.downcast_ref::<ConfirmPulseState>();
         let eff = clamp_alpha(st.intensity() * current_popup_opacity());
         let bounds = layout.bounds();
-        if eff > 0.001 && bounds.intersection(viewport).is_some() {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds,
-                    border: Border {
-                        color: scale_color_alpha(self.accent, 0.88 * eff),
-                        width: 1.5,
-                        radius: self.radius,
-                    },
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                Background::Color(scale_color_alpha(self.accent, 0.22 * eff)),
+        let (border_w, border_a, fill_a) = if self.soft {
+            (1.0, 0.55, 0.14)
+        } else {
+            (1.5, 0.88, 0.22)
+        };
+        let has_nudge = eff > 0.001 && (self.nudge.x != 0.0 || self.nudge.y != 0.0);
+
+        let draw_body = |renderer: &mut iced::Renderer| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                renderer_style,
+                layout,
+                cursor,
+                viewport,
             );
+            if eff > 0.001 && bounds.intersection(viewport).is_some() {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: Border {
+                            color: scale_color_alpha(self.accent, border_a * eff),
+                            width: border_w,
+                            radius: self.radius,
+                        },
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Color(scale_color_alpha(self.accent, fill_a * eff)),
+                );
+            }
+        };
+
+        if has_nudge {
+            renderer.with_translation(
+                Vector::new(self.nudge.x * eff, self.nudge.y * eff),
+                draw_body,
+            );
+        } else {
+            draw_body(renderer);
         }
     }
 
@@ -373,5 +437,21 @@ mod tests {
         assert_eq!(st.intensity(), 0.0);
         assert!(!st.is_animating());
         assert!(!st.needs_initial_redraw());
+    }
+
+    #[test]
+    fn confirm_pulse_trigger_on_click_decays_to_zero_idle() {
+        let mut st = ConfirmPulseState::new(Some(9), 0, Duration::from_millis(200));
+        assert!(st.trigger(Duration::from_millis(200)));
+        assert_eq!(st.intensity(), 1.0);
+        assert!(st.is_animating());
+
+        assert!(st.advance_dt(0.050));
+        let mid = st.intensity();
+        assert!(mid > 0.0 && mid < 1.0);
+
+        assert!(!st.advance_dt(0.200));
+        assert_eq!(st.intensity(), 0.0);
+        assert!(!st.is_animating());
     }
 }

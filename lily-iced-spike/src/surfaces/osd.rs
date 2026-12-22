@@ -426,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_numeric_osd_requests() {
+    fn parses_and_rejects_osd_requests() {
         assert_eq!(
             OsdRequest::from_args(&args(&["--osd", "volume", "50%"])).unwrap(),
             Some(OsdRequest {
@@ -436,10 +436,7 @@ mod tests {
             })
         );
         assert!(OsdRequest::from_args(&args(&["--osd", "brightness", "120"])).is_err());
-    }
 
-    #[test]
-    fn parses_toggle_osd_requests() {
         assert_eq!(
             OsdRequest::from_args(&args(&["--osd", "mic", "muted"])).unwrap(),
             Some(OsdRequest {
@@ -456,10 +453,7 @@ mod tests {
                 active: true,
             })
         );
-    }
 
-    #[test]
-    fn rejects_invalid_osd_arguments() {
         assert!(OsdRequest::from_args(&args(&["--osd"])).is_err());
         assert!(OsdRequest::from_args(&args(&["--osd", "unknown"])).is_err());
         assert!(OsdRequest::from_args(&args(&["--osd", "volume", "150"])).is_err());

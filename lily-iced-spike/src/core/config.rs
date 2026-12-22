@@ -511,6 +511,7 @@ pub const ALL_TAB_IDS: &[(&str, &str)] = &[
     ("locker", "Locker"),
     ("tasks", "Tasks"),
     ("services", "Services"),
+    ("pacman", "Pacman"),
     ("system", "System"),
 ];
 
@@ -533,6 +534,7 @@ pub const DEFAULT_SIDEBAR_ITEMS: &[&str] = &[
     "---",
     "tasks",
     "services",
+    "pacman",
     "system",
 ];
 

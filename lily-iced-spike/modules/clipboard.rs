@@ -11,11 +11,13 @@
 use iced::alignment;
 use iced::futures::SinkExt;
 use iced::widget::{
-    column, container, mouse_area, row, stack, text, Id as WidgetId, Space,
+    column, container, mouse_area, operation, row, stack, text, Id as WidgetId, Space,
 };
 use iced::{stream, Alignment, Element, Length, Subscription, Task};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -33,13 +35,21 @@ use crate::core::storage::ModuleStorage;
 use crate::core::{bin_exists, lily_config_dir};
 use crate::style::frame::{rgba_image, CachedBgImage, ImageFit};
 use crate::style::widgets::{
-    destructive_btn, fav_item_btn, icon_text, line_del_btn, popover_card, primary_btn, score_badge,
-    search_bar, section_header, subnote, sys_card, themed_scrollable,
+    destructive_btn, fav_item_active_indicator_style, fav_item_btn, fav_item_btn_gliding,
+    icon_text, line_del_btn, popover_card, primary_btn, score_badge, search_bar, section_header,
+    subnote, sys_card, themed_scrollable,
 };
 use crate::style::StyleTokens;
-use crate::widgets::confirm_pulse;
+use crate::widgets::{
+    confirm_pulse, gliding_hash, gliding_indicator, gliding_target, GLIDING_LIST_SELECTION_DURATION,
+};
 
 pub const CLIPBOARD_INPUT_ID: &str = "clipboard-search-input";
+pub const CLIPBOARD_LIST_ID: &str = "clipboard-results-scroll";
+
+pub fn results_list_id() -> WidgetId {
+    WidgetId::new(CLIPBOARD_LIST_ID)
+}
 
 pub const MAX_TEXT_HISTORY: usize = 200;
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MB per text entry
@@ -318,6 +328,9 @@ fn shared_store() -> &'static Mutex<ClipboardStore> {
 #[derive(Clone, Debug)]
 pub enum ClipboardMsg {
     QueryChanged(String),
+    QuerySubmitted,
+    MoveSelection(isize),
+    ScrollChanged(f32, f32),
     HistoryUpdated,
     CopyItem(u64),
     ResetCopiedBadge(u64),
@@ -337,6 +350,9 @@ pub struct ClipboardTab {
     thumbs: HashMap<u64, Option<Arc<CachedBgImage>>>,
     stats: (usize, usize, usize, usize),
     wl_paste_available: bool,
+    selected_index: usize,
+    scroll_y: f32,
+    viewport_height: f32,
     copied_id: Option<u64>,
     copied_gen: u64,
     action_menu_id: Option<u64>,
@@ -351,6 +367,9 @@ impl ClipboardTab {
             thumbs: HashMap::new(),
             stats: (0, 0, 0, 0),
             wl_paste_available: bin_exists("wl-paste"),
+            selected_index: 0,
+            scroll_y: 0.0,
+            viewport_height: 420.0,
             copied_id: None,
             copied_gen: 0,
             action_menu_id: None,
@@ -411,6 +430,125 @@ impl ClipboardTab {
         }
         (pinned, recent)
     }
+
+    pub fn visible_items(&self) -> Vec<&ClipItem> {
+        let (mut pinned, recent) = self.filtered_items();
+        pinned.extend(recent);
+        pinned
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.visible_items().len();
+        if len == 0 {
+            self.selected_index = 0;
+        } else if self.selected_index >= len {
+            self.selected_index = len - 1;
+        }
+    }
+
+    fn scroll_to_selected_task(&mut self, pinned_len: usize, total_len: usize) -> Task<ClipboardMsg> {
+        if total_len == 0 || self.selected_index == 0 {
+            self.scroll_y = 0.0;
+            return operation::scroll_to(
+                results_list_id(),
+                operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            );
+        }
+
+        let target = self.selected_index.min(total_len - 1);
+        let row_h = 48.0f32;
+        let gap = 6.0f32;
+        let hdr_h = 26.0f32;
+        let mut y = 0.0f32;
+        if pinned_len > 0 {
+            y += hdr_h;
+        }
+        let target_top = if target < pinned_len {
+            y + target as f32 * (row_h + gap)
+        } else {
+            let after_pinned = if pinned_len > 0 {
+                y + pinned_len as f32 * (row_h + gap)
+            } else {
+                0.0
+            };
+            let recent_idx = target - pinned_len;
+            after_pinned + hdr_h + recent_idx as f32 * (row_h + gap)
+        };
+        let target_bottom = target_top + row_h;
+
+        let vp_h = self.viewport_height.max(120.0);
+        if target_top < self.scroll_y {
+            let next_y = (target_top - 8.0).max(0.0);
+            self.scroll_y = next_y;
+            operation::scroll_to(
+                results_list_id(),
+                operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(next_y),
+                },
+            )
+        } else if target_bottom > self.scroll_y + vp_h {
+            let next_y = (target_bottom - vp_h + 8.0).max(0.0);
+            self.scroll_y = next_y;
+            operation::scroll_to(
+                results_list_id(),
+                operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(next_y),
+                },
+            )
+        } else {
+            Task::none()
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) -> Task<ClipboardMsg> {
+        let (pinned, recent) = self.filtered_items();
+        let pinned_len = pinned.len();
+        let total_len = pinned_len + recent.len();
+        if total_len == 0 {
+            self.selected_index = 0;
+            return Task::none();
+        }
+        let max_idx = total_len - 1;
+        let cur = self.selected_index.min(max_idx) as isize;
+        self.selected_index = (cur + delta).clamp(0, max_idx as isize) as usize;
+        self.scroll_to_selected_task(pinned_len, total_len)
+    }
+
+    fn copy_selected(&mut self, ctx: &mut ModuleContext<'_>) -> Task<ClipboardMsg> {
+        let selected_id = {
+            let items = self.visible_items();
+            if items.is_empty() {
+                None
+            } else {
+                let idx = self.selected_index.min(items.len() - 1);
+                Some(items[idx].id)
+            }
+        };
+        let Some(id) = selected_id else {
+            return Task::none();
+        };
+        self.action_menu_id = None;
+        if let Some(item) = self.items.iter().find(|it| it.id == id) {
+            copy_payload_to_clipboard(item.payload.clone());
+            ctx.play_sound("button_click");
+            self.copied_id = Some(id);
+            self.copied_gen = self.copied_gen.wrapping_add(1).max(1);
+            let gen = self.copied_gen;
+            return Task::perform(
+                async move {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    gen
+                },
+                ClipboardMsg::ResetCopiedBadge,
+            );
+        }
+        Task::none()
+    }
 }
 
 impl Default for ClipboardTab {
@@ -444,7 +582,10 @@ impl TabModule for ClipboardTab {
 
     fn on_show(&mut self, _ctx: &mut ModuleContext<'_>) -> Task<Self::Message> {
         self.wl_paste_available = bin_exists("wl-paste");
+        self.selected_index = 0;
+        self.scroll_y = 0.0;
         self.sync_from_store();
+        self.clamp_selection();
         let thumb_task = self.decode_missing_thumbs_task();
         if !self.wl_paste_available {
             return thumb_task;
@@ -459,12 +600,26 @@ impl TabModule for ClipboardTab {
     fn on_event(
         &mut self,
         event: &BusEvent,
-        _ctx: &mut ModuleContext<'_>,
+        ctx: &mut ModuleContext<'_>,
     ) -> Task<Self::Message> {
         match event {
+            BusEvent::Core(CoreEvent::DrawerToggled(true)) => {
+                self.selected_index = 0;
+                self.scroll_y = 0.0;
+            }
             BusEvent::Core(CoreEvent::DrawerToggled(false)) => {
                 self.action_menu_id = None;
                 self.confirm_clear = false;
+            }
+            BusEvent::Custom { topic, payload } if topic == "clipboard:nav" => {
+                return match payload.as_str() {
+                    "up" => self.move_selection(-1),
+                    "down" => self.move_selection(1),
+                    _ => Task::none(),
+                };
+            }
+            BusEvent::Custom { topic, .. } if topic == "clipboard:submit" => {
+                return self.copy_selected(ctx);
             }
             BusEvent::Custom { topic, .. } if topic == "popovers:close" => {
                 self.action_menu_id = None;
@@ -479,11 +634,29 @@ impl TabModule for ClipboardTab {
         match msg {
             ClipboardMsg::QueryChanged(q) => {
                 self.query = q;
+                self.selected_index = 0;
+                self.scroll_y = 0.0;
                 self.confirm_clear = false;
+                operation::scroll_to(
+                    results_list_id(),
+                    operation::AbsoluteOffset {
+                        x: None,
+                        y: Some(0.0),
+                    },
+                )
+            }
+            ClipboardMsg::QuerySubmitted => self.copy_selected(ctx),
+            ClipboardMsg::MoveSelection(delta) => self.move_selection(delta),
+            ClipboardMsg::ScrollChanged(y, h) => {
+                self.scroll_y = y;
+                if h > 1.0 {
+                    self.viewport_height = h;
+                }
                 Task::none()
             }
             ClipboardMsg::HistoryUpdated => {
                 self.sync_from_store();
+                self.clamp_selection();
                 self.decode_missing_thumbs_task()
             }
             ClipboardMsg::ThumbsDecoded(batch) => {
@@ -523,6 +696,7 @@ impl TabModule for ClipboardTab {
                 }
                 ctx.play_sound("button_click");
                 self.sync_from_store();
+                self.clamp_selection();
                 Task::none()
             }
             ClipboardMsg::DeleteItem(id) => {
@@ -532,6 +706,7 @@ impl TabModule for ClipboardTab {
                 }
                 ctx.play_sound("button_click");
                 self.sync_from_store();
+                self.clamp_selection();
                 Task::none()
             }
             ClipboardMsg::OpenActionMenu(id) => {
@@ -561,6 +736,7 @@ impl TabModule for ClipboardTab {
                 }
                 ctx.play_sound("button_click");
                 self.sync_from_store();
+                self.clamp_selection();
                 Task::none()
             }
         }
@@ -587,7 +763,7 @@ impl TabModule for ClipboardTab {
             &self.query,
             Some(CLIPBOARD_INPUT_ID),
             ClipboardMsg::QueryChanged,
-            None,
+            Some(ClipboardMsg::QuerySubmitted),
         );
 
         let mut list = column![].spacing(6).width(Length::Fill);
@@ -613,18 +789,38 @@ impl TabModule for ClipboardTab {
 
         let (pinned, recent) = self.filtered_items();
         let no_matches = pinned.is_empty() && recent.is_empty();
+        let total_items = pinned.len() + recent.len();
+        let active_idx = (total_items > 0).then(|| self.selected_index.min(total_items - 1));
+        let active_key = active_idx.map(|i| gliding_hash(("clip_sel", i)));
 
+        let mut sig_hasher = DefaultHasher::new();
+        self.query.trim().hash(&mut sig_hasher);
+        pinned.len().hash(&mut sig_hasher);
+        for item in &pinned {
+            item.id.hash(&mut sig_hasher);
+        }
+        recent.len().hash(&mut sig_hasher);
+        for item in &recent {
+            item.id.hash(&mut sig_hasher);
+        }
+        let list_sig = sig_hasher.finish();
+
+        let mut item_idx = 0usize;
         if !pinned.is_empty() {
             list = list.push(section_header(tokens, "PINNED"));
             for item in pinned {
-                list = list.push(self.view_clip_row(tokens, item));
+                let is_sel = active_idx == Some(item_idx);
+                list = list.push(self.view_clip_row(tokens, item, is_sel));
+                item_idx += 1;
             }
         }
 
         if !recent.is_empty() {
             list = list.push(section_header(tokens, "HISTORY"));
             for item in recent {
-                list = list.push(self.view_clip_row(tokens, item));
+                let is_sel = active_idx == Some(item_idx);
+                list = list.push(self.view_clip_row(tokens, item, is_sel));
+                item_idx += 1;
             }
         }
 
@@ -637,10 +833,21 @@ impl TabModule for ClipboardTab {
             list = list.push(subnote(tokens, empty_msg));
         }
 
+        let (pill_style, edge_bar) = fav_item_active_indicator_style(tokens);
+        let gliding_list = gliding_indicator(list, list_sig, active_key)
+            .pill_style(pill_style)
+            .maybe_edge_bar(edge_bar)
+            .duration(GLIDING_LIST_SELECTION_DURATION);
+
         let base = column![
             header_row,
             search_input,
-            themed_scrollable(tokens, list)
+            themed_scrollable(tokens, gliding_list)
+                .id(results_list_id())
+                .on_scroll(|vp| ClipboardMsg::ScrollChanged(
+                    vp.absolute_offset().y,
+                    vp.bounds().height
+                ))
                 .height(Length::Fill)
                 .width(Length::Fill),
         ]
@@ -685,9 +892,10 @@ impl ClipboardTab {
         &'a self,
         tokens: &'a StyleTokens,
         item: &'a ClipItem,
+        is_selected: bool,
     ) -> Element<'a, ClipboardMsg> {
         let is_img = matches!(item.payload, ClipPayload::ImagePng(_));
-        let badge = if self.copied_id == Some(item.id) {
+        let base_badge = if self.copied_id == Some(item.id) {
             "Copied!"
         } else if item.pinned {
             "PIN"
@@ -695,6 +903,11 @@ impl ClipboardTab {
             "IMG"
         } else {
             "Copy"
+        };
+        let badge = if is_selected {
+            format!("▸ {}", base_badge)
+        } else {
+            base_badge.to_string()
         };
 
         let preview = item.preview_text();
@@ -718,15 +931,19 @@ impl ClipboardTab {
             .push(
                 text(preview)
                     .size(tokens.fs(12.0))
-                    .color(tokens.fg_main())
+                    .color(if is_selected {
+                        tokens.accent2(1.0)
+                    } else {
+                        tokens.fg_main()
+                    })
                     .width(Length::Fill),
             )
-            .push(score_badge(tokens, badge));
+            .push(score_badge(tokens, &badge));
 
-        let main_btn = fav_item_btn(
+        let main_btn = fav_item_btn_gliding(
             tokens,
             row_items,
-            item.pinned,
+            is_selected,
             ClipboardMsg::CopyItem(item.id),
         )
         .width(Length::Fill);
@@ -740,9 +957,11 @@ impl ClipboardTab {
             .key(item.id)
             .radius(tokens.button_radius);
 
-        mouse_area(pulsed_btn)
-            .on_right_press(ClipboardMsg::OpenActionMenu(item.id))
-            .into()
+        gliding_target(
+            mouse_area(pulsed_btn).on_right_press(ClipboardMsg::OpenActionMenu(item.id)),
+            is_selected,
+        )
+        .into()
     }
 
     fn view_action_overlay<'a>(
@@ -1266,5 +1485,77 @@ mod tests {
         assert_eq!(hits[0].score, 800);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keyboard_selection_moves_clamps_and_resets_on_query_change() {
+        let mut tab = ClipboardTab::new();
+        tab.items = vec![
+            ClipItem {
+                id: 1,
+                payload: ClipPayload::Text("alpha entry".into()),
+                pinned: true,
+            },
+            ClipItem {
+                id: 2,
+                payload: ClipPayload::Text("beta entry".into()),
+                pinned: false,
+            },
+            ClipItem {
+                id: 3,
+                payload: ClipPayload::Text("gamma entry".into()),
+                pinned: false,
+            },
+        ];
+
+        assert_eq!(tab.selected_index, 0);
+        let _ = tab.move_selection(-1);
+        assert_eq!(tab.selected_index, 0);
+
+        let _ = tab.move_selection(1);
+        assert_eq!(tab.selected_index, 1);
+
+        let _ = tab.move_selection(10);
+        assert_eq!(tab.selected_index, 2);
+
+        let mut bus = crate::core::events::EventBus::new();
+        let tokens = crate::style::tokens::resolve_tokens_from_config(
+            &crate::core::config::AppConfig::default(),
+        );
+        let search = SearchRegistry::new();
+        let mut ctx = ModuleContext {
+            events: &mut bus,
+            tokens: &tokens,
+            search: &search,
+            monitor: crate::core::module::MonitorInfo::default(),
+            drawer_open: true,
+            shaders_enabled: false,
+            shader_fps: 60,
+        };
+
+        let _ = TabModule::on_event(
+            &mut tab,
+            &BusEvent::Custom {
+                topic: "clipboard:nav".to_string(),
+                payload: "up".to_string(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(tab.selected_index, 1);
+
+        let _ = TabModule::on_event(
+            &mut tab,
+            &BusEvent::Custom {
+                topic: "clipboard:nav".to_string(),
+                payload: "down".to_string(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(tab.selected_index, 2);
+
+        // QueryChanged resets selection back to 0.
+        let _ = TabModule::update(&mut tab, ClipboardMsg::QueryChanged("alpha".to_string()), &mut ctx);
+        assert_eq!(tab.selected_index, 0);
+        assert_eq!(tab.visible_items().len(), 1);
     }
 }

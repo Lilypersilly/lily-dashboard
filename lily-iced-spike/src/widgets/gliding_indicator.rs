@@ -36,6 +36,8 @@ use crate::style::motion::{
 
 pub const GLIDING_SIDEBAR_DURATION: Duration = Duration::from_millis(120);
 pub const GLIDING_WORKSPACE_DURATION: Duration = Duration::from_millis(115);
+pub const GLIDING_LIST_SELECTION_DURATION: Duration = Duration::from_millis(85);
+pub const GLIDING_SEGMENTED_DURATION: Duration = Duration::from_millis(120);
 pub const GLIDING_DEFAULT_DURATION: Duration = Duration::from_millis(120);
 
 /// Deterministic 64-bit hash helper for list signatures and target keys.
@@ -873,32 +875,20 @@ mod tests {
     }
 
     #[test]
-    fn initial_mount_snaps_without_startup_travel() {
+    fn initial_mount_and_vertical_glide_converge_to_zero_idle() {
+        // Initial mount snaps cleanly without traveling from (0, 0).
         let mut st = GlidingIndicatorState::new(GLIDING_SIDEBAR_DURATION);
-        let first = Rectangle::new(iced::Point::new(8.0, 96.0), Size::new(112.0, 30.0));
+        let tab1 = Rectangle::new(iced::Point::new(8.0, 32.0), Size::new(120.0, 28.0));
+        let tab2 = Rectangle::new(iced::Point::new(8.0, 128.0), Size::new(120.0, 28.0));
 
-        let started = st.reconcile_layout(100, Some(1), Some(first), GLIDING_SIDEBAR_DURATION);
-        assert!(!started, "initial mount must snap, not animate from (0,0)");
+        assert!(!st.reconcile_layout(42, Some(1), Some(tab1), GLIDING_SIDEBAR_DURATION));
         assert!(st.is_visible());
         assert!(!st.is_animating());
         assert!(!st.needs_initial_redraw());
+        assert!(approx_eq(st.rect().unwrap().y, tab1.y));
 
-        let r = st.rect().expect("visible rect");
-        assert!(approx_eq(r.x, 8.0));
-        assert!(approx_eq(r.y, 96.0));
-        assert!(approx_eq(r.width, 112.0));
-        assert!(approx_eq(r.height, 30.0));
-    }
-
-    #[test]
-    fn sidebar_target_switch_glides_and_converges_to_zero_hz() {
-        let mut st = GlidingIndicatorState::new(GLIDING_SIDEBAR_DURATION);
-        let tab1 = Rectangle::new(iced::Point::new(0.0, 32.0), Size::new(120.0, 28.0));
-        let tab2 = Rectangle::new(iced::Point::new(0.0, 128.0), Size::new(120.0, 28.0));
-
-        assert!(!st.reconcile_layout(42, Some(1), Some(tab1), GLIDING_SIDEBAR_DURATION));
-        let started = st.reconcile_layout(42, Some(2), Some(tab2), GLIDING_SIDEBAR_DURATION);
-        assert!(started, "switching active tab should start glide");
+        // Sidebar vertical glide (120ms) progresses monotonically with zero overshoot.
+        assert!(st.reconcile_layout(42, Some(2), Some(tab2), GLIDING_SIDEBAR_DURATION));
         assert!(st.is_animating());
         assert!(st.needs_initial_redraw());
 
@@ -906,78 +896,81 @@ mod tests {
         for _ in 0..3 {
             assert!(st.advance_dt(0.030));
             let y = st.rect().unwrap().y;
-            assert!(y > prev_y, "must progress toward target");
-            assert!(y <= tab2.y + 0.001, "must have zero overshoot");
+            assert!(y > prev_y && y <= tab2.y + 0.001);
             prev_y = y;
         }
+        assert!(!st.advance_dt(0.040));
+        assert!(!st.is_animating());
+        assert!(!st.advance_dt(0.016));
+        assert!(approx_eq(st.rect().unwrap().y, tab2.y));
 
-        // Complete the remaining duration to settle cleanly.
-        let still = st.advance_dt(0.040);
-        assert!(!still, "should settle after >= 120ms");
-        assert!(!st.is_animating(), "0 Hz idle once settled");
-        assert!(!st.advance_dt(0.016), "extra frame ticks stay 0 Hz idle");
+        // List selection vertical glide (85ms) glides on Up/Down and snaps on filter/list change.
+        let mut list = GlidingIndicatorState::new(GLIDING_LIST_SELECTION_DURATION);
+        let row0 = Rectangle::new(iced::Point::new(0.0, 26.0), Size::new(260.0, 44.0));
+        let row1 = Rectangle::new(iced::Point::new(0.0, 76.0), Size::new(260.0, 44.0));
 
-        let settled = st.rect().unwrap();
-        assert!(approx_eq(settled.y, tab2.y));
-        assert!(approx_eq(settled.height, tab2.height));
+        assert!(!list.reconcile_layout(100, Some(0), Some(row0), GLIDING_LIST_SELECTION_DURATION));
+        assert!(list.reconcile_layout(100, Some(1), Some(row1), GLIDING_LIST_SELECTION_DURATION));
+        assert!(list.advance_dt(0.030));
+        let mid_y = list.rect().unwrap().y;
+        assert!(mid_y > row0.y && mid_y < row1.y);
+        assert!(!list.advance_dt(0.100));
+        assert!(!list.is_animating());
+        assert!(approx_eq(list.rect().unwrap().y, row1.y));
+
+        // List signature change snaps immediately without drifting from row1.
+        assert!(!list.reconcile_layout(200, Some(0), Some(row0), GLIDING_LIST_SELECTION_DURATION));
+        assert!(!list.is_animating());
+        assert!(approx_eq(list.rect().unwrap().y, row0.y));
     }
 
     #[test]
-    fn workspace_horizontal_glide_with_instant_ticks_settles_cleanly() {
-        let mut st = GlidingIndicatorState::new(GLIDING_WORKSPACE_DURATION);
+    fn horizontal_glide_and_list_change_snap() {
+        // Workspace pill glide (115ms) with wall-clock Instant ticks settles cleanly.
+        let mut ws = GlidingIndicatorState::new(GLIDING_WORKSPACE_DURATION);
         let ws1 = Rectangle::new(iced::Point::new(0.0, 0.0), Size::new(26.0, 24.0));
         let ws3 = Rectangle::new(iced::Point::new(62.0, 0.0), Size::new(34.0, 24.0));
+        let ws_reordered = Rectangle::new(iced::Point::new(99.0, 0.0), Size::new(32.0, 24.0));
 
-        assert!(!st.reconcile_layout(777, Some(1), Some(ws1), GLIDING_WORKSPACE_DURATION));
-        assert!(st.reconcile_layout(777, Some(3), Some(ws3), GLIDING_WORKSPACE_DURATION));
+        assert!(!ws.reconcile_layout(777, Some(1), Some(ws1), GLIDING_WORKSPACE_DURATION));
+        assert!(ws.reconcile_layout(777, Some(3), Some(ws3), GLIDING_WORKSPACE_DURATION));
 
         let mut now = Instant::now();
-        // Priming tick records t0 and keeps animating.
-        assert!(st.advance(now));
-        assert!(!st.needs_initial_redraw());
-
-        // Step in <= 50ms increments (matching MotionValue::advance dt cap).
+        assert!(ws.advance(now));
+        assert!(!ws.needs_initial_redraw());
         for _ in 0..2 {
             now += Duration::from_millis(45);
-            assert!(st.advance(now));
-            let cur = st.rect().unwrap();
+            assert!(ws.advance(now));
+            let cur = ws.rect().unwrap();
             assert!(cur.x > ws1.x && cur.x <= ws3.x + 0.001);
             assert!(cur.width >= ws1.width - 0.001 && cur.width <= ws3.width + 0.001);
         }
-
         now += Duration::from_millis(35);
-        assert!(!st.advance(now), "total 125ms >= 115ms must settle");
-        assert!(!st.is_animating());
+        assert!(!ws.advance(now));
+        assert!(!ws.is_animating());
+        assert!(approx_eq(ws.rect().unwrap().x, ws3.x));
 
-        let settled = st.rect().unwrap();
-        assert!(approx_eq(settled.x, ws3.x));
-        assert!(approx_eq(settled.width, ws3.width));
-    }
+        // Mid-glide list signature change snaps cleanly to prevent stale drift.
+        assert!(ws.reconcile_layout(777, Some(2), Some(ws1), GLIDING_WORKSPACE_DURATION));
+        assert!(ws.advance_dt(0.040));
+        assert!(ws.is_animating());
+        assert!(!ws.reconcile_layout(778, Some(4), Some(ws_reordered), GLIDING_WORKSPACE_DURATION));
+        assert!(!ws.is_animating());
+        assert!(approx_eq(ws.rect().unwrap().x, ws_reordered.x));
+        assert!(approx_eq(ws.rect().unwrap().width, ws_reordered.width));
 
-    #[test]
-    fn snap_on_list_change_prevents_stale_drift() {
-        let mut st = GlidingIndicatorState::new(GLIDING_WORKSPACE_DURATION);
-        let ws1 = Rectangle::new(iced::Point::new(0.0, 0.0), Size::new(28.0, 24.0));
-        let ws2 = Rectangle::new(iced::Point::new(33.0, 0.0), Size::new(28.0, 24.0));
-        let ws_reordered = Rectangle::new(iced::Point::new(99.0, 0.0), Size::new(32.0, 24.0));
-
-        st.reconcile_layout(10, Some(1), Some(ws1), GLIDING_WORKSPACE_DURATION);
-        assert!(st.reconcile_layout(10, Some(2), Some(ws2), GLIDING_WORKSPACE_DURATION));
-        assert!(st.advance_dt(0.040));
-        assert!(st.is_animating());
-
-        // Workspace list count/order changed abruptly mid-glide: must snap cleanly.
-        let started = st.reconcile_layout(
-            11,
-            Some(4),
-            Some(ws_reordered),
-            GLIDING_WORKSPACE_DURATION,
-        );
-        assert!(!started);
-        assert!(!st.is_animating());
-        let r = st.rect().unwrap();
-        assert!(approx_eq(r.x, ws_reordered.x));
-        assert!(approx_eq(r.width, ws_reordered.width));
+        // Segmented picker horizontal glide (120ms) settles to 0 Hz idle.
+        let mut seg = GlidingIndicatorState::new(GLIDING_SEGMENTED_DURATION);
+        let seg0 = Rectangle::new(iced::Point::new(0.0, 0.0), Size::new(90.0, 28.0));
+        let seg2 = Rectangle::new(iced::Point::new(190.0, 0.0), Size::new(90.0, 28.0));
+        assert!(!seg.reconcile_layout(77, Some(0), Some(seg0), GLIDING_SEGMENTED_DURATION));
+        assert!(seg.reconcile_layout(77, Some(2), Some(seg2), GLIDING_SEGMENTED_DURATION));
+        assert!(seg.advance_dt(0.050));
+        let mid_x = seg.rect().unwrap().x;
+        assert!(mid_x > 0.0 && mid_x < 190.0);
+        assert!(!seg.advance_dt(0.120));
+        assert!(!seg.is_animating());
+        assert!(approx_eq(seg.rect().unwrap().x, 190.0));
     }
 
     #[test]

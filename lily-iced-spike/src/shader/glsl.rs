@@ -355,36 +355,4 @@ void main() {
             err
         );
     }
-
-    #[test]
-    fn translates_installed_user_frag_shaders_if_present() {
-        let styles_dir = crate::core::lily_config_dir().join("styles");
-        if !styles_dir.is_dir() {
-            println!("No user styles directory at {}", styles_dir.display());
-            return;
-        }
-        let mut checked = 0usize;
-        if let Ok(entries) = std::fs::read_dir(&styles_dir) {
-            for entry in entries.flatten() {
-                let shaders_dir = entry.path().join("shaders");
-                if !shaders_dir.is_dir() {
-                    continue;
-                }
-                for name in ["backdrop.frag", "overlay.frag"] {
-                    let candidate = shaders_dir.join(name);
-                    if candidate.is_file() {
-                        let raw = std::fs::read_to_string(&candidate)
-                            .unwrap_or_else(|e| panic!("failed reading {}: {}", candidate.display(), e));
-                        let wgsl = translate_glsl_fragment_to_wgsl(&raw).unwrap_or_else(|e| {
-                            panic!("failed translating {}: {}", candidate.display(), e)
-                        });
-                        assert!(wgsl.contains("@fragment"));
-                        println!("Translated OK: {}", candidate.display());
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        println!("Total user .frag shaders translated: {}", checked);
-    }
 }

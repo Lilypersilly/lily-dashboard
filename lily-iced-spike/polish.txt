@@ -32,15 +32,28 @@
 - [x] `--tab run` keybind (`SUPER + SPACE`) auto-focus & drawer-settle keyboard focus handoff.
 - [x] `Music` async thumbnail loading/decoding fix (preserving song/album/playlist left accent bar).
 - [x] WGSL/GLSL style shaders + global `u_click` reactive ripples across main panel and popups/pop-outs.
+- [x] Gliding keyboard selection highlight in `Run` & `Clipboard` (~85ms vertical slide on Up/Down arrows; instant snap on filter/list reset; `Run` input tree stability preserved).
+- [x] Gliding active accent pill for horizontal segmented pickers (`1 / 2 / 3 Buttons`, Settings `choice_grid`, and module segmented pickers, ~120ms).
+- [x] Subtle tab / `System` sub-page content crossfade (~100ms opacity + 5–6px nudge via `SlideOffset::opacity`; `Run` input tree path stable).
+- [x] `MarqueeText` single-line ping-pong scrolling title in `Music` player dock (28 px/s, 1.5s/1.75s dwells via `RedrawNeed::At`, `0 Hz` idle when title fits; single-line `Play / Pause` dock button).
 
-## Remaining Polish (Post-Reset) [ ]
-- [ ] Gliding keyboard selection highlight in `Run` & `Clipboard` (~80–90ms vertical slide on Up/Down arrows; instant snap on filter/list reset; preserve `Run` input tree stability).
-- [ ] Gliding active accent pill for horizontal segmented pickers (`1 / 2 / 3 Buttons`, etc., ~120ms).
+## Maintenance & Backlog [x]
+- [x] Documentation consolidation (`lily-iced-spike/README.md`, `lily-iced-spike/GUIDE.txt`, and root `README.md` intro section).
+- [x] Periodic unit test audit (pruned host-dependent & redundant tests while keeping `0 Hz` idle, state-machine, and parser invariants).
 
-## Maintenance & Backlog [ ]
-- [ ] Documentation consolidation (`lily-iced-spike/README.md`, `lily-iced-spike/GUIDE`, and root `README.md` intro section).
-- [ ] Periodic unit test audit (prune brittle/redundant tests while keeping 0 Hz idle, state-machine, and parser invariants).
-- [ ] Subtle tab / `System` sub-page content crossfade (~100ms opacity + 4–6px nudge; keep `Run` input tree path stable).
+## Feature Ideas [ ]
+- [ ] Full Display Manager in `System -> Displays` (linked from `Settings`): interactive 2D drag-and-snap monitor positioning canvas, resolution & refresh-rate mode picker (`availableModes`), rotation/transform (`0°/90°/180°/270°`), mirror/disable & VRR toggles, 10–15s "Keep Changes / Auto-Revert" safety timer, and Hyprlua/classic override persistence in `config.json`.
+- [ ] Fix: Per-monitor dashboard placement (currently implemented but broken — ensure `Focused` / `Primary` / pinned output selection reliably places the main dashboard and floating surfaces on the chosen monitor).
+- [ ] Monitor Profiles (Auto-Switch on Hotplug): save monitor layouts (`Docked`, `Laptop Only`, `Presentation`) keyed by connected output names/EDIDs and auto-apply on Hyprland `monitoradded`/`monitorremoved` events.
+- [ ] Workspace -> Monitor Assignment Rules: pin workspaces `1–9` to specific outputs and configure default workspaces per display directly under `System -> Displays`.
+- [ ] Display Brightness + Night Light (`hyprsunset` / gamma) Card: per-monitor brightness (`ddcutil` / `brightnessctl`), color-temperature slider, and sunset schedule.
+- [ ] Quick Window Rules Editor: point-and-click rules for the active window (floating, opacity, workspace, pin, idle-inhibit) persisted in `config.json` without editing Hyprland config files.
+- [ ] Power & Idle Profiles: `power-profiles-daemon` (`Performance` / `Balanced` / `Power Saver`) gliding segmented picker + caffeine / idle-inhibit toggle and `hypridle` status.
+- [ ] Keyboard & Layout Manager: multi-layout switching/ordering, `Caps`->`Esc` / `Ctrl` swap, repeat rate/delay, and NumLock toggle in `System -> Settings`.
+- [ ] Live Shader Editor with Hot-Reload & Diagnostics: split WGSL/GLSL editor inside `System -> Styling` with instant preview and inline compiler errors.
+- [ ] Clipboard Quick Transformations: right-click/shortcut actions in `Clipboard` (strip formatting, JSON pretty-print, base64 encode/decode, open URL, extract plain text) strictly in RAM.
+- [ ] Whole-UI Post-Processing (`post.wgsl`): opt-in offscreen `wgpu` post-processing pass (subtle CRT / bloom / vignette presets).
+- [ ] Module Browser / Health Panel: compact view in `System -> Settings` showing discovered modules, trust hash status (`official` / `trusted` / `untrusted`), lifecycle (`stateless` / `stateful` / `visible_only`), and one-click Kill/Restart or trust reset.
 
 ## Explicitly Avoid (Anti-Patterns)
 - No global 60Hz/144Hz animation ticker subscriptions while idle.

@@ -37,6 +37,7 @@ use crate::style::frame::{
 use crate::style::widgets::{icon_text, line_del_btn, plan_fmt_btn, subnote};
 use crate::style::StyleTokens;
 use crate::surfaces::async_sleep;
+use crate::widgets::confirm_pulse;
 
 pub const MEDIA_POPOUT_NAMESPACE: &str = "lily-iced-media-popout";
 pub const SLIVER_W: u32 = 96;
@@ -927,25 +928,51 @@ impl MediaPopoutState {
             .pressed_style(pp_pressed);
 
             let controls = row![
-                plan_fmt_btn(
-                    tokens,
-                    container(icon_text(tokens, "󰒮", 14.0))
-                        .width(Length::Fill)
-                        .align_x(Alignment::Center),
-                    false,
-                    MediaPopoutMsg::Previous,
+                confirm_pulse(
+                    plan_fmt_btn(
+                        tokens,
+                        container(icon_text(tokens, "󰒮", 14.0))
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center),
+                        false,
+                        MediaPopoutMsg::Previous,
+                    )
+                    .width(Length::Fill),
+                    0,
+                    tokens.accent2(1.0),
                 )
-                .width(Length::Fill),
-                play_btn,
-                plan_fmt_btn(
-                    tokens,
-                    container(icon_text(tokens, "󰒭", 14.0))
-                        .width(Length::Fill)
-                        .align_x(Alignment::Center),
-                    false,
-                    MediaPopoutMsg::Next,
+                .key("media_prev")
+                .soft(true)
+                .trigger_on_click(true)
+                .nudge(-2.0, 0.0)
+                .duration(Duration::from_millis(190))
+                .radius(tokens.button_radius),
+                confirm_pulse(play_btn, 0, tokens.accent2(1.0))
+                    .key("media_play")
+                    .soft(true)
+                    .trigger_on_click(true)
+                    .nudge(0.0, 1.5)
+                    .duration(Duration::from_millis(200))
+                    .radius(tokens.button_radius),
+                confirm_pulse(
+                    plan_fmt_btn(
+                        tokens,
+                        container(icon_text(tokens, "󰒭", 14.0))
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center),
+                        false,
+                        MediaPopoutMsg::Next,
+                    )
+                    .width(Length::Fill),
+                    0,
+                    tokens.accent2(1.0),
                 )
-                .width(Length::Fill),
+                .key("media_next")
+                .soft(true)
+                .trigger_on_click(true)
+                .nudge(2.0, 0.0)
+                .duration(Duration::from_millis(190))
+                .radius(tokens.button_radius),
             ]
             .spacing(8)
             .align_y(Alignment::Center);

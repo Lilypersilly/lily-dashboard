@@ -309,7 +309,7 @@ enum Message {
     TrustConfirmSubmit,
     TrustCancel,
     ReloadProgressTick,
-    ReloadRssSampled(u64),
+    ReloadTelemetrySampled(module_loader::BuildTelemetrySample),
     ReloadBuildFinished(Result<PathBuf, String>),
     StyleFileChanged(StyleWatchEvent),
     Tray(TrayMsg),
@@ -3255,14 +3255,32 @@ impl LilyIcedApp {
                 && self.vim.active_pane == VimPane::NavRail)
     }
 
-    fn dispatch_run_custom_event(&mut self, topic: &str, payload: &str) -> Task<Message> {
+    fn should_route_clipboard_keys(&self, modifiers: keyboard::Modifiers) -> bool {
+        self.drawer_open
+            && self.active_tab == Some("clipboard")
+            && self.trust_modal.is_none()
+            && !self.has_any_popover()
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && !(self.cfg.bindings.vim.enabled
+                && self.vim.mode == VimMode::Normal
+                && self.vim.active_pane == VimPane::NavRail)
+    }
+
+    fn dispatch_tab_custom_event(
+        &mut self,
+        tab_id: &'static str,
+        topic: &str,
+        payload: &str,
+    ) -> Task<Message> {
         let ev = BusEvent::Custom {
             topic: topic.to_string(),
             payload: payload.to_string(),
         };
         let monitor = self.monitor_info();
         let mut tab_task = Task::none();
-        if let Some(slot) = self.tabs.iter_mut().find(|t| t.id == "run") {
+        if let Some(slot) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             if let Some(ref mut inst) = slot.instance {
                 let mut ctx = ModuleContext {
                     events: &mut self.event_bus,
@@ -3275,11 +3293,15 @@ impl LilyIcedApp {
                 };
                 tab_task = inst
                     .on_event(&ev, &mut ctx)
-                    .map(|m| Message::TabMod("run", m));
+                    .map(move |m| Message::TabMod(tab_id, m));
             }
         }
         let drain_task = self.drain_events();
         Task::batch([tab_task, drain_task])
+    }
+
+    fn dispatch_run_custom_event(&mut self, topic: &str, payload: &str) -> Task<Message> {
+        self.dispatch_tab_custom_event("run", topic, payload)
     }
 
     fn slot_always_visible(&self, slot: SlotId) -> bool {
@@ -3529,7 +3551,7 @@ impl LilyIcedApp {
         self.reload_started_at = Some(Instant::now());
         self.reload_pid.store(0, Ordering::Release);
         self.reload_tracker =
-            module_loader::ReloadProgressTracker::new(module_loader::load_cached_peak_rss_kib());
+            module_loader::ReloadProgressTracker::new(module_loader::load_cached_step_peaks());
         self.status_note = format!("Building {} module(s)...", modules.len());
         let pid_slot = self.reload_pid.clone();
         crate::chrome::spawn_blocking_task(move || {
@@ -3843,6 +3865,31 @@ impl LilyIcedApp {
                                 }
                                 _ => {}
                             }
+                        } else if self.should_route_clipboard_keys(modifiers) {
+                            match key {
+                                keyboard::Key::Named(Named::ArrowUp) => {
+                                    return self.dispatch_tab_custom_event(
+                                        "clipboard",
+                                        "clipboard:nav",
+                                        "up",
+                                    );
+                                }
+                                keyboard::Key::Named(Named::ArrowDown) => {
+                                    return self.dispatch_tab_custom_event(
+                                        "clipboard",
+                                        "clipboard:nav",
+                                        "down",
+                                    );
+                                }
+                                keyboard::Key::Named(Named::Enter) if !captured => {
+                                    return self.dispatch_tab_custom_event(
+                                        "clipboard",
+                                        "clipboard:submit",
+                                        "",
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
                         if matches!(key, keyboard::Key::Named(Named::Escape))
                             && self.drawer_open
@@ -3887,6 +3934,31 @@ impl LilyIcedApp {
                                     && !self.cfg.bindings.esc_to_close =>
                             {
                                 return self.dispatch_run_custom_event("run:clear", "");
+                            }
+                            _ => {}
+                        }
+                    } else if self.should_route_clipboard_keys(modifiers) {
+                        match key {
+                            keyboard::Key::Named(Named::ArrowUp) => {
+                                return self.dispatch_tab_custom_event(
+                                    "clipboard",
+                                    "clipboard:nav",
+                                    "up",
+                                );
+                            }
+                            keyboard::Key::Named(Named::ArrowDown) => {
+                                return self.dispatch_tab_custom_event(
+                                    "clipboard",
+                                    "clipboard:nav",
+                                    "down",
+                                );
+                            }
+                            keyboard::Key::Named(Named::Enter) if !captured => {
+                                return self.dispatch_tab_custom_event(
+                                    "clipboard",
+                                    "clipboard:submit",
+                                    "",
+                                );
                             }
                             _ => {}
                         }
@@ -4052,7 +4124,7 @@ impl LilyIcedApp {
                     region_settled = true;
                 }
 
-                let tab_dur_s = (base_dur_ms * 0.65).clamp(120.0, 220.0) / 1000.0;
+                let tab_dur_s = (base_dur_ms * 0.35).clamp(90.0, 120.0) / 1000.0;
                 step_toward(
                     &mut self.tab_transition_progress,
                     1.0,
@@ -4639,25 +4711,26 @@ impl LilyIcedApp {
                 let pid = self.reload_pid.load(Ordering::Acquire);
                 if pid > 0 {
                     crate::chrome::spawn_blocking_task(move || {
-                        module_loader::collect_process_tree_rss_kib(pid)
+                        module_loader::collect_build_telemetry(pid)
                     })
-                    .map(Message::ReloadRssSampled)
+                    .map(Message::ReloadTelemetrySampled)
                 } else {
                     let elapsed = self
                         .reload_started_at
                         .map(|t| t.elapsed().as_secs_f32())
                         .unwrap_or(0.0);
-                    self.reload_tracker.sample(0, elapsed);
+                    self.reload_tracker
+                        .sample(&module_loader::BuildTelemetrySample::default(), elapsed);
                     Task::none()
                 }
             }
-            Message::ReloadRssSampled(rss_kib) => {
+            Message::ReloadTelemetrySampled(sample) => {
                 if self.reload_in_progress {
                     let elapsed = self
                         .reload_started_at
                         .map(|t| t.elapsed().as_secs_f32())
                         .unwrap_or(0.0);
-                    self.reload_tracker.sample(rss_kib, elapsed);
+                    self.reload_tracker.sample(&sample, elapsed);
                 }
                 Task::none()
             }
@@ -4668,9 +4741,8 @@ impl LilyIcedApp {
                 match res {
                     Ok(bin_path) => {
                         self.reload_failed = false;
-                        if let Some(peak_kib) = self.reload_tracker.mark_finished() {
-                            module_loader::save_cached_peak_rss_kib(peak_kib);
-                        }
+                        let updated_peaks = self.reload_tracker.mark_finished();
+                        module_loader::save_cached_step_peaks(&updated_peaks);
                         self.shutdown_all_modules();
                         dbus::release_instance();
                         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -6116,13 +6188,18 @@ impl LilyIcedApp {
             },
         };
         let raw_tab_body = self.view_tab_body(self.active_tab);
-        let tab_dy = if self.tab_transition_progress < 1.0 {
+        let (tab_dy, tab_opacity) = if self.tab_transition_progress < 1.0 {
             let t_eased = cubic_bezier_ease_out(self.tab_transition_progress);
-            (1.0 - t_eased) * 14.0 * self.tab_transition_dir
+            (
+                (1.0 - t_eased) * 6.0 * self.tab_transition_dir,
+                0.20 + 0.80 * t_eased,
+            )
         } else {
-            0.0
+            (0.0, 1.0)
         };
-        let tab_body_inner: Element<'a, Message> = SlideOffset::new(0.0, tab_dy, raw_tab_body).into();
+        let tab_body_inner: Element<'a, Message> = SlideOffset::new(0.0, tab_dy, raw_tab_body)
+            .opacity(tab_opacity)
+            .into();
         let tab_body = StyledFrame::new(tab_body_inner)
             .style(FrameStyle {
                 background: tab_body_bg,
@@ -6198,11 +6275,11 @@ impl LilyIcedApp {
                 .view_tab_detail(self.active_tab)
                 .unwrap_or_else(|| Space::new().width(Length::Fill).height(Length::Fill).into());
             let inner_detail_w = (full_detail_w - 24.0).max(180.0);
-            let content_dy = if self.detail_content_progress < 1.0 {
+            let (content_dy, content_opacity) = if self.detail_content_progress < 1.0 {
                 let c_eased = cubic_bezier_ease_out(self.detail_content_progress);
-                (1.0 - c_eased) * 12.0
+                ((1.0 - c_eased) * 5.0, 0.20 + 0.80 * c_eased)
             } else {
-                0.0
+                (0.0, 1.0)
             };
             let detail_inner: Element<'a, Message> = if detail_eased < 0.999 {
                 let slide_x = if is_right {
@@ -6212,9 +6289,12 @@ impl LilyIcedApp {
                 };
                 SlideOffset::new(slide_x, content_dy, raw_detail)
                     .child_width(inner_detail_w)
+                    .opacity(content_opacity)
                     .into()
             } else {
-                SlideOffset::new(0.0, content_dy, raw_detail).into()
+                SlideOffset::new(0.0, content_dy, raw_detail)
+                    .opacity(content_opacity)
+                    .into()
             };
             let detail_pane = StyledFrame::new(detail_inner)
                 .padding(12)
@@ -6373,62 +6453,121 @@ impl LilyIcedApp {
 
     fn view_reload_progress_bar(&self) -> Element<'_, Message> {
         let r = self.tokens.card_radius.min(10.0);
-        let pct = (self.reload_tracker.progress * 1000.0).round().clamp(0.0, 1000.0) as u16;
-        let (track_bg, track_border, fill_bg, label_col) = if self.reload_failed {
-            (
-                Color::from_rgba(0.953, 0.545, 0.659, 0.22),
-                Color::from_rgba(0.953, 0.545, 0.659, 0.55),
-                Color::from_rgba(0.953, 0.545, 0.659, 0.38),
-                Color::from_rgb8(0xf3, 0x8b, 0xa8),
-            )
-        } else {
-            (
-                self.tokens.bg_contrast(0.65),
-                self.tokens.accent(0.35),
-                self.tokens.accent(0.55),
-                self.tokens.fg_main(),
-            )
-        };
-
+        let inner_r = r.min(3.0);
         let bar_h = self.tokens.row_h(24.0);
-        let track = StyledFrame::new(Space::new().width(Length::Fill).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fixed(bar_h))
-            .style(FrameStyle {
-                background: Some(iced::Background::Color(track_bg)),
-                borders: PerSideBorders::uniform(1.0, track_border),
-                radius: iced::border::Radius::from(r),
-                ..FrameStyle::default()
-            });
-
-        let fill_style = FrameStyle {
-            background: Some(iced::Background::Color(fill_bg)),
-            radius: iced::border::Radius::from(r),
-            ..FrameStyle::default()
+        let label_col = if self.reload_failed {
+            Color::from_rgb8(0xf3, 0x8b, 0xa8)
+        } else {
+            self.tokens.fg_main()
         };
-        let fill_row: Element<'_, Message> = if pct == 0 {
-            Space::new().width(Length::Fill).height(Length::Fixed(bar_h)).into()
-        } else if pct >= 1000 {
-            StyledFrame::new(Space::new().width(Length::Fill).height(Length::Fill))
+
+        let mut segments_row = row![]
+            .spacing(3)
+            .width(Length::Fill)
+            .height(Length::Fixed(bar_h));
+
+        for (idx, step) in module_loader::BuildStep::ALL.into_iter().enumerate() {
+            let seg_prog = self.reload_tracker.segment_progress(step);
+            let pct = (seg_prog * 1000.0).round().clamp(0.0, 1000.0) as u16;
+            let seg_radius = match idx {
+                0 => iced::border::Radius {
+                    top_left: r,
+                    bottom_left: r,
+                    top_right: inner_r,
+                    bottom_right: inner_r,
+                },
+                2 => iced::border::Radius {
+                    top_left: inner_r,
+                    bottom_left: inner_r,
+                    top_right: r,
+                    bottom_right: r,
+                },
+                _ => iced::border::Radius::from(inner_r),
+            };
+            let fill_radius = iced::border::Radius {
+                top_left: seg_radius.top_left,
+                bottom_left: seg_radius.bottom_left,
+                top_right: inner_r.min(2.0),
+                bottom_right: inner_r.min(2.0),
+            };
+
+            let (track_bg, seg_border, fill_bg) = if self.reload_failed {
+                (
+                    Color::from_rgba(0.953, 0.545, 0.659, 0.22),
+                    Color::from_rgba(0.953, 0.545, 0.659, 0.55),
+                    Color::from_rgba(0.953, 0.545, 0.659, 0.38),
+                )
+            } else {
+                let completed = self.reload_tracker.finished || step < self.reload_tracker.step;
+                let active = !self.reload_tracker.finished && step == self.reload_tracker.step;
+                let border = if active {
+                    self.tokens.accent(0.65)
+                } else if completed {
+                    self.tokens.accent(0.45)
+                } else {
+                    self.tokens.accent(0.25)
+                };
+                let fill = if completed {
+                    self.tokens.accent(0.62)
+                } else {
+                    self.tokens.accent(0.55)
+                };
+                (self.tokens.bg_contrast(0.65), border, fill)
+            };
+
+            let seg_track = StyledFrame::new(Space::new().width(Length::Fill).height(Length::Fill))
                 .width(Length::Fill)
                 .height(Length::Fixed(bar_h))
-                .style(fill_style)
-                .into()
-        } else {
-            let fill = StyledFrame::new(Space::new().width(Length::Fill).height(Length::Fill))
-                .width(Length::FillPortion(pct))
-                .height(Length::Fixed(bar_h))
-                .style(fill_style);
-            let rest = Space::new()
-                .width(Length::FillPortion(1000 - pct))
+                .style(FrameStyle {
+                    background: Some(iced::Background::Color(track_bg)),
+                    borders: PerSideBorders::uniform(1.0, seg_border),
+                    radius: seg_radius,
+                    ..FrameStyle::default()
+                });
+
+            let seg_fill: Element<'_, Message> = if pct == 0 {
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(bar_h))
+                    .into()
+            } else if pct >= 1000 {
+                StyledFrame::new(Space::new().width(Length::Fill).height(Length::Fill))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(bar_h))
+                    .style(FrameStyle {
+                        background: Some(iced::Background::Color(fill_bg)),
+                        radius: seg_radius,
+                        ..FrameStyle::default()
+                    })
+                    .into()
+            } else {
+                let fill = StyledFrame::new(Space::new().width(Length::Fill).height(Length::Fill))
+                    .width(Length::FillPortion(pct))
+                    .height(Length::Fixed(bar_h))
+                    .style(FrameStyle {
+                        background: Some(iced::Background::Color(fill_bg)),
+                        radius: fill_radius,
+                        ..FrameStyle::default()
+                    });
+                let rest = Space::new()
+                    .width(Length::FillPortion(1000 - pct))
+                    .height(Length::Fixed(bar_h));
+                row![fill, rest]
+                    .width(Length::Fill)
+                    .height(Length::Fixed(bar_h))
+                    .into()
+            };
+
+            let seg = stack![seg_track, seg_fill]
+                .width(Length::FillPortion(1))
                 .height(Length::Fixed(bar_h));
-            row![fill, rest].width(Length::Fill).height(Length::Fixed(bar_h)).into()
-        };
+            segments_row = segments_row.push(seg);
+        }
 
         let label = container(
             text(self.reload_tracker.format_label())
                 .font(self.tokens.mono_font_bold())
-                .size(self.tokens.fs(11.0))
+                .size(self.tokens.fs(10.5))
                 .color(label_col),
         )
         .width(Length::Fill)
@@ -6436,7 +6575,7 @@ impl LilyIcedApp {
         .center_x(Length::Fill)
         .center_y(Length::Fill);
 
-        let bar = stack![track, fill_row, label]
+        let bar = stack![segments_row, label]
             .width(Length::Fill)
             .height(Length::Fixed(bar_h));
 
@@ -6612,13 +6751,18 @@ impl LilyIcedApp {
                     shaders_active,
                 );
                 let raw_body = self.view_tab_body(self.active_tab);
-                let tab_dy = if self.tab_transition_progress < 1.0 {
+                let (tab_dy, tab_opacity) = if self.tab_transition_progress < 1.0 {
                     let t_eased = cubic_bezier_ease_out(self.tab_transition_progress);
-                    (1.0 - t_eased) * 14.0 * self.tab_transition_dir
+                    (
+                        (1.0 - t_eased) * 6.0 * self.tab_transition_dir,
+                        0.20 + 0.80 * t_eased,
+                    )
                 } else {
-                    0.0
+                    (0.0, 1.0)
                 };
-                let body: Element<'a, Message> = SlideOffset::new(0.0, tab_dy, raw_body).into();
+                let body: Element<'a, Message> = SlideOffset::new(0.0, tab_dy, raw_body)
+                    .opacity(tab_opacity)
+                    .into();
                 Some(self.wrap_island_with_shaders_at(
                     body,
                     style,
@@ -6639,13 +6783,15 @@ impl LilyIcedApp {
                     extra,
                     shaders_active,
                 );
-                let dy = if self.detail_content_progress < 1.0 {
+                let (dy, content_opacity) = if self.detail_content_progress < 1.0 {
                     let c_eased = cubic_bezier_ease_out(self.detail_content_progress);
-                    (1.0 - c_eased) * 12.0
+                    ((1.0 - c_eased) * 5.0, 0.20 + 0.80 * c_eased)
                 } else {
-                    0.0
+                    (0.0, 1.0)
                 };
-                let detail: Element<'a, Message> = SlideOffset::new(0.0, dy, raw_detail).into();
+                let detail: Element<'a, Message> = SlideOffset::new(0.0, dy, raw_detail)
+                    .opacity(content_opacity)
+                    .into();
                 self.wrap_island_with_shaders_at(
                     detail,
                     style,
@@ -8454,8 +8600,8 @@ mod tests {
     #[test]
     fn slide_offset_tag_is_stateless_for_tree_stability() {
         use iced::advanced::Widget;
-        let a = SlideOffset::new(0.0, 0.0, StyledFrame::new(text("x")));
-        let b = SlideOffset::new(10.0, 0.0, container(text("x")));
+        let a = SlideOffset::new(0.0, 0.0, StyledFrame::new(text("x"))).opacity(1.0);
+        let b = SlideOffset::new(10.0, 0.0, container(text("x"))).opacity(0.25);
         assert_eq!(
             Widget::<Message, iced::Theme, iced::Renderer>::tag(&a),
             iced::advanced::widget::tree::Tag::stateless()

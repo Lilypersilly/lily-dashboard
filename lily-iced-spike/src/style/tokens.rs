@@ -2461,6 +2461,16 @@ mod tests {
             0.0,
             "sys-card must have zero border under Borderless Tonal"
         );
+        assert_eq!(tokens.button_radius, 7.0);
+        assert!(tokens.button_radius < 9.0);
+
+        let (ws_idle, _, _) =
+            tokens.secondary_btn_frame_styles(&["ws-pill-btn"], WidgetState::default(), false);
+        assert!(ws_idle.radius.top_left <= 6.0);
+
+        let style_fn = tokens.input_style();
+        let idle_input = style_fn(&tokens.iced_theme(), text_input::Status::Active);
+        assert_eq!(idle_input.border.color, Color::TRANSPARENT);
     }
 
     #[test]
@@ -2650,21 +2660,6 @@ mod tests {
             simulate_wgpu(light_bg, light_fg08),
             gtk_srgb(light_bg, light_fg, 0.08)
         );
-    }
-
-    #[test]
-    fn tonal_buttons_and_inputs_have_moderate_radius_and_no_idle_pink_border() {
-        let tokens = tokens_with_css("tonal", include_str!("../../../assets/css/tonal.css"));
-        assert_eq!(tokens.button_radius, 7.0);
-        assert!(tokens.button_radius < 9.0);
-
-        let (ws_idle, _, _) =
-            tokens.secondary_btn_frame_styles(&["ws-pill-btn"], WidgetState::default(), false);
-        assert!(ws_idle.radius.top_left <= 6.0);
-
-        let style_fn = tokens.input_style();
-        let idle_input = style_fn(&tokens.iced_theme(), text_input::Status::Active);
-        assert_eq!(idle_input.border.color, Color::TRANSPARENT);
     }
 
     #[test]

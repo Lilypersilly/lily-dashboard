@@ -1743,9 +1743,35 @@ mod tests {
         // Closing dashboard starts hide fade on unpinned note 2; pinned note 1 stays mapped & idle
         let (_, close_act) = st.update(StickiesMsg::DashboardOpen(false));
         assert_eq!(close_act, StickyAction::BeginHide { id: win2 });
+        assert!(st.is_animating());
         assert!(st.is_window_hiding(win2));
         assert!(!st.is_window_hiding(win1));
+        assert_eq!(st.notes.get(&n1).unwrap().fade.opacity(), 1.0);
 
+        // Reopening mid-hide cancels hide fade and restores existing window without respawn
+        t += Duration::from_millis(35);
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        let (_, restore_act) = st.update(StickiesMsg::DashboardOpen(true));
+        assert_eq!(
+            restore_act,
+            StickyAction::RestoreSurface {
+                id: win2,
+                w: 270,
+                h: 250,
+            }
+        );
+        assert!(!st.is_window_hiding(win2));
+        assert_eq!(st.tick_animations(t), StickyAction::None);
+        for _ in 0..4 {
+            t += Duration::from_millis(35);
+            let _ = st.tick_animations(t);
+        }
+        assert!(!st.is_animating());
+        assert_eq!(st.notes.get(&n2).unwrap().fade.opacity(), 1.0);
+
+        // Full close fade unmaps unpinned note 2 while pinned note 1 stays mapped & idle
+        let (_, close_act2) = st.update(StickiesMsg::DashboardOpen(false));
+        assert_eq!(close_act2, StickyAction::BeginHide { id: win2 });
         assert_eq!(st.tick_animations(t), StickyAction::None);
         let mut settled_close = StickyAction::None;
         for _ in 0..4 {
@@ -1793,71 +1819,6 @@ mod tests {
         assert!(unpin_closed);
         assert!(!st.is_animating());
         assert_eq!(st.note_id_for_window(win1), None);
-
-        let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn unpinned_sticky_fade_hide_restore_and_pinned_unaffected() {
-        let path = temp_store_path("fade_lifecycle");
-        let mut st = StickiesState::load_from_path(path.clone());
-        st.monitor_bounds = (1920, 1080);
-        let _ = st.update(StickiesMsg::DashboardOpen(true));
-
-        let (_, spawn1) = st.update(StickiesMsg::NewSticky);
-        let StickyAction::Spawn { note_id: n1, .. } = spawn1 else {
-            panic!("expected Spawn for pinned note");
-        };
-        let win1 = Id::unique();
-        st.register_window(n1, win1);
-        let _ = st.update(StickiesMsg::TogglePin(n1));
-
-        let (_, spawn2) = st.update(StickiesMsg::NewSticky);
-        let StickyAction::Spawn { note_id: n2, .. } = spawn2 else {
-            panic!("expected Spawn for unpinned note");
-        };
-        let win2 = Id::unique();
-        st.register_window(n2, win2);
-
-        // Settle initial entrance animations to 0 Hz idle
-        let mut t = Instant::now();
-        assert_eq!(st.tick_animations(t), StickyAction::None);
-        for _ in 0..4 {
-            t += Duration::from_millis(35);
-            let _ = st.tick_animations(t);
-        }
-        assert!(!st.is_animating());
-        assert_eq!(st.notes.get(&n1).unwrap().fade.opacity(), 1.0);
-        assert_eq!(st.notes.get(&n2).unwrap().fade.opacity(), 1.0);
-
-        // Close dashboard -> unpinned note 2 begins hide fade; pinned note 1 unaffected
-        let (_, act) = st.update(StickiesMsg::DashboardOpen(false));
-        assert_eq!(act, StickyAction::BeginHide { id: win2 });
-        assert!(st.is_animating());
-        assert!(st.is_window_hiding(win2));
-        assert!(!st.is_window_hiding(win1));
-        assert_eq!(st.notes.get(&n1).unwrap().fade.opacity(), 1.0);
-
-        // Reopen mid-hide -> restores existing window without respawn and settles cleanly
-        t += Duration::from_millis(35);
-        assert_eq!(st.tick_animations(t), StickyAction::None);
-        let (_, restore_act) = st.update(StickiesMsg::DashboardOpen(true));
-        assert_eq!(
-            restore_act,
-            StickyAction::RestoreSurface {
-                id: win2,
-                w: 270,
-                h: 250,
-            }
-        );
-        assert!(!st.is_window_hiding(win2));
-        assert_eq!(st.tick_animations(t), StickyAction::None);
-        for _ in 0..4 {
-            t += Duration::from_millis(35);
-            let _ = st.tick_animations(t);
-        }
-        assert!(!st.is_animating());
-        assert_eq!(st.notes.get(&n2).unwrap().fade.opacity(), 1.0);
 
         let _ = fs::remove_file(&path);
     }

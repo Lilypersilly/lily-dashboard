@@ -18,9 +18,11 @@ When you drop a `.rs` file or `<name>/mod.rs` folder into `modules/` and press
      (or top 40 lines of any `.rs` file inside a folder module) are merged into
      `lily-iced-spike/Cargo.toml` automatically.
   4. `src/modules_gen.rs` is regenerated, `cargo build --release` compiles the
-     new binary while tracking live `/proc` process-tree `VmRSS` progress
-     (`ReloadProgressTracker`), and `exec_replace_process()` replaces the
-     running process cleanly (`LILY_ICED_RELOAD=1`).
+     new binary while tracking live 3-step (`Check → Optimize → Link`) `/proc`
+     build telemetry and per-step peak RSS (`ReloadProgressTracker`, cached at
+     `$XDG_DATA_HOME/lily-dashboard/iced_reload_peak_rss.json`), and
+     `exec_replace_process()` replaces the running process cleanly
+     (`LILY_ICED_RELOAD=1`).
   5. If compilation fails, `Cargo.toml`, `Cargo.lock`, and `src/modules_gen.rs`
      are rolled back automatically so your running dashboard stays up. Check
      `/tmp/lily-reload.log` for compiler diagnostics.
@@ -537,8 +539,9 @@ B. `@dash-kind: overlay` modules (`OverlayModule`):
     - `shutdown(&mut self)`
 
 C. Movable & pinnable pop-out windows (`src/surfaces/popout.rs`):
-  All detached/floating pop-outs (`WindowKind::StandaloneTabPopout`,
-  `media_popout`, `stickies`) share the unified `popout.rs` contract:
+  Detached/floating pop-outs (`WindowKind::StandaloneTabPopout` and `stickies`)
+  share the unified `popout.rs` contract. (`media_popout` intentionally stays
+  anchored, non-movable, and non-pinnable — do NOT add drag/pin controls to it.)
     1. Visibility state machine (`PopoutVisibility`):
        Effective visibility is:
          `user_open && (pinned || dashboard_open)`
@@ -568,6 +571,23 @@ C. Movable & pinnable pop-out windows (`src/surfaces/popout.rs`):
          `blur::blur_option_for_rects_with_radius(...)` (paired with
          `wrap_element_with_style_shaders` / `wrap_popover_with_style_shaders`).
        - Close/hide via `Message::RemoveWindow(id)`.
+
+D. Shared zero-idle micro-animation widgets (`crate::widgets` & `crate::style::widgets`):
+  All motion helpers keep state widget-local (`MotionValue` / `AnimFloat`) and
+  settle to strict `0 Hz` idle (`Subscription::none()`):
+    - `gliding_indicator` / `gliding_target`: smoothly glides active pills/edge
+      bars for sidebar tabs (`120ms`), workspace pills (`115ms`), `Run`/`Clipboard`
+      keyboard selection (`85ms`, instant snap on list-signature change), and
+      horizontal/grid segmented pickers (`120ms`).
+    - `segmented_picker_row` / `segmented_picker_grid`: drop-in horizontal/grid
+      pickers backed by `plan_fmt_btn_gliding` + `gliding_indicator`.
+    - `fav_item_btn_gliding`: selectable list row stripping idle bg/border when
+      active so `gliding_indicator` draws the sliding highlight underneath.
+    - `confirm_pulse`, `fade_in_image`, `smooth_bar` / `smooth_scrubber`,
+      `animated_chevron`, and `animated_pin_button`.
+    - `SlideOffset::opacity(f32)`: applies ~100ms tab/`System` sub-page crossfade
+      + subtle vertical nudge using a stateless `Widget::tag()` so `Run`'s
+      search `text_input` focus never breaks between animating and settled frames.
 
 
 --------------------------------------------------------------------------------

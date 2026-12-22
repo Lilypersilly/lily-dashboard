@@ -35,8 +35,8 @@ use crate::core::storage::write_atomic;
 use crate::core::{bin_exists, lily_config_dir};
 use crate::style::widgets::{
     destructive_btn, fav_item_btn, heading, icon_text, line_del_btn, plan_fmt_btn, popover_card,
-    primary_btn, score_badge, search_bar, section_header, subnote, sys_card, themed_scrollable,
-    themed_scrollable_end,
+    primary_btn, score_badge, search_bar, section_header, segmented_picker_row, subnote, sys_card,
+    themed_scrollable, themed_scrollable_end,
 };
 use crate::style::StyleTokens;
 
@@ -1113,48 +1113,48 @@ impl TabModule for ServicesTab {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        let scope_row = row![
-            plan_fmt_btn(
-                tokens,
-                text("System").size(tokens.fs(12.0)),
-                self.scope == Scope::System,
-                ServicesMsg::SetScope(Scope::System),
-            )
-            .width(Length::Fill),
-            plan_fmt_btn(
-                tokens,
-                text("User").size(tokens.fs(12.0)),
-                self.scope == Scope::User,
-                ServicesMsg::SetScope(Scope::User),
-            )
-            .width(Length::Fill),
-        ]
-        .spacing(6);
+        let scope_row = segmented_picker_row(
+            tokens,
+            vec![
+                (
+                    "System".to_string(),
+                    self.scope == Scope::System,
+                    ServicesMsg::SetScope(Scope::System),
+                ),
+                (
+                    "User".to_string(),
+                    self.scope == Scope::User,
+                    ServicesMsg::SetScope(Scope::User),
+                ),
+            ],
+            12.0,
+            6.0,
+            true,
+        );
 
-        let filter_row = row![
-            plan_fmt_btn(
-                tokens,
-                text("All").size(tokens.fs(12.0)),
-                self.filter == FilterMode::All,
-                ServicesMsg::SetFilter(FilterMode::All),
-            )
-            .width(Length::Fill),
-            plan_fmt_btn(
-                tokens,
-                text("Active").size(tokens.fs(12.0)),
-                self.filter == FilterMode::Active,
-                ServicesMsg::SetFilter(FilterMode::Active),
-            )
-            .width(Length::Fill),
-            plan_fmt_btn(
-                tokens,
-                text("Failed").size(tokens.fs(12.0)),
-                self.filter == FilterMode::Failed,
-                ServicesMsg::SetFilter(FilterMode::Failed),
-            )
-            .width(Length::Fill),
-        ]
-        .spacing(6);
+        let filter_row = segmented_picker_row(
+            tokens,
+            vec![
+                (
+                    "All".to_string(),
+                    self.filter == FilterMode::All,
+                    ServicesMsg::SetFilter(FilterMode::All),
+                ),
+                (
+                    "Active".to_string(),
+                    self.filter == FilterMode::Active,
+                    ServicesMsg::SetFilter(FilterMode::Active),
+                ),
+                (
+                    "Failed".to_string(),
+                    self.filter == FilterMode::Failed,
+                    ServicesMsg::SetFilter(FilterMode::Failed),
+                ),
+            ],
+            12.0,
+            6.0,
+            true,
+        );
 
         let search = search_bar(
             tokens,

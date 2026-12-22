@@ -49,6 +49,8 @@ lily-iced-spike/**/*.profraw
 
 # Optional: uncomment if you want to keep AI workflow notes out of git
 lily-iced-spike/GEMINI.md
+lily-iced-spike/modules/orbital_deck.rs
+lily-iced-spike/src/modules_gen.rs
 .antigravity/
 .gemini/
 deferred_polish_post_parity_items.md

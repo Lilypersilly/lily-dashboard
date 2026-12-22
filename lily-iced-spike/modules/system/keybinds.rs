@@ -15,7 +15,7 @@ use crate::core::events::CoreEvent;
 use crate::core::module::{ModuleContext, ModuleKind};
 use crate::style::widgets::{
     destructive_btn, fav_item_btn, kbd_pill, line_del_btn, plan_fmt_btn, primary_btn, search_bar,
-    section_header, subnote, sys_card, themed_input,
+    section_header, segmented_picker_row, subnote, sys_card, themed_input,
 };
 use crate::style::StyleTokens;
 
@@ -1173,30 +1173,29 @@ impl KeybindsState {
     }
 
     pub fn view<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, KeybindsMsg> {
-        let cat_bar = row![
-            plan_fmt_btn(
-                tokens,
-                text("Hyprland").size(tokens.fs(11.0)),
-                self.sub_tab == KeybindSubTab::Hyprland,
-                KeybindsMsg::SwitchSubTab(KeybindSubTab::Hyprland),
-            )
-            .width(Length::Fill),
-            plan_fmt_btn(
-                tokens,
-                text("Dashboard").size(tokens.fs(11.0)),
-                self.sub_tab == KeybindSubTab::Dashboard,
-                KeybindsMsg::SwitchSubTab(KeybindSubTab::Dashboard),
-            )
-            .width(Length::Fill),
-            plan_fmt_btn(
-                tokens,
-                text("Vim").size(tokens.fs(11.0)),
-                self.sub_tab == KeybindSubTab::Vim,
-                KeybindsMsg::SwitchSubTab(KeybindSubTab::Vim),
-            )
-            .width(Length::Fill),
-        ]
-        .spacing(6);
+        let cat_bar = segmented_picker_row(
+            tokens,
+            vec![
+                (
+                    "Hyprland".to_string(),
+                    self.sub_tab == KeybindSubTab::Hyprland,
+                    KeybindsMsg::SwitchSubTab(KeybindSubTab::Hyprland),
+                ),
+                (
+                    "Dashboard".to_string(),
+                    self.sub_tab == KeybindSubTab::Dashboard,
+                    KeybindsMsg::SwitchSubTab(KeybindSubTab::Dashboard),
+                ),
+                (
+                    "Vim".to_string(),
+                    self.sub_tab == KeybindSubTab::Vim,
+                    KeybindsMsg::SwitchSubTab(KeybindSubTab::Vim),
+                ),
+            ],
+            11.0,
+            6.0,
+            true,
+        );
 
         let body: Element<'a, KeybindsMsg> = match self.sub_tab {
             KeybindSubTab::Hyprland => self.view_hyprland_tab(tokens),
@@ -1450,30 +1449,29 @@ impl KeybindsState {
                 ]
                 .align_y(Alignment::Center),
                 subnote(tokens, "Quick Tab Jump (while open)"),
-                row![
-                    plan_fmt_btn(
-                        tokens,
-                        text("Off").size(tokens.fs(11.0)),
-                        cur_jump == "off",
-                        KeybindsMsg::SetTabJumpMode("off".to_string()),
-                    )
-                    .width(Length::Fill),
-                    plan_fmt_btn(
-                        tokens,
-                        text("Ctrl + 1..9").size(tokens.fs(11.0)),
-                        cur_jump == "ctrl",
-                        KeybindsMsg::SetTabJumpMode("ctrl".to_string()),
-                    )
-                    .width(Length::Fill),
-                    plan_fmt_btn(
-                        tokens,
-                        text("Alt + 1..9").size(tokens.fs(11.0)),
-                        cur_jump == "alt",
-                        KeybindsMsg::SetTabJumpMode("alt".to_string()),
-                    )
-                    .width(Length::Fill),
-                ]
-                .spacing(6),
+                segmented_picker_row(
+                    tokens,
+                    vec![
+                        (
+                            "Off".to_string(),
+                            cur_jump == "off",
+                            KeybindsMsg::SetTabJumpMode("off".to_string()),
+                        ),
+                        (
+                            "Ctrl + 1..9".to_string(),
+                            cur_jump == "ctrl",
+                            KeybindsMsg::SetTabJumpMode("ctrl".to_string()),
+                        ),
+                        (
+                            "Alt + 1..9".to_string(),
+                            cur_jump == "alt",
+                            KeybindsMsg::SetTabJumpMode("alt".to_string()),
+                        ),
+                    ],
+                    11.0,
+                    6.0,
+                    true,
+                ),
             ]
             .spacing(8),
         ));

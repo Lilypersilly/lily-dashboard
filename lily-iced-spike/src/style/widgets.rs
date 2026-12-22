@@ -8,6 +8,8 @@
 //!
 //! All helpers use monochrome Nerd Font glyphs or plain Unicode/ASCII only (zero color emojis).
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +23,7 @@ use iced::advanced::widget::Operation;
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::touch;
 use iced::widget::{
-    container, row, scrollable, slider, text, text_input, Id as WidgetId, Space,
+    column, container, row, scrollable, slider, text, text_input, Id as WidgetId, Space,
 };
 use iced::window;
 use iced::{
@@ -30,11 +32,15 @@ use iced::{
 };
 
 use crate::core::layout::DockEdge;
-use crate::widgets::{animated_chevron, GlidingEdgeBar, GlidingPillStyle};
+use crate::widgets::{
+    animated_chevron, gliding_hash, gliding_indicator, gliding_target, GlidingEdgeBar,
+    GlidingPillStyle, GLIDING_SEGMENTED_DURATION,
+};
 use super::css::{CssShadow, WidgetState};
 use super::frame::{ActiveIndicator, PerSideBorders, StyledFrame};
 use super::motion::{
-    clamp_alpha, current_popup_opacity, lerp_color, scale_color_alpha, MotionValue,
+    clamp_alpha, current_popup_opacity, lerp_color, scale_color_alpha, with_popup_opacity,
+    MotionValue,
 };
 pub use super::smooth_scroll::{smooth_scrollable, smooth_scrollable_end, SmoothScrollable};
 use super::tokens::ButtonVariant;
@@ -288,14 +294,60 @@ pub fn fav_item_btn<'a, M: Clone + 'a>(
     pinned: bool,
     on_press: M,
 ) -> StyledFrame<'a, M> {
+    fav_item_btn_inner(tokens, content, pinned, on_press, false)
+}
+
+pub fn fav_item_active_indicator_style(
+    tokens: &StyleTokens,
+) -> (GlidingPillStyle, Option<GlidingEdgeBar>) {
+    let state = WidgetState {
+        pinned: true,
+        selected: true,
+        active: true,
+        ..WidgetState::default()
+    };
+    let (idle, _, _) = tokens.secondary_btn_frame_styles(&["fav-item-btn"], state, true);
+    let ind_color = if tokens.button_variant == ButtonVariant::Solid {
+        scale_color_alpha(tokens.on_accent_fg(), 0.85)
+    } else {
+        tokens.accent2(0.95)
+    };
+    (
+        GlidingPillStyle::from_frame_style(&idle),
+        Some(GlidingEdgeBar::left(ind_color)),
+    )
+}
+
+pub fn fav_item_btn_gliding<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    content: impl Into<Element<'a, M>>,
+    selected: bool,
+    on_press: M,
+) -> StyledFrame<'a, M> {
+    fav_item_btn_inner(tokens, content, selected, on_press, true)
+}
+
+fn fav_item_btn_inner<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    content: impl Into<Element<'a, M>>,
+    pinned: bool,
+    on_press: M,
+    gliding_managed: bool,
+) -> StyledFrame<'a, M> {
     let state = WidgetState {
         pinned,
         selected: pinned,
         active: pinned,
         ..WidgetState::default()
     };
-    let (idle, hover, pressed) =
+    let (mut idle, hover, pressed) =
         tokens.secondary_btn_frame_styles(&["fav-item-btn"], state, pinned);
+    if gliding_managed && pinned {
+        idle.background = None;
+        idle.borders = PerSideBorders::default();
+        idle.outer_shadows.clear();
+        idle.inset_shadows.clear();
+    }
     StyledFrame::new(content)
         .on_press(on_press)
         .padding([7, 10])
@@ -483,12 +535,46 @@ pub fn plan_fmt_btn<'a, M: Clone + 'a>(
     active: bool,
     on_press: M,
 ) -> StyledFrame<'a, M> {
+    plan_fmt_btn_inner(tokens, content, active, on_press, false)
+}
+
+pub fn plan_fmt_active_style(tokens: &StyleTokens) -> GlidingPillStyle {
+    let state = WidgetState {
+        active: true,
+        ..WidgetState::default()
+    };
+    let (idle, _, _) = tokens.secondary_btn_frame_styles(&["plan-fmt-btn"], state, true);
+    GlidingPillStyle::from_frame_style(&idle)
+}
+
+pub fn plan_fmt_btn_gliding<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    content: impl Into<Element<'a, M>>,
+    active: bool,
+    on_press: M,
+) -> StyledFrame<'a, M> {
+    plan_fmt_btn_inner(tokens, content, active, on_press, true)
+}
+
+fn plan_fmt_btn_inner<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    content: impl Into<Element<'a, M>>,
+    active: bool,
+    on_press: M,
+    gliding_managed: bool,
+) -> StyledFrame<'a, M> {
     let state = WidgetState {
         active,
         ..WidgetState::default()
     };
-    let (idle, hover, pressed) =
+    let (mut idle, hover, pressed) =
         tokens.secondary_btn_frame_styles(&["plan-fmt-btn"], state, active);
+    if gliding_managed && active {
+        idle.background = None;
+        idle.borders = PerSideBorders::default();
+        idle.outer_shadows.clear();
+        idle.inset_shadows.clear();
+    }
     StyledFrame::new(content)
         .on_press(on_press)
         .padding([6, 11])
@@ -497,6 +583,94 @@ pub fn plan_fmt_btn<'a, M: Clone + 'a>(
         .style(idle)
         .hover_style(hover)
         .pressed_style(pressed)
+}
+
+pub fn segmented_picker_row<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    items: Vec<(String, bool, M)>,
+    font_size: f32,
+    spacing: f32,
+    fill_width: bool,
+) -> Element<'a, M> {
+    let mut sig_hasher = DefaultHasher::new();
+    ("seg_row", items.len(), fill_width).hash(&mut sig_hasher);
+    let mut active_key = None;
+    let mut r = row![].spacing(spacing);
+
+    for (idx, (label, active, msg)) in items.into_iter().enumerate() {
+        label.hash(&mut sig_hasher);
+        if active && active_key.is_none() {
+            active_key = Some(gliding_hash((idx, label.as_str())));
+        }
+        let mut btn = plan_fmt_btn_gliding(
+            tokens,
+            text(label).size(tokens.fs(font_size)),
+            active,
+            msg,
+        );
+        if fill_width {
+            btn = btn.width(Length::Fill);
+        }
+        r = r.push(gliding_target(btn, active));
+    }
+
+    gliding_indicator(r, sig_hasher.finish(), active_key)
+        .pill_style(plan_fmt_active_style(tokens))
+        .duration(GLIDING_SEGMENTED_DURATION)
+        .into()
+}
+
+pub fn segmented_picker_grid<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    items: Vec<(String, bool, M)>,
+    cols: usize,
+    font_size: f32,
+    spacing: f32,
+) -> Element<'a, M> {
+    let cols = cols.max(1);
+    let mut sig_hasher = DefaultHasher::new();
+    ("seg_grid", cols, items.len()).hash(&mut sig_hasher);
+    let mut active_key = None;
+
+    for (idx, (label, active, _)) in items.iter().enumerate() {
+        label.hash(&mut sig_hasher);
+        if *active && active_key.is_none() {
+            active_key = Some(gliding_hash((idx, label.as_str())));
+        }
+    }
+
+    let mut grid = column![].spacing(spacing);
+    let mut iter = items.into_iter();
+    loop {
+        let mut r = row![].spacing(spacing);
+        let mut count = 0usize;
+        for _ in 0..cols {
+            let Some((label, active, msg)) = iter.next() else {
+                break;
+            };
+            let btn = plan_fmt_btn_gliding(
+                tokens,
+                text(label).size(tokens.fs(font_size)),
+                active,
+                msg,
+            )
+            .width(Length::Fill);
+            r = r.push(gliding_target(btn, active));
+            count += 1;
+        }
+        if count == 0 {
+            break;
+        }
+        for _ in count..cols {
+            r = r.push(Space::new().width(Length::Fill));
+        }
+        grid = grid.push(r);
+    }
+
+    gliding_indicator(grid, sig_hasher.finish(), active_key)
+        .pill_style(plan_fmt_active_style(tokens))
+        .duration(GLIDING_SEGMENTED_DURATION)
+        .into()
 }
 
 pub fn style_pack_preview_btn<'a, M: Clone + 'a>(
@@ -1985,6 +2159,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
 pub struct SlideOffset<'a, Message> {
     x: f32,
     y: f32,
+    opacity: f32,
     child_width: Option<f32>,
     content: Element<'a, Message>,
 }
@@ -1994,6 +2169,7 @@ impl<'a, Message: 'a> SlideOffset<'a, Message> {
         Self {
             x,
             y,
+            opacity: 1.0,
             child_width: None,
             content: content.into(),
         }
@@ -2001,6 +2177,11 @@ impl<'a, Message: 'a> SlideOffset<'a, Message> {
 
     pub fn child_width(mut self, width: f32) -> Self {
         self.child_width = Some(width.max(1.0));
+        self
+    }
+
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = clamp_alpha(opacity);
         self
     }
 }
@@ -2127,15 +2308,36 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for SlideOffs
             if child_layout.bounds().intersection(viewport).is_none() {
                 return;
             }
-            self.content.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                renderer_style,
-                child_layout,
-                cursor,
-                viewport,
-            );
+            let op = clamp_alpha(self.opacity);
+            if op <= 0.001 {
+                return;
+            }
+            if op < 0.999 {
+                let child_style = renderer::Style {
+                    text_color: scale_color_alpha(renderer_style.text_color, op),
+                };
+                with_popup_opacity(op, || {
+                    self.content.as_widget().draw(
+                        &tree.children[0],
+                        renderer,
+                        theme,
+                        &child_style,
+                        child_layout,
+                        cursor,
+                        viewport,
+                    );
+                });
+            } else {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    renderer_style,
+                    child_layout,
+                    cursor,
+                    viewport,
+                );
+            }
         }
     }
 

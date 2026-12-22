@@ -11,8 +11,10 @@ use iced::alignment;
 use iced::widget::{column, container, mouse_area, operation, row, stack, text, Id as WidgetId, Space};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,10 +34,14 @@ use crate::core::storage::ModuleStorage;
 use crate::core::{bin_exists, home_dir, lily_config_dir, xdg_data_dir};
 use crate::style::frame::{rgba_image, CachedBgImage, ImageFit};
 use crate::style::widgets::{
-    fav_item_btn, icon_text, plan_close_btn, plan_fmt_btn, popover_card, primary_btn, score_badge,
-    search_bar, section_header, subnote, themed_scrollable,
+    fav_item_active_indicator_style, fav_item_btn, fav_item_btn_gliding, icon_text, plan_close_btn,
+    plan_fmt_btn, popover_card, primary_btn, score_badge, search_bar, section_header, subnote,
+    themed_scrollable,
 };
 use crate::style::StyleTokens;
+use crate::widgets::{
+    gliding_hash, gliding_indicator, gliding_target, GLIDING_LIST_SELECTION_DURATION,
+};
 
 pub const LAUNCHER_INPUT_ID: &str = "launcher-search-input";
 pub const LAUNCHER_LIST_ID: &str = "launcher-results-scroll";
@@ -742,6 +748,31 @@ impl TabModule for LauncherTab {
         };
         let mut item_idx = 0usize;
 
+        let mut sig_hasher = DefaultHasher::new();
+        trimmed.hash(&mut sig_hasher);
+        self.prefix_triggered.hash(&mut sig_hasher);
+        math_eval
+            .as_ref()
+            .map(|(e, a)| (e.as_str(), a.as_str()))
+            .hash(&mut sig_hasher);
+        preloaded.len().hash(&mut sig_hasher);
+        for app in &preloaded {
+            app.name.hash(&mut sig_hasher);
+        }
+        self.search_matches.len().min(16).hash(&mut sig_hasher);
+        for m in self.search_matches.iter().take(16) {
+            m.provider_id.hash(&mut sig_hasher);
+            m.result.action_id.hash(&mut sig_hasher);
+        }
+        if !self.prefix_triggered {
+            ranked_apps.len().min(60).hash(&mut sig_hasher);
+            for (_, app) in ranked_apps.iter().take(60) {
+                app.desktop_id.hash(&mut sig_hasher);
+            }
+        }
+        let list_sig = sig_hasher.finish();
+        let active_key = active_idx.map(|i| gliding_hash(("run_sel", i)));
+
         let mut list = column![].spacing(6).width(Length::Fill);
 
         // Explicit `= math` always leads at the very top
@@ -796,7 +827,7 @@ impl TabModule for LauncherTab {
                 list = list.push(section_header(tokens, "SHELL COMMAND"));
                 let cmd = trimmed.to_string();
                 let is_sel = active_idx == Some(item_idx);
-                let cmd_btn = fav_item_btn(
+                let cmd_btn = fav_item_btn_gliding(
                     tokens,
                     row![
                         icon_text(tokens, "󰆍", 13.0).color(tokens.accent2(0.95)),
@@ -811,7 +842,7 @@ impl TabModule for LauncherTab {
                     LauncherMsg::RunShellCommand(cmd),
                 )
                 .width(Length::Fill);
-                list = list.push(cmd_btn);
+                list = list.push(gliding_target(cmd_btn, is_sel));
             }
         } else if self.prefix_triggered && self.search_matches.is_empty() {
             list = list.push(
@@ -825,9 +856,15 @@ impl TabModule for LauncherTab {
             );
         }
 
+        let (pill_style, edge_bar) = fav_item_active_indicator_style(tokens);
+        let gliding_list = gliding_indicator(list, list_sig, active_key)
+            .pill_style(pill_style)
+            .maybe_edge_bar(edge_bar)
+            .duration(GLIDING_LIST_SELECTION_DURATION);
+
         let base = column![
             search_input,
-            themed_scrollable(tokens, list)
+            themed_scrollable(tokens, gliding_list)
                 .id(results_list_id())
                 .on_scroll(|vp| LauncherMsg::ScrollChanged(
                     vp.absolute_offset().y,
@@ -874,7 +911,7 @@ impl LauncherTab {
         } else {
             "Copy (wl-copy)"
         };
-        let card = fav_item_btn(
+        let card = fav_item_btn_gliding(
             tokens,
             column![
                 row![
@@ -895,10 +932,13 @@ impl LauncherTab {
         )
         .width(Length::Fill);
 
-        column![section_header(tokens, "QUICK MATH"), card]
-            .spacing(6)
-            .width(Length::Fill)
-            .into()
+        column![
+            section_header(tokens, "QUICK MATH"),
+            gliding_target(card, is_selected),
+        ]
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
     }
 
     fn view_search_results<'a>(
@@ -938,7 +978,7 @@ impl LauncherTab {
             } else {
                 m.provider_title.clone()
             };
-            let btn = fav_item_btn(
+            let btn = fav_item_btn_gliding(
                 tokens,
                 row![
                     icon_text(tokens, icon, 15.0).color(tokens.accent2(0.9)),
@@ -951,7 +991,7 @@ impl LauncherTab {
                 LauncherMsg::ExecuteSearchMatch(m.clone()),
             )
             .width(Length::Fill);
-            col = col.push(btn);
+            col = col.push(gliding_target(btn, is_sel));
         }
 
         col.into()
@@ -1000,7 +1040,7 @@ impl LauncherTab {
             }
         };
 
-        let main_btn = fav_item_btn(
+        let main_btn = fav_item_btn_gliding(
             tokens,
             row![
                 icon_el,
@@ -1022,9 +1062,11 @@ impl LauncherTab {
         .padding([6, 8])
         .width(Length::Fill);
 
-        mouse_area(main_btn)
-            .on_right_press(LauncherMsg::OpenActionMenu(app.clone()))
-            .into()
+        gliding_target(
+            mouse_area(main_btn).on_right_press(LauncherMsg::OpenActionMenu(app.clone())),
+            is_selected,
+        )
+        .into()
     }
 
     fn view_action_overlay<'a>(

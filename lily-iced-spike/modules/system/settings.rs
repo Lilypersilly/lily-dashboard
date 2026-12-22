@@ -16,8 +16,8 @@ use crate::core::module::{ModuleContext, ModuleKind};
 use crate::core::sounds;
 use crate::style::widgets::{
     accordion_header_btn, fav_item_btn, line_del_btn, plan_fmt_btn, primary_btn, score_badge,
-    search_bar, section_header, subnote, sys_card, themed_input, themed_scrollable,
-    themed_slider_f64,
+    search_bar, section_header, segmented_picker_grid, segmented_picker_row, subnote, sys_card,
+    themed_input, themed_scrollable, themed_slider_f64,
 };
 use crate::style::StyleTokens;
 use crate::widgets::confirm_pulse;
@@ -2025,30 +2025,17 @@ impl SettingsState {
         let pwr_count = cfg.power.count.clamp(1, 3);
         let mut pwr_col = column![
             subnote(tokens, "Number of Sidebar Power Buttons"),
-            row![
-                plan_fmt_btn(
-                    tokens,
-                    text("1 Button").size(tokens.fs(11.0)),
-                    pwr_count == 1,
-                    SettingsMsg::SetPowerCount(1),
-                )
-                .width(Length::Fill),
-                plan_fmt_btn(
-                    tokens,
-                    text("2 Buttons").size(tokens.fs(11.0)),
-                    pwr_count == 2,
-                    SettingsMsg::SetPowerCount(2),
-                )
-                .width(Length::Fill),
-                plan_fmt_btn(
-                    tokens,
-                    text("3 Buttons").size(tokens.fs(11.0)),
-                    pwr_count == 3,
-                    SettingsMsg::SetPowerCount(3),
-                )
-                .width(Length::Fill),
-            ]
-            .spacing(5),
+            segmented_picker_row(
+                tokens,
+                vec![
+                    ("1 Button".to_string(), pwr_count == 1, SettingsMsg::SetPowerCount(1)),
+                    ("2 Buttons".to_string(), pwr_count == 2, SettingsMsg::SetPowerCount(2)),
+                    ("3 Buttons".to_string(), pwr_count == 3, SettingsMsg::SetPowerCount(3)),
+                ],
+                11.0,
+                5.0,
+                true,
+            ),
         ]
         .spacing(7);
 
@@ -3435,27 +3422,11 @@ fn choice_grid<'a, F>(
 where
     F: Fn(String) -> SettingsMsg + 'a,
 {
-    let cols = cols.max(1);
-    let mut grid = column![].spacing(5);
-    for chunk in options.chunks(cols) {
-        let mut r = row![].spacing(5);
-        for &(val, title) in chunk {
-            r = r.push(
-                plan_fmt_btn(
-                    tokens,
-                    text(title.to_string()).size(tokens.fs(11.0)),
-                    current == val,
-                    on_pick(val.to_string()),
-                )
-                .width(Length::Fill),
-            );
-        }
-        for _ in chunk.len()..cols {
-            r = r.push(Space::new().width(Length::Fill));
-        }
-        grid = grid.push(r);
-    }
-    grid.into()
+    let items = options
+        .iter()
+        .map(|&(val, title)| (title.to_string(), current == val, on_pick(val.to_string())))
+        .collect();
+    segmented_picker_grid(tokens, items, cols, 11.0, 5.0)
 }
 
 fn labeled_slider_row<'a, F>(

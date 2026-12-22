@@ -23,6 +23,14 @@ pub const DEFAULT_FALLBACK_PEAK_RSS_KIB: u64 = 1_536 * 1024;
 pub const MIN_CACHEABLE_PEAK_RSS_KIB: u64 = 16 * 1024;
 pub const INITIAL_BUILD_PROGRESS: f32 = 0.04;
 pub const MAX_COMPILING_PROGRESS: f32 = 0.96;
+pub const DEFAULT_CHECK_PEAK_RSS_KIB: u64 = 768 * 1024;
+pub const DEFAULT_OPTIMIZE_DELTA_RSS_KIB: u64 = 1_792 * 1024;
+pub const DEFAULT_LINK_PEAK_RSS_KIB: u64 = 512 * 1024;
+pub const MIN_CACHEABLE_CHECK_RSS_KIB: u64 = 16 * 1024;
+pub const MIN_CACHEABLE_OPTIMIZE_RSS_KIB: u64 = 32 * 1024;
+pub const MIN_CACHEABLE_LINK_RSS_KIB: u64 = 8 * 1024;
+pub const INITIAL_STEP_PROGRESS: f32 = 0.02;
+pub const MAX_ACTIVE_STEP_PROGRESS: f32 = 0.98;
 const TRUST_ALL_KEY: &str = "__trust_all__";
 const DEP_START: &str = "# --- BEGIN MODULE DEPENDENCIES (managed by lily-dashboard) ---";
 const DEP_END: &str = "# --- END MODULE DEPENDENCIES ---";
@@ -49,7 +57,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "clipboard.rs",
-        "afec6a29ae40a611ad3c485a2ea2c0159d7b52a7f4de6a00aba7af06ee1b43cb",
+        "6643bd490e3a0c8ebd5b150388a6a58e5ecfb30341b6007e0e348975b4ebd35a",
     ),
     (
         "drive.rs",
@@ -61,7 +69,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "launcher.rs",
-        "6808ee1ac44d9941ea63edf6c2dbad9f131554f5e2b14b4760a4e62327dd971a",
+        "9a5e05f9edc962df6f8befd141813e9c01cf689a99a768f22559b0dbda5925b0",
     ),
     (
         "locker.rs",
@@ -69,7 +77,11 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "music.rs",
-        "af3cbacbb1a7f243322ce7caa385c6fa0243202566d851af374c2d0eb3c020d7",
+        "0b58f728b3661590cc65d607af4e5a9c9e5bd6f57578010b33d17d0cb90d27d9",
+    ),
+    (
+        "pacman.rs",
+        "58811ef3ddcc779c8843b59ff2f2a93292752559d66b9508585d53e042b30fe7",
     ),
     (
         "passwords.rs",
@@ -85,11 +97,11 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "services.rs",
-        "76bd838a8124242b87f22ac19a22a80b1daf60e70a026351acc4eb45af4f10d8",
+        "c6add713c761abdd480313df60ba4e21383e0ca49a3d88ae52ab1aabfd218097",
     ),
     (
         "system/mod.rs",
-        "26483ca128ef7218cc1bac88c39099c56408d2b6830bda2f816f0061f5d18da7",
+        "f5eebc929050d0c7126580e3946883e492c248ccaaaadc31af2a57b88e96c901",
     ),
     (
         "tasks.rs",
@@ -97,7 +109,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "timers.rs",
-        "0f844ece106754035183114c36867f36185ae0215585253c14b4261bef2c4bbe",
+        "69db100cc9b245c30139771322b5aaaefff800ef939e0c5962292bb71098fd49",
     ),
     (
         "usb_drives.rs",
@@ -1003,9 +1015,76 @@ pub fn sync_and_build_release_with_pid(
 // RAM-BASED RELOAD PROGRESS TRACKING
 // ==========================================
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-struct ReloadPeakCache {
-    peak_rss_kib: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuildStep {
+    Check = 0,
+    Optimize = 1,
+    Link = 2,
+}
+
+impl BuildStep {
+    pub const ALL: [BuildStep; 3] = [BuildStep::Check, BuildStep::Optimize, BuildStep::Link];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            BuildStep::Check => "Check",
+            BuildStep::Optimize => "Opt",
+            BuildStep::Link => "Link",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildTelemetrySample {
+    pub detected_step: Option<BuildStep>,
+    pub tree_rss_kib: u64,
+    pub target_rustc_rss_kib: u64,
+    pub linker_rss_kib: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReloadStepPeaks {
+    #[serde(default)]
+    pub peak_rss_kib: u64,
+    #[serde(default)]
+    pub check_peak_kib: Option<u64>,
+    #[serde(default)]
+    pub optimize_entry_kib: Option<u64>,
+    #[serde(default)]
+    pub optimize_peak_kib: Option<u64>,
+    #[serde(default)]
+    pub link_peak_kib: Option<u64>,
+}
+
+impl ReloadStepPeaks {
+    pub fn sanitized(self) -> Self {
+        Self {
+            peak_rss_kib: if self.peak_rss_kib >= MIN_CACHEABLE_PEAK_RSS_KIB {
+                self.peak_rss_kib
+            } else {
+                0
+            },
+            check_peak_kib: self
+                .check_peak_kib
+                .filter(|&k| k >= MIN_CACHEABLE_CHECK_RSS_KIB),
+            optimize_entry_kib: self
+                .optimize_entry_kib
+                .filter(|&k| k >= MIN_CACHEABLE_CHECK_RSS_KIB),
+            optimize_peak_kib: self
+                .optimize_peak_kib
+                .filter(|&k| k >= MIN_CACHEABLE_OPTIMIZE_RSS_KIB),
+            link_peak_kib: self
+                .link_peak_kib
+                .filter(|&k| k >= MIN_CACHEABLE_LINK_RSS_KIB),
+        }
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.peak_rss_kib >= MIN_CACHEABLE_PEAK_RSS_KIB
+            || self.check_peak_kib.is_some()
+            || self.optimize_peak_kib.is_some()
+            || self.link_peak_kib.is_some()
+    }
 }
 
 pub fn reload_peak_cache_path() -> PathBuf {
@@ -1014,22 +1093,45 @@ pub fn reload_peak_cache_path() -> PathBuf {
         .join("iced_reload_peak_rss.json")
 }
 
+pub fn load_cached_step_peaks_from(path: &Path) -> ReloadStepPeaks {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return ReloadStepPeaks::default();
+    };
+    serde_json::from_str::<ReloadStepPeaks>(&raw)
+        .map(ReloadStepPeaks::sanitized)
+        .unwrap_or_default()
+}
+
+pub fn save_cached_step_peaks_to(path: &Path, peaks: &ReloadStepPeaks) -> Result<(), String> {
+    let clean = peaks.clone().sanitized();
+    if !clean.has_any() {
+        return Ok(());
+    }
+    let payload = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+    write_atomic(path, payload.as_bytes(), false);
+    Ok(())
+}
+
+pub fn load_cached_step_peaks() -> ReloadStepPeaks {
+    load_cached_step_peaks_from(&reload_peak_cache_path())
+}
+
+pub fn save_cached_step_peaks(peaks: &ReloadStepPeaks) {
+    let _ = save_cached_step_peaks_to(&reload_peak_cache_path(), peaks);
+}
+
 pub fn load_cached_peak_rss_kib_from(path: &Path) -> Option<u64> {
-    let raw = fs::read_to_string(path).ok()?;
-    let parsed: ReloadPeakCache = serde_json::from_str(&raw).ok()?;
-    (parsed.peak_rss_kib >= MIN_CACHEABLE_PEAK_RSS_KIB).then_some(parsed.peak_rss_kib)
+    let peaks = load_cached_step_peaks_from(path);
+    (peaks.peak_rss_kib >= MIN_CACHEABLE_PEAK_RSS_KIB).then_some(peaks.peak_rss_kib)
 }
 
 pub fn save_cached_peak_rss_kib_to(path: &Path, peak_kib: u64) -> Result<(), String> {
     if peak_kib < MIN_CACHEABLE_PEAK_RSS_KIB {
         return Ok(());
     }
-    let payload = serde_json::to_string_pretty(&ReloadPeakCache {
-        peak_rss_kib: peak_kib,
-    })
-    .map_err(|e| e.to_string())?;
-    write_atomic(path, payload.as_bytes(), false);
-    Ok(())
+    let mut peaks = load_cached_step_peaks_from(path);
+    peaks.peak_rss_kib = peak_kib;
+    save_cached_step_peaks_to(path, &peaks)
 }
 
 pub fn load_cached_peak_rss_kib() -> Option<u64> {
@@ -1060,6 +1162,18 @@ pub fn parse_proc_status_ppid(status_text: &str) -> Option<u32> {
     None
 }
 
+pub fn parse_proc_status_name(status_text: &str) -> Option<String> {
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("Name:") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn parse_proc_statm_rss_kib(statm_text: &str, page_size_bytes: u64) -> Option<u64> {
     let resident_pages = statm_text.split_whitespace().nth(1)?.parse::<u64>().ok()?;
     Some(resident_pages.saturating_mul(page_size_bytes) / 1024)
@@ -1072,19 +1186,148 @@ pub fn parse_proc_children_list(children_text: &str) -> Vec<u32> {
         .collect()
 }
 
-fn read_pid_rss_kib(proc_root: &Path, pid: u32) -> u64 {
+pub fn parse_proc_cmdline(raw: &[u8]) -> Vec<String> {
+    raw.split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect()
+}
+
+fn cmdline_basename(cmdline: &[String]) -> Option<&str> {
+    cmdline
+        .first()
+        .and_then(|s| Path::new(s).file_name().and_then(|f| f.to_str()))
+}
+
+fn is_rustc_process(comm: &str, cmdline: &[String]) -> bool {
+    let comm_t = comm.trim();
+    if comm_t == "rustc" {
+        return true;
+    }
+    cmdline_basename(cmdline).is_some_and(|b| b == "rustc" || b.ends_with("rustc"))
+}
+
+pub fn is_target_crate_rustc(comm: &str, cmdline: &[String]) -> bool {
+    if !is_rustc_process(comm, cmdline) {
+        return false;
+    }
+    cmdline
+        .windows(2)
+        .any(|w| w[0] == "--crate-name" && (w[1] == "lily_iced_spike" || w[1] == "lily-iced-spike"))
+}
+
+pub fn is_codegen_or_lto_thread(task_comm: &str) -> bool {
+    let t = task_comm.trim();
+    t == "coordinator"
+        || t.starts_with("opt ")
+        || t.starts_with("lto ")
+        || t.starts_with("codegen")
+        || t.starts_with("llvm")
+}
+
+fn name_matches_linker(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    if matches!(
+        low.as_str(),
+        "cc" | "gcc"
+            | "clang"
+            | "clang++"
+            | "g++"
+            | "c++"
+            | "collect2"
+            | "ld"
+            | "ld.bfd"
+            | "ld.gold"
+            | "ld.lld"
+            | "lld"
+            | "rust-lld"
+            | "mold"
+            | "strip"
+            | "llvm-strip"
+            | "objcopy"
+            | "llvm-objcopy"
+    ) {
+        return true;
+    }
+    low.starts_with("ld.")
+        || low.ends_with("-gcc")
+        || low.ends_with("-clang")
+        || low.ends_with("-ld")
+        || low.contains("linux-gn")
+        || low.contains("linux-musl")
+}
+
+pub fn is_linker_or_finalize_process(comm: &str, cmdline: &[String]) -> bool {
+    if name_matches_linker(comm) {
+        return true;
+    }
+    cmdline_basename(cmdline).is_some_and(name_matches_linker)
+}
+
+#[derive(Debug, Default)]
+struct ProcNode {
+    rss_kib: u64,
+    comm: String,
+    cmdline: Vec<String>,
+    task_comms: Vec<String>,
+    children: Vec<u32>,
+}
+
+fn read_pid_node(proc_root: &Path, pid: u32, status_cache: Option<&str>) -> ProcNode {
     let pid_dir = proc_root.join(pid.to_string());
-    if let Ok(status) = fs::read_to_string(pid_dir.join("status")) {
-        if let Some(rss) = parse_proc_status_vm_rss_kib(&status) {
-            return rss;
+    let owned_status;
+    let status_ref = if let Some(s) = status_cache {
+        Some(s)
+    } else {
+        owned_status = fs::read_to_string(pid_dir.join("status")).ok();
+        owned_status.as_deref()
+    };
+
+    let mut rss_kib = status_ref
+        .and_then(parse_proc_status_vm_rss_kib)
+        .unwrap_or(0);
+    if rss_kib == 0 {
+        if let Ok(statm) = fs::read_to_string(pid_dir.join("statm")) {
+            if let Some(rss) = parse_proc_statm_rss_kib(&statm, 4096) {
+                rss_kib = rss;
+            }
         }
     }
-    if let Ok(statm) = fs::read_to_string(pid_dir.join("statm")) {
-        if let Some(rss) = parse_proc_statm_rss_kib(&statm, 4096) {
-            return rss;
+
+    let comm = fs::read_to_string(pid_dir.join("comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| status_ref.and_then(parse_proc_status_name))
+        .unwrap_or_default();
+
+    let cmdline = fs::read(pid_dir.join("cmdline"))
+        .ok()
+        .map(|b| parse_proc_cmdline(&b))
+        .unwrap_or_default();
+
+    let mut task_comms = Vec::new();
+    if let Ok(entries) = fs::read_dir(pid_dir.join("task")) {
+        for entry in entries.flatten() {
+            if let Ok(tc) = fs::read_to_string(entry.path().join("comm")) {
+                let trimmed = tc.trim();
+                if !trimmed.is_empty() {
+                    task_comms.push(trimmed.to_string());
+                }
+            }
         }
     }
-    0
+
+    ProcNode {
+        rss_kib,
+        comm,
+        cmdline,
+        task_comms,
+        children: Vec::new(),
+    }
 }
 
 fn read_task_children(proc_root: &Path, pid: u32) -> Option<Vec<u32>> {
@@ -1104,88 +1347,190 @@ fn read_task_children(proc_root: &Path, pid: u32) -> Option<Vec<u32>> {
     found_children_file.then_some(kids)
 }
 
-/// Sums resident memory (KiB) across `root_pid` and all descendant processes under `proc_root`.
+/// Collects descendant process-tree RSS and build-phase telemetry under `proc_root`.
 /// Uses `/proc/<pid>/task/*/children` when present, falling back to a single `/proc/<pid>/status`
 /// PPID scan + BFS on kernels built without `CONFIG_PROC_CHILDREN`.
-pub fn collect_process_tree_rss_kib_in(proc_root: &Path, root_pid: u32) -> u64 {
+pub fn collect_build_telemetry_in(proc_root: &Path, root_pid: u32) -> BuildTelemetrySample {
     if root_pid == 0 || !proc_root.join(root_pid.to_string()).is_dir() {
-        return 0;
+        return BuildTelemetrySample::default();
     }
 
+    let mut nodes: HashMap<u32, ProcNode> = HashMap::new();
+    let mut order: Vec<u32> = Vec::new();
+
     if let Some(root_kids) = read_task_children(proc_root, root_pid) {
-        let mut total_kib = 0u64;
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
         visited.insert(root_pid);
-        total_kib = total_kib.saturating_add(read_pid_rss_kib(proc_root, root_pid));
+        let mut root_node = read_pid_node(proc_root, root_pid, None);
         for kid in root_kids {
+            root_node.children.push(kid);
             if visited.insert(kid) {
                 queue.push_back(kid);
             }
         }
+        nodes.insert(root_pid, root_node);
+        order.push(root_pid);
+
         while let Some(pid) = queue.pop_front() {
             if !proc_root.join(pid.to_string()).is_dir() {
                 continue;
             }
-            total_kib = total_kib.saturating_add(read_pid_rss_kib(proc_root, pid));
+            let mut node = read_pid_node(proc_root, pid, None);
             if let Some(kids) = read_task_children(proc_root, pid) {
                 for kid in kids {
+                    node.children.push(kid);
                     if visited.insert(kid) {
                         queue.push_back(kid);
                     }
                 }
             }
+            nodes.insert(pid, node);
+            order.push(pid);
         }
-        return total_kib;
-    }
-
-    let Ok(entries) = fs::read_dir(proc_root) else {
-        return 0;
-    };
-    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut rss_map: HashMap<u32, u64> = HashMap::new();
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
+    } else {
+        let Ok(entries) = fs::read_dir(proc_root) else {
+            return BuildTelemetrySample::default();
         };
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        let pid_dir = entry.path();
-        if let Ok(status) = fs::read_to_string(pid_dir.join("status")) {
-            if let Some(ppid) = parse_proc_status_ppid(&status) {
-                children_map.entry(ppid).or_default().push(pid);
+        let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut status_map: HashMap<u32, String> = HashMap::new();
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            if let Ok(status) = fs::read_to_string(entry.path().join("status")) {
+                if let Some(ppid) = parse_proc_status_ppid(&status) {
+                    children_map.entry(ppid).or_default().push(pid);
+                }
+                status_map.insert(pid, status);
             }
-            if let Some(rss) = parse_proc_status_vm_rss_kib(&status) {
-                rss_map.insert(pid, rss);
+        }
+
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(root_pid);
+        queue.push_back(root_pid);
+        while let Some(pid) = queue.pop_front() {
+            if !proc_root.join(pid.to_string()).is_dir() {
                 continue;
             }
-        }
-        if let Ok(statm) = fs::read_to_string(pid_dir.join("statm")) {
-            if let Some(rss) = parse_proc_statm_rss_kib(&statm, 4096) {
-                rss_map.insert(pid, rss);
+            let mut node = read_pid_node(proc_root, pid, status_map.get(&pid).map(String::as_str));
+            if let Some(kids) = children_map.get(&pid) {
+                for &kid in kids {
+                    node.children.push(kid);
+                    if visited.insert(kid) {
+                        queue.push_back(kid);
+                    }
+                }
             }
+            nodes.insert(pid, node);
+            order.push(pid);
         }
     }
 
-    let mut total_kib = 0u64;
+    let mut tree_rss_kib = 0u64;
+    for &pid in &order {
+        if let Some(node) = nodes.get(&pid) {
+            tree_rss_kib = tree_rss_kib.saturating_add(node.rss_kib);
+        }
+    }
+
+    let mut target_rustc_pid = order.iter().copied().find(|pid| {
+        nodes
+            .get(pid)
+            .is_some_and(|n| is_target_crate_rustc(&n.comm, &n.cmdline))
+    });
+
+    if target_rustc_pid.is_none() {
+        let any_has_crate_name = order.iter().any(|pid| {
+            nodes.get(pid).is_some_and(|n| {
+                is_rustc_process(&n.comm, &n.cmdline)
+                    && n.cmdline.iter().any(|arg| arg == "--crate-name")
+            })
+        });
+        if !any_has_crate_name {
+            target_rustc_pid = order.iter().copied().find(|pid| {
+                nodes.get(pid).is_some_and(|n| {
+                    is_rustc_process(&n.comm, &n.cmdline)
+                        && n.task_comms.iter().any(|tc| tc.trim().starts_with("lto "))
+                })
+            });
+        }
+    }
+
+    let Some(rpid) = target_rustc_pid else {
+        return BuildTelemetrySample {
+            detected_step: Some(BuildStep::Check),
+            tree_rss_kib,
+            target_rustc_rss_kib: 0,
+            linker_rss_kib: 0,
+        };
+    };
+
+    let target_rustc_rss_kib = nodes.get(&rpid).map(|n| n.rss_kib).unwrap_or(0);
+    let mut desc_rss_kib = 0u64;
+    let mut has_linker_descendant = false;
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
-    visited.insert(root_pid);
-    queue.push_back(root_pid);
-    while let Some(pid) = queue.pop_front() {
-        if let Some(&rss) = rss_map.get(&pid) {
-            total_kib = total_kib.saturating_add(rss);
+    visited.insert(rpid);
+    if let Some(rnode) = nodes.get(&rpid) {
+        for &kid in &rnode.children {
+            if visited.insert(kid) {
+                queue.push_back(kid);
+            }
         }
-        if let Some(kids) = children_map.get(&pid) {
-            for &kid in kids {
+    }
+    while let Some(pid) = queue.pop_front() {
+        if let Some(node) = nodes.get(&pid) {
+            desc_rss_kib = desc_rss_kib.saturating_add(node.rss_kib);
+            if is_linker_or_finalize_process(&node.comm, &node.cmdline) {
+                has_linker_descendant = true;
+            }
+            for &kid in &node.children {
                 if visited.insert(kid) {
                     queue.push_back(kid);
                 }
             }
         }
     }
-    total_kib
+
+    if has_linker_descendant {
+        BuildTelemetrySample {
+            detected_step: Some(BuildStep::Link),
+            tree_rss_kib,
+            target_rustc_rss_kib,
+            linker_rss_kib: desc_rss_kib,
+        }
+    } else if nodes
+        .get(&rpid)
+        .is_some_and(|n| n.task_comms.iter().any(|tc| is_codegen_or_lto_thread(tc)))
+    {
+        BuildTelemetrySample {
+            detected_step: Some(BuildStep::Optimize),
+            tree_rss_kib,
+            target_rustc_rss_kib,
+            linker_rss_kib: 0,
+        }
+    } else {
+        BuildTelemetrySample {
+            detected_step: Some(BuildStep::Check),
+            tree_rss_kib,
+            target_rustc_rss_kib,
+            linker_rss_kib: 0,
+        }
+    }
+}
+
+pub fn collect_build_telemetry(root_pid: u32) -> BuildTelemetrySample {
+    collect_build_telemetry_in(Path::new("/proc"), root_pid)
+}
+
+/// Sums resident memory (KiB) across `root_pid` and all descendant processes under `proc_root`.
+pub fn collect_process_tree_rss_kib_in(proc_root: &Path, root_pid: u32) -> u64 {
+    collect_build_telemetry_in(proc_root, root_pid).tree_rss_kib
 }
 
 pub fn collect_process_tree_rss_kib(root_pid: u32) -> u64 {
@@ -1194,65 +1539,210 @@ pub fn collect_process_tree_rss_kib(root_pid: u32) -> u64 {
 
 #[derive(Debug, Clone)]
 pub struct ReloadProgressTracker {
-    pub cached_peak_kib: Option<u64>,
-    pub current_rss_kib: u64,
-    pub observed_peak_kib: u64,
-    pub progress: f32,
+    pub cached_peaks: ReloadStepPeaks,
+    pub step: BuildStep,
+    pub step_progress: f32,
+    pub step_started_at: f32,
+    pub check_observed_peak_kib: u64,
+    pub optimize_entry_kib: Option<u64>,
+    pub optimize_observed_peak_kib: u64,
+    pub link_observed_peak_kib: u64,
+    pub observed_tree_peak_kib: u64,
     pub finished: bool,
     pub failed: bool,
 }
 
 impl Default for ReloadProgressTracker {
     fn default() -> Self {
-        Self::new(None)
+        Self::new(ReloadStepPeaks::default())
     }
 }
 
 impl ReloadProgressTracker {
-    pub fn new(cached_peak_kib: Option<u64>) -> Self {
+    pub fn new(cached_peaks: ReloadStepPeaks) -> Self {
         Self {
-            cached_peak_kib: cached_peak_kib.filter(|&k| k >= MIN_CACHEABLE_PEAK_RSS_KIB),
-            current_rss_kib: 0,
-            observed_peak_kib: 0,
-            progress: INITIAL_BUILD_PROGRESS,
+            cached_peaks: cached_peaks.sanitized(),
+            step: BuildStep::Check,
+            step_progress: INITIAL_STEP_PROGRESS,
+            step_started_at: 0.0,
+            check_observed_peak_kib: 0,
+            optimize_entry_kib: None,
+            optimize_observed_peak_kib: 0,
+            link_observed_peak_kib: 0,
+            observed_tree_peak_kib: 0,
             finished: false,
             failed: false,
         }
     }
 
-    /// Updates RSS telemetry and computes a strictly monotonic, clamped `[0.04..=0.96]`
-    /// progress fraction while compiling.
-    pub fn sample(&mut self, rss_kib: u64, elapsed_secs: f32) -> f32 {
+    /// Updates 3-step build telemetry and computes a strictly monotonic, per-step
+    /// progress fraction clamped to `[INITIAL_STEP_PROGRESS..=MAX_ACTIVE_STEP_PROGRESS]`.
+    pub fn sample(&mut self, telemetry: &BuildTelemetrySample, elapsed_secs: f32) -> f32 {
         if self.finished || self.failed {
-            return self.progress;
+            return self.step_progress;
         }
-        self.current_rss_kib = rss_kib;
-        self.observed_peak_kib = self.observed_peak_kib.max(rss_kib);
         let t = elapsed_secs.max(0.0);
-        let span = MAX_COMPILING_PROGRESS - INITIAL_BUILD_PROGRESS;
+        self.observed_tree_peak_kib = self.observed_tree_peak_kib.max(telemetry.tree_rss_kib);
 
-        let raw = if let Some(peak) = self.cached_peak_kib {
-            let rss_ratio = (self.observed_peak_kib as f64 / peak as f64).clamp(0.0, 1.0) as f32;
-            let time_creep = (1.0 - (-t / 45.0).exp()) * 0.05;
-            INITIAL_BUILD_PROGRESS + (rss_ratio * 0.95 + time_creep).min(1.0) * span
-        } else {
-            let rss_curve =
-                1.0 - (-(self.observed_peak_kib as f32 / DEFAULT_FALLBACK_PEAK_RSS_KIB as f32) * 1.65).exp();
-            let time_curve = 1.0 - (-t / 35.0).exp();
-            INITIAL_BUILD_PROGRESS + (rss_curve * 0.80 + time_curve * 0.20) * span
+        if let Some(next) = telemetry.detected_step {
+            if next > self.step {
+                self.step = next;
+                self.step_progress = INITIAL_STEP_PROGRESS;
+                self.step_started_at = t;
+                if next == BuildStep::Optimize {
+                    let entry = if telemetry.target_rustc_rss_kib > 0 {
+                        telemetry.target_rustc_rss_kib
+                    } else {
+                        telemetry.tree_rss_kib
+                    };
+                    self.optimize_entry_kib = Some(entry);
+                    self.optimize_observed_peak_kib = self.optimize_observed_peak_kib.max(entry);
+                }
+            }
+        }
+
+        let step_elapsed = (t - self.step_started_at).max(0.0);
+        let span = MAX_ACTIVE_STEP_PROGRESS - INITIAL_STEP_PROGRESS;
+
+        let raw = match self.step {
+            BuildStep::Check => {
+                self.check_observed_peak_kib =
+                    self.check_observed_peak_kib.max(telemetry.tree_rss_kib);
+                if let Some(peak) = self.cached_peaks.check_peak_kib {
+                    let rss_ratio =
+                        (self.check_observed_peak_kib as f64 / peak as f64).clamp(0.0, 1.0) as f32;
+                    let time_creep = (1.0 - (-step_elapsed / 30.0).exp()) * 0.04;
+                    INITIAL_STEP_PROGRESS + (rss_ratio * 0.96 + time_creep).min(1.0) * span
+                } else {
+                    let rss_curve = 1.0
+                        - (-(self.check_observed_peak_kib as f32
+                            / DEFAULT_CHECK_PEAK_RSS_KIB as f32)
+                            * 1.65)
+                            .exp();
+                    let time_curve = 1.0 - (-step_elapsed / 25.0).exp();
+                    INITIAL_STEP_PROGRESS + (rss_curve * 0.85 + time_curve * 0.15) * span
+                }
+            }
+            BuildStep::Optimize => {
+                let opt_rss = if telemetry.target_rustc_rss_kib > 0 {
+                    telemetry.target_rustc_rss_kib
+                } else {
+                    telemetry.tree_rss_kib
+                };
+                let entry = *self.optimize_entry_kib.get_or_insert(opt_rss);
+                self.optimize_observed_peak_kib = self.optimize_observed_peak_kib.max(opt_rss);
+                let observed_delta = self.optimize_observed_peak_kib.saturating_sub(entry);
+
+                if let Some(cached_peak) = self.cached_peaks.optimize_peak_kib {
+                    let cached_entry = self
+                        .cached_peaks
+                        .optimize_entry_kib
+                        .or(self.cached_peaks.check_peak_kib)
+                        .unwrap_or(0);
+                    let expected_delta = cached_peak.saturating_sub(cached_entry);
+                    let rss_ratio = if expected_delta >= 32 * 1024 {
+                        (observed_delta as f64 / expected_delta as f64).clamp(0.0, 1.0) as f32
+                    } else {
+                        (self.optimize_observed_peak_kib as f64 / cached_peak as f64)
+                            .clamp(0.0, 1.0) as f32
+                    };
+                    let time_creep = (1.0 - (-step_elapsed / 45.0).exp()) * 0.04;
+                    INITIAL_STEP_PROGRESS + (rss_ratio * 0.96 + time_creep).min(1.0) * span
+                } else {
+                    let legacy_delta = self.cached_peaks.peak_rss_kib.saturating_sub(entry);
+                    let fallback_delta = if legacy_delta >= 64 * 1024 {
+                        legacy_delta
+                    } else {
+                        DEFAULT_OPTIMIZE_DELTA_RSS_KIB
+                    };
+                    let rss_curve = 1.0
+                        - (-(observed_delta as f32 / fallback_delta as f32) * 1.65).exp();
+                    let time_curve = 1.0 - (-step_elapsed / 40.0).exp();
+                    INITIAL_STEP_PROGRESS + (rss_curve * 0.85 + time_curve * 0.15) * span
+                }
+            }
+            BuildStep::Link => {
+                self.link_observed_peak_kib =
+                    self.link_observed_peak_kib.max(telemetry.linker_rss_kib);
+                if let Some(peak) = self.cached_peaks.link_peak_kib {
+                    let rss_ratio =
+                        (self.link_observed_peak_kib as f64 / peak as f64).clamp(0.0, 1.0) as f32;
+                    let time_creep = (1.0 - (-step_elapsed / 15.0).exp()) * 0.04;
+                    INITIAL_STEP_PROGRESS + (rss_ratio * 0.96 + time_creep).min(1.0) * span
+                } else {
+                    let rss_curve = 1.0
+                        - (-(self.link_observed_peak_kib as f32
+                            / DEFAULT_LINK_PEAK_RSS_KIB as f32)
+                            * 1.65)
+                            .exp();
+                    let time_curve = 1.0 - (-step_elapsed / 12.0).exp();
+                    INITIAL_STEP_PROGRESS + (rss_curve * 0.85 + time_curve * 0.15) * span
+                }
+            }
         };
 
-        self.progress = self
-            .progress
-            .max(raw.clamp(INITIAL_BUILD_PROGRESS, MAX_COMPILING_PROGRESS))
-            .min(MAX_COMPILING_PROGRESS);
-        self.progress
+        self.step_progress = self
+            .step_progress
+            .max(raw.clamp(INITIAL_STEP_PROGRESS, MAX_ACTIVE_STEP_PROGRESS))
+            .min(MAX_ACTIVE_STEP_PROGRESS);
+        self.step_progress
     }
 
-    pub fn mark_finished(&mut self) -> Option<u64> {
+    pub fn total_progress(&self) -> f32 {
+        if self.finished {
+            1.0
+        } else {
+            (((self.step as u8 as f32) + self.step_progress.clamp(0.0, 1.0)) / 3.0).clamp(0.0, 0.99)
+        }
+    }
+
+    pub fn segment_progress(&self, step: BuildStep) -> f32 {
+        if self.finished || step < self.step {
+            1.0
+        } else if step == self.step {
+            self.step_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn mark_finished(&mut self) -> ReloadStepPeaks {
         self.finished = true;
-        self.progress = 1.0;
-        (self.observed_peak_kib >= MIN_CACHEABLE_PEAK_RSS_KIB).then_some(self.observed_peak_kib)
+        self.step = BuildStep::Link;
+        self.step_progress = 1.0;
+
+        let mut merged = self.cached_peaks.clone();
+        if self.check_observed_peak_kib >= MIN_CACHEABLE_CHECK_RSS_KIB {
+            merged.check_peak_kib = Some(self.check_observed_peak_kib);
+        }
+        if self.optimize_observed_peak_kib >= MIN_CACHEABLE_OPTIMIZE_RSS_KIB {
+            merged.optimize_peak_kib = Some(self.optimize_observed_peak_kib);
+            if let Some(entry) = self
+                .optimize_entry_kib
+                .filter(|&k| k >= MIN_CACHEABLE_CHECK_RSS_KIB)
+            {
+                merged.optimize_entry_kib = Some(entry);
+            }
+        }
+        if self.link_observed_peak_kib >= MIN_CACHEABLE_LINK_RSS_KIB {
+            merged.link_peak_kib = Some(self.link_observed_peak_kib);
+        }
+
+        let overall = [
+            merged.peak_rss_kib,
+            self.observed_tree_peak_kib,
+            self.check_observed_peak_kib,
+            self.optimize_observed_peak_kib,
+            self.link_observed_peak_kib,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        merged.peak_rss_kib = overall;
+
+        let clean = merged.sanitized();
+        self.cached_peaks = clean.clone();
+        clean
     }
 
     pub fn mark_failed(&mut self) {
@@ -1266,13 +1756,9 @@ impl ReloadProgressTracker {
         if self.finished {
             return "Done 100%".to_string();
         }
-        let pct = (self.progress * 100.0).round().clamp(0.0, 99.0) as u32;
-        if self.current_rss_kib >= 1024 {
-            let mib = self.current_rss_kib / 1024;
-            format!("{}% • {}M", pct, mib)
-        } else {
-            format!("Building {}%", pct)
-        }
+        let step_pct = (self.step_progress * 100.0).round().clamp(0.0, 99.0) as u32;
+        let total_pct = (self.total_progress() * 100.0).round().clamp(0.0, 99.0) as u32;
+        format!("{} {}% • {}%", self.step.short_label(), step_pct, total_pct)
     }
 }
 
@@ -1322,7 +1808,7 @@ mod tests {
         let trust_file = temp_dir("official_trust").join("trusted_modules.json");
         let res = scan_modules_with_trust_path(repo, &trust_file);
 
-        for expected_id in [
+        let expected_ids = [
             "calendar",
             "clipboard",
             "drive",
@@ -1330,6 +1816,7 @@ mod tests {
             "run",
             "locker",
             "music",
+            "pacman",
             "passwords",
             "plans",
             "scicalc",
@@ -1338,7 +1825,8 @@ mod tests {
             "tasks",
             "timers",
             "usb",
-        ] {
+        ];
+        for expected_id in expected_ids {
             let found = res
                 .modules
                 .iter()
@@ -1391,6 +1879,9 @@ mod tests {
             );
         }
 
+        let pacman = res.modules.iter().find(|m| m.id == "pacman").unwrap();
+        assert_eq!(pacman.lifecycle, "stateful");
+
         let passwords = res.modules.iter().find(|m| m.id == "passwords").unwrap();
         assert_eq!(passwords.lifecycle, "stateless");
         assert!(passwords.has_init);
@@ -1409,7 +1900,16 @@ mod tests {
         assert_eq!(system.lifecycle, "stateful");
         assert!(system.has_init);
 
-        assert!(res.untrusted.is_empty());
+        assert!(
+            !res.untrusted
+                .iter()
+                .any(|u| expected_ids.contains(&u.id.as_str())),
+            "official modules must never be marked untrusted: {:?}",
+            res.untrusted
+                .iter()
+                .map(|u| (&u.id, &u.file_name))
+                .collect::<Vec<_>>()
+        );
 
         let _ = fs::remove_dir_all(trust_file.parent().unwrap());
     }
@@ -1745,27 +2245,383 @@ mod tests {
         let _ = fs::remove_dir_all(&proc_kids);
     }
 
+    fn write_fake_proc(
+        proc_root: &Path,
+        pid: u32,
+        ppid: u32,
+        comm: &str,
+        rss_kib: u64,
+        cmdline: &[&str],
+        task_comms: &[&str],
+        children: &[u32],
+    ) {
+        let d = proc_root.join(pid.to_string());
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("comm"), format!("{}\n", comm)).unwrap();
+        fs::write(
+            d.join("status"),
+            format!("Name:\t{}\nPPid:\t{}\nVmRSS:\t{} kB\n", comm, ppid, rss_kib),
+        )
+        .unwrap();
+        let raw_cmd = cmdline.join("\0");
+        fs::write(d.join("cmdline"), format!("{}\0", raw_cmd)).unwrap();
+
+        let kids_str = children
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let t_comms = if task_comms.is_empty() {
+            vec![comm]
+        } else {
+            task_comms.to_vec()
+        };
+        for (idx, tc) in t_comms.iter().enumerate() {
+            let td = d.join("task").join((pid + idx as u32 * 1000).to_string());
+            fs::create_dir_all(&td).unwrap();
+            fs::write(td.join("comm"), format!("{}\n", tc)).unwrap();
+            if idx == 0 {
+                fs::write(td.join("children"), &kids_str).unwrap();
+            } else {
+                fs::write(td.join("children"), "").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn build_telemetry_detects_check_optimize_and_link_phases() {
+        // 1. Dependency rustc + build_script_build spawning cc/ld must remain in Check
+        let proc_dep = temp_dir("tel_dep");
+        write_fake_proc(
+            &proc_dep,
+            100,
+            1,
+            "cargo",
+            40_000,
+            &["cargo", "build", "--release"],
+            &["cargo"],
+            &[101, 102],
+        );
+        write_fake_proc(
+            &proc_dep,
+            101,
+            100,
+            "rustc",
+            120_000,
+            &["rustc", "--crate-name", "serde"],
+            &["ctrl-c", "rustc", "opt cgu.0"],
+            &[],
+        );
+        write_fake_proc(
+            &proc_dep,
+            102,
+            100,
+            "build_script_bu",
+            10_000,
+            &["/tmp/build_script_build"],
+            &[],
+            &[103],
+        );
+        write_fake_proc(
+            &proc_dep,
+            103,
+            102,
+            "cc",
+            30_000,
+            &["cc", "-o", "probe"],
+            &[],
+            &[],
+        );
+        let s_dep = collect_build_telemetry_in(&proc_dep, 100);
+        assert_eq!(s_dep.detected_step, Some(BuildStep::Check));
+        assert_eq!(s_dep.tree_rss_kib, 200_000);
+        assert_eq!(s_dep.target_rustc_rss_kib, 0);
+        assert_eq!(s_dep.linker_rss_kib, 0);
+        let _ = fs::remove_dir_all(&proc_dep);
+
+        // 2. Target rustc with frontend threads -> Check
+        let proc_chk = temp_dir("tel_check");
+        write_fake_proc(
+            &proc_chk,
+            200,
+            1,
+            "cargo",
+            35_000,
+            &["cargo", "build", "--release"],
+            &["cargo"],
+            &[201],
+        );
+        write_fake_proc(
+            &proc_chk,
+            201,
+            200,
+            "rustc",
+            310_000,
+            &["/usr/bin/rustc", "--crate-name", "lily_iced_spike"],
+            &["ctrl-c", "rustc", "rustc"],
+            &[],
+        );
+        let s_chk = collect_build_telemetry_in(&proc_chk, 200);
+        assert_eq!(s_chk.detected_step, Some(BuildStep::Check));
+        assert_eq!(s_chk.tree_rss_kib, 345_000);
+        assert_eq!(s_chk.target_rustc_rss_kib, 310_000);
+        assert_eq!(s_chk.linker_rss_kib, 0);
+        let _ = fs::remove_dir_all(&proc_chk);
+
+        // 3. Target rustc with coordinator / opt / lto threads -> Optimize
+        let proc_opt = temp_dir("tel_opt");
+        write_fake_proc(
+            &proc_opt,
+            300,
+            1,
+            "cargo",
+            35_000,
+            &["cargo", "build", "--release"],
+            &["cargo"],
+            &[301],
+        );
+        write_fake_proc(
+            &proc_opt,
+            301,
+            300,
+            "rustc",
+            1_400_000,
+            &["/usr/bin/rustc", "--crate-name", "lily_iced_spike"],
+            &["ctrl-c", "coordinator", "opt cgu.0", "lto cgu.0.rcgu."],
+            &[],
+        );
+        let s_opt = collect_build_telemetry_in(&proc_opt, 300);
+        assert_eq!(s_opt.detected_step, Some(BuildStep::Optimize));
+        assert_eq!(s_opt.target_rustc_rss_kib, 1_400_000);
+        assert_eq!(s_opt.linker_rss_kib, 0);
+        let _ = fs::remove_dir_all(&proc_opt);
+
+        // 4. Target rustc spawning truncated x86_64-linux-gn -> collect2 -> ld.lld -> Link
+        // linker_rss_kib must sum ONLY the linker subtree, excluding rustc's own RSS.
+        let proc_lnk = temp_dir("tel_link");
+        write_fake_proc(
+            &proc_lnk,
+            400,
+            1,
+            "cargo",
+            35_000,
+            &["cargo", "build", "--release"],
+            &["cargo"],
+            &[401],
+        );
+        write_fake_proc(
+            &proc_lnk,
+            401,
+            400,
+            "rustc",
+            900_000,
+            &["/usr/bin/rustc", "--crate-name", "lily_iced_spike"],
+            &["ctrl-c", "rustc"],
+            &[402],
+        );
+        write_fake_proc(
+            &proc_lnk,
+            402,
+            401,
+            "x86_64-linux-gn",
+            4_000,
+            &["x86_64-linux-gnu-gcc"],
+            &["x86_64-linux-gn"],
+            &[403],
+        );
+        write_fake_proc(
+            &proc_lnk,
+            403,
+            402,
+            "collect2",
+            3_000,
+            &["collect2"],
+            &["collect2"],
+            &[404],
+        );
+        write_fake_proc(
+            &proc_lnk,
+            404,
+            403,
+            "ld.lld",
+            220_000,
+            &["ld.lld"],
+            &["ld.lld"],
+            &[],
+        );
+        let s_lnk = collect_build_telemetry_in(&proc_lnk, 400);
+        assert_eq!(s_lnk.detected_step, Some(BuildStep::Link));
+        assert_eq!(s_lnk.target_rustc_rss_kib, 900_000);
+        assert_eq!(s_lnk.linker_rss_kib, 227_000);
+        assert_eq!(s_lnk.tree_rss_kib, 1_162_000);
+        let _ = fs::remove_dir_all(&proc_lnk);
+
+        // 5. Fallback when no rustc carries --crate-name: match lto thread
+        let proc_fb = temp_dir("tel_fb");
+        write_fake_proc(&proc_fb, 500, 1, "cargo", 30_000, &[], &[], &[501]);
+        write_fake_proc(
+            &proc_fb,
+            501,
+            500,
+            "rustc",
+            850_000,
+            &[],
+            &["ctrl-c", "lto cgu.0.rcgu."],
+            &[],
+        );
+        let s_fb = collect_build_telemetry_in(&proc_fb, 500);
+        assert_eq!(s_fb.detected_step, Some(BuildStep::Optimize));
+        assert_eq!(s_fb.target_rustc_rss_kib, 850_000);
+        let _ = fs::remove_dir_all(&proc_fb);
+    }
+
     #[test]
     fn reload_progress_tracker_is_monotonic_clamped_and_handles_first_run() {
-        let mut first_run = ReloadProgressTracker::new(None);
-        assert_eq!(first_run.progress, INITIAL_BUILD_PROGRESS);
-        let p1 = first_run.sample(256 * 1024, 2.0);
-        let p2 = first_run.sample(512 * 1024, 5.0);
-        let p3 = first_run.sample(64 * 1024, 6.0); // RSS drop must not go backward
-        assert!(p1 > INITIAL_BUILD_PROGRESS);
+        // First run (no cached peaks)
+        let mut first_run = ReloadProgressTracker::new(ReloadStepPeaks::default());
+        assert_eq!(first_run.step, BuildStep::Check);
+        assert_eq!(first_run.step_progress, INITIAL_STEP_PROGRESS);
+
+        let p1 = first_run.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Check),
+                tree_rss_kib: 256 * 1024,
+                ..Default::default()
+            },
+            2.0,
+        );
+        let p2 = first_run.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Check),
+                tree_rss_kib: 512 * 1024,
+                ..Default::default()
+            },
+            5.0,
+        );
+        let p3 = first_run.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Check),
+                tree_rss_kib: 64 * 1024, // RSS drop must not go backward
+                ..Default::default()
+            },
+            6.0,
+        );
+        assert!(p1 > INITIAL_STEP_PROGRESS);
         assert!(p2 >= p1);
         assert!(p3 >= p2);
-        assert!(p3 <= MAX_COMPILING_PROGRESS);
+        assert!(p3 <= MAX_ACTIVE_STEP_PROGRESS);
+        assert!(first_run.format_label().starts_with("Check "));
+        assert!(!first_run.format_label().contains('M'));
 
-        let mut cached = ReloadProgressTracker::new(Some(1_000 * 1024));
-        let c1 = cached.sample(500 * 1024, 4.0);
-        let c2 = cached.sample(2_000 * 1024, 12.0); // overshoot still clamped below 1.0
-        assert!(c1 > 0.40 && c1 < 0.70);
-        assert!(c2 <= MAX_COMPILING_PROGRESS);
-        assert!(cached.format_label().contains("M"));
-        assert_eq!(cached.mark_finished(), Some(2_000 * 1024));
-        assert_eq!(cached.progress, 1.0);
+        // Cached 3-step run verifying resets, delta math, monotonic total, and dip resistance
+        let peaks = ReloadStepPeaks {
+            peak_rss_kib: 2_500 * 1024,
+            check_peak_kib: Some(700 * 1024),
+            optimize_entry_kib: Some(700 * 1024),
+            optimize_peak_kib: Some(2_500 * 1024),
+            link_peak_kib: Some(400 * 1024),
+        };
+        let mut cached = ReloadProgressTracker::new(peaks);
+        cached.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Check),
+                tree_rss_kib: 350 * 1024,
+                target_rustc_rss_kib: 300 * 1024,
+                linker_rss_kib: 0,
+            },
+            3.0,
+        );
+        assert!(cached.step_progress > 0.45 && cached.step_progress < 0.60);
+        let tot_chk = cached.total_progress();
+        assert_eq!(cached.segment_progress(BuildStep::Optimize), 0.0);
+        assert_eq!(cached.segment_progress(BuildStep::Link), 0.0);
+
+        // Entering Optimize at 700 MiB uses delta (0 MiB), so step_progress starts near INITIAL
+        let opt_enter = cached.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Optimize),
+                tree_rss_kib: 730 * 1024,
+                target_rustc_rss_kib: 700 * 1024,
+                linker_rss_kib: 0,
+            },
+            6.0,
+        );
+        assert_eq!(cached.step, BuildStep::Optimize);
+        assert!(opt_enter < 0.10, "optimize entry should start low, got {}", opt_enter);
+        assert!(cached.total_progress() >= tot_chk);
+        assert_eq!(cached.segment_progress(BuildStep::Check), 1.0);
+        assert!(cached.format_label().starts_with("Opt "));
+        assert!(!cached.format_label().contains('M'));
+
+        // Transient dip back to Check must NOT revert step
+        cached.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Check),
+                tree_rss_kib: 730 * 1024,
+                target_rustc_rss_kib: 700 * 1024,
+                linker_rss_kib: 0,
+            },
+            6.2,
+        );
+        assert_eq!(cached.step, BuildStep::Optimize);
+
+        // Climbing halfway through Optimize delta (700 + 900 = 1600 MiB) -> ~50%
+        let opt_mid = cached.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Optimize),
+                tree_rss_kib: 1_630 * 1024,
+                target_rustc_rss_kib: 1_600 * 1024,
+                linker_rss_kib: 0,
+            },
+            10.0,
+        );
+        assert!(opt_mid > 0.45 && opt_mid < 0.60, "expected ~50%, got {}", opt_mid);
+        let tot_opt = cached.total_progress();
+
+        // Link uses ONLY linker_rss_kib (ignores rustc 900 MiB)
+        let lnk_mid = cached.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Link),
+                tree_rss_kib: 1_130 * 1024,
+                target_rustc_rss_kib: 900 * 1024,
+                linker_rss_kib: 200 * 1024,
+            },
+            15.0,
+        );
+        assert_eq!(cached.step, BuildStep::Link);
+        assert!(lnk_mid > 0.45 && lnk_mid < 0.60, "expected ~50%, got {}", lnk_mid);
+        assert!(cached.total_progress() >= tot_opt);
+        assert_eq!(cached.segment_progress(BuildStep::Check), 1.0);
+        assert_eq!(cached.segment_progress(BuildStep::Optimize), 1.0);
+        assert_eq!(cached.segment_progress(BuildStep::Link), lnk_mid);
+        assert!(cached.format_label().starts_with("Link "));
+        assert!(!cached.format_label().contains('M'));
+
+        // Overshoot still clamped below 1.0
+        let lnk_over = cached.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Link),
+                tree_rss_kib: 3_000 * 1024,
+                target_rustc_rss_kib: 900 * 1024,
+                linker_rss_kib: 900 * 1024,
+            },
+            20.0,
+        );
+        assert!(lnk_over <= MAX_ACTIVE_STEP_PROGRESS);
+
+        let merged = cached.mark_finished();
+        assert_eq!(cached.total_progress(), 1.0);
+        assert_eq!(cached.segment_progress(BuildStep::Check), 1.0);
+        assert_eq!(cached.segment_progress(BuildStep::Optimize), 1.0);
+        assert_eq!(cached.segment_progress(BuildStep::Link), 1.0);
         assert_eq!(cached.format_label(), "Done 100%");
+        assert_eq!(merged.check_peak_kib, Some(350 * 1024));
+        assert_eq!(merged.optimize_entry_kib, Some(700 * 1024));
+        assert_eq!(merged.optimize_peak_kib, Some(1_600 * 1024));
+        assert_eq!(merged.link_peak_kib, Some(900 * 1024));
+
+        cached.mark_failed();
+        assert_eq!(cached.format_label(), "Build failed");
     }
 
     #[test]
@@ -1779,6 +2635,41 @@ mod tests {
 
         save_cached_peak_rss_kib_to(&cache_file, 940 * 1024).unwrap();
         assert_eq!(load_cached_peak_rss_kib_from(&cache_file), Some(940 * 1024));
+
+        // Legacy JSON loads cleanly with None per-step fields
+        fs::write(&cache_file, "{\"peak_rss_kib\": 2800000}").unwrap();
+        let legacy = load_cached_step_peaks_from(&cache_file);
+        assert_eq!(legacy.peak_rss_kib, 2_800_000);
+        assert_eq!(legacy.check_peak_kib, None);
+        assert_eq!(legacy.optimize_peak_kib, None);
+        assert_eq!(legacy.link_peak_kib, None);
+
+        // Round-trip ReloadStepPeaks
+        let peaks = ReloadStepPeaks {
+            peak_rss_kib: 2_600 * 1024,
+            check_peak_kib: Some(720 * 1024),
+            optimize_entry_kib: Some(680 * 1024),
+            optimize_peak_kib: Some(2_600 * 1024),
+            link_peak_kib: Some(420 * 1024),
+        };
+        save_cached_step_peaks_to(&cache_file, &peaks).unwrap();
+        assert_eq!(load_cached_step_peaks_from(&cache_file), peaks);
+
+        // mark_finished preserves previously cached peaks for skipped/tiny steps
+        let mut partial = ReloadProgressTracker::new(peaks.clone());
+        partial.sample(
+            &BuildTelemetrySample {
+                detected_step: Some(BuildStep::Check),
+                tree_rss_kib: 500 * 1024,
+                ..Default::default()
+            },
+            1.0,
+        );
+        let merged = partial.mark_finished();
+        assert_eq!(merged.check_peak_kib, Some(500 * 1024));
+        assert_eq!(merged.optimize_entry_kib, peaks.optimize_entry_kib);
+        assert_eq!(merged.optimize_peak_kib, peaks.optimize_peak_kib);
+        assert_eq!(merged.link_peak_kib, peaks.link_peak_kib);
 
         let _ = fs::remove_dir_all(&dir);
     }

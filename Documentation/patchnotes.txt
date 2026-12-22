@@ -1,4 +1,114 @@
 ================================================================================
+                  LILY DASHBOARD — PATCH NOTES
+Version 8 (2026-12-22)
+================================================================================
+
+FEATURE 1: NEW OFFICIAL `Pacman` PACKAGE MANAGER MODULE (`lily-iced-spike`)
+================================================================================
+
+- **Arch Linux `pacman` GUI (`lily-iced-spike/modules/pacman.rs`,
+  `src/core/config.rs`, `src/core/module_loader.rs`)**:
+  - Added `pacman` as the 16th official drop-in module (`Stateful` + 400px
+    `view_detail` pane), registered in `ALL_TAB_IDS`, `DEFAULT_SIDEBAR_ITEMS`,
+    and `OFFICIAL_MODULE_HASHES`.
+  - Browses and filters installed packages (`All` / `Explicit` / `Orphans` /
+    `Foreign`), searches sync repositories (`pacman -Ss`), checks for updates
+    (`checkupdates` with `pacman -Qu` fallback), inspects packages (`-Qi` /
+    `-Si`) with clickable dependency chips and lazy file-list loading (`-Ql`),
+    supports file ownership lookup (`-Qo`), and pins packages via
+    `ModuleStorage`.
+  - Provides `pkexec`-authenticated install, reinstall, remove, mark reason,
+    full system upgrade (`-Syu`), orphan cleanup (`-Rns`), cache cleaning
+    (`paccache` / `-Sc`), and read-only file integrity verification (`-Qk`)
+    with live streaming output.
+  - Enforces strict `0 Hz` idle (`subscription()` returns `Subscription::none()`)
+    and lock-safe transaction handling (never sends `SIGKILL` to running
+    `pkexec` transactions mid-flight to protect `/var/lib/pacman/db.lck`).
+
+FEATURE 2: 3-STEP `/proc` RELOAD PROGRESS BAR (`lily-iced-spike`)
+================================================================================
+
+- **Per-Step Phase Telemetry & 3-Segment Pill UI
+  (`lily-iced-spike/src/core/module_loader.rs`, `src/main.rs`)**:
+  - Replaced the single RAM-ratio **Reload Dashboard** bar with a 3-segment
+    pill (`Check → Optimize → Link`) driven by live `/proc/<pid>` cmdline,
+    `comm`, and `task/*/comm` inspection (`BuildTelemetrySample` /
+    `collect_build_telemetry`).
+  - Tracks RAM strictly for the active compilation step: full process-tree RSS
+    during `Check`, `target_rustc_rss_kib` delta above `optimize_entry_kib`
+    during LLVM/ThinLTO `Optimize`, and linker-subtree-only RSS during `Link`
+    (ignoring `build.rs` and proc-macro linkers, and handling 15-byte
+    truncated `comm` names like `x86_64-linux-gn`).
+  - Enforces monotonic step progression across transient `opt`/`lto` thread
+    gaps, displays `<Step> <step>% • <total>%` in place of the raw MB readout,
+    and upgrades cached peaks to backward-compatible `ReloadStepPeaks` in
+    `iced_reload_peak_rss.json` (preserving skipped/tiny step peaks).
+
+FEATURE 3: FINAL MICRO-ANIMATION & MOTION POLISH (`lily-iced-spike`)
+================================================================================
+
+- **Gliding Keyboard Selection in `Run` & `Clipboard`
+  (`lily-iced-spike/modules/launcher.rs`, `modules/clipboard.rs`,
+  `src/widgets/gliding_indicator.rs`, `src/style/widgets.rs`, `src/main.rs`)**:
+  - Added ~85ms vertical gliding selection highlights
+    (`GLIDING_LIST_SELECTION_DURATION`, `fav_item_btn_gliding`,
+    `fav_item_active_indicator_style`) on `ArrowUp`/`ArrowDown` with instant
+    snap on filter/list signature changes, preserving `Run`'s search
+    `text_input` widget-tree stability.
+  - Added full keyboard navigation (`ArrowUp`/`ArrowDown`/`Enter`), auto-scroll
+    tracking, and `clipboard:nav` / `clipboard:submit` routing in
+    `src/main.rs` to `Clipboard`.
+
+- **Gliding Horizontal & Grid Segmented Pickers
+  (`lily-iced-spike/src/style/widgets.rs`, `modules/`)**:
+  - Added `segmented_picker_row`, `segmented_picker_grid`, and
+    `plan_fmt_btn_gliding` (`GLIDING_SEGMENTED_DURATION` ~120ms, strict `0 Hz`
+    idle on settle).
+  - Upgraded `Settings` (`1 / 2 / 3 Buttons` and all `choice_grid` pickers),
+    `Themes` (`Off / Tie: Dash / Tie: Global`), `Styling` (`Shader FPS Cap`),
+    `Keybinds` (`Hyprland / Dashboard / Vim` and Quick Tab Jump), `Services`
+    (`System / User` and `All / Active / Failed`), `Timers`
+    (`Standard Timers / Process Watchers`), and `Music` (`Home / Playlists`).
+
+- **Subtle Tab & `System` Sub-Page Content Crossfade
+  (`lily-iced-spike/src/style/widgets.rs`, `src/main.rs`)**:
+  - Added stateless `SlideOffset::opacity(f32)` using `with_popup_opacity` so
+    tab switches and `System` sub-page transitions crossfade smoothly (~100ms,
+    `0.20 → 1.0` opacity with a tight `5–6px` vertical nudge) across both
+    Classic and Island layouts without breaking `Run` input focus.
+
+BUG FIXES & MAINTENANCE (`lily-iced-spike`, `README.md`)
+================================================================================
+
+- **`Music` Dock Scrolling Title & Transport Button Wrapping
+  (`lily-iced-spike/src/widgets/marquee_text.rs`, `modules/music.rs`)**:
+  - Added a reusable single-line `MarqueeText` widget restoring ping-pong
+    scrolling (`28 px/s`, `1.5s` end dwell / `1.75s` start dwell scheduled via
+    `RedrawNeed::At`) for long now-playing titles and artists in the `Music`
+    dock, staying strictly `0 Hz` idle when labels fit, clipping safely with
+    translated viewport bounds, and fading cleanly under `SlideOffset::opacity`
+    (preserving the color-coded left vertical row accent bar).
+  - Rebalanced transport controls from equal widths to `1:2:1`
+    (`FillPortion`) so `"Play / Pause"` stays on a single line.
+
+- **Documentation Consolidation & Roadmap (`lily-iced-spike/README.md`,
+  `GUIDE.txt`, `polish.txt`, root `README.md`)**:
+  - Consolidated documentation to cover the zero-idle micro-animation engine,
+    3-step reload telemetry, `src/style/motion.rs`, `src/style/smooth_scroll.rs`,
+    `src/widgets/`, anchored `media_popout` exclusion, `Clipboard` keyboard
+    navigation, and `polish.txt` links (root `README.md` intro section only).
+  - Logged the Full Display Manager, `Fix: Per-monitor dashboard placement`,
+    and follow-up feature ideas in `lily-iced-spike/polish.txt`.
+
+- **Periodic Unit Test Audit (`lily-iced-spike/src/`)**:
+  - Updated `official_migrated_modules_scan_and_match_hashes` so third-party
+    drop-in modules (such as `modules/orbital_deck.rs`) do not cause false
+    failures, removed host-filesystem-dependent GLSL test
+    (`src/shader/glsl.rs`), and consolidated redundant tests in
+    `gliding_indicator.rs`, `stickies.rs`, `osd.rs`, and `tokens.rs`
+    (**234 passed, 0 failed**).
+
+================================================================================
 
                   LILY DASHBOARD — PATCH NOTES
 

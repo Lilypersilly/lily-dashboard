@@ -20,8 +20,8 @@ use crate::core::sounds::{self, SoundEvent};
 use crate::shader::{active_shader_style_key, COLOR_GRADE_PRESETS};
 use crate::style::widgets::{
     fav_item_btn, line_del_btn, plan_fmt_btn, popover_card, primary_btn, score_badge,
-    section_header, style_pack_preview_btn, subnote, sys_card, themed_input, themed_scrollable,
-    themed_slider,
+    section_header, segmented_picker_row, style_pack_preview_btn, subnote, sys_card, themed_input,
+    themed_scrollable, themed_slider,
 };
 use crate::style::{build_style_pack_previews_from_config, StylePackPreview, StyleTokens};
 
@@ -1190,23 +1190,28 @@ impl StylingState {
                     .size(tokens.fs(11.0))
                     .color(tokens.fg_muted())
                     .width(Length::Fill),
-                plan_fmt_btn(
+                segmented_picker_row(
                     tokens,
-                    text("30 FPS").size(tokens.fs(11.0)),
-                    cur_fps == "30",
-                    StylingMsg::SetShaderFps("30".to_string()),
-                ),
-                plan_fmt_btn(
-                    tokens,
-                    text("60 FPS").size(tokens.fs(11.0)),
-                    cur_fps != "30" && cur_fps != "monitor",
-                    StylingMsg::SetShaderFps("60".to_string()),
-                ),
-                plan_fmt_btn(
-                    tokens,
-                    text("Monitor").size(tokens.fs(11.0)),
-                    cur_fps == "monitor",
-                    StylingMsg::SetShaderFps("monitor".to_string()),
+                    vec![
+                        (
+                            "30 FPS".to_string(),
+                            cur_fps == "30",
+                            StylingMsg::SetShaderFps("30".to_string()),
+                        ),
+                        (
+                            "60 FPS".to_string(),
+                            cur_fps != "30" && cur_fps != "monitor",
+                            StylingMsg::SetShaderFps("60".to_string()),
+                        ),
+                        (
+                            "Monitor".to_string(),
+                            cur_fps == "monitor",
+                            StylingMsg::SetShaderFps("monitor".to_string()),
+                        ),
+                    ],
+                    11.0,
+                    5.0,
+                    false,
                 ),
             ]
             .spacing(5)

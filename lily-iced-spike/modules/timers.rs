@@ -27,7 +27,7 @@ use crate::core::sounds::play_alert_sound;
 use crate::core::storage::ModuleStorage;
 use crate::style::widgets::{
     fav_item_btn, icon_text, line_del_btn, plan_fmt_btn, primary_btn, score_badge, search_bar,
-    section_header, subnote, themed_input, themed_scrollable,
+    section_header, segmented_picker_row, subnote, themed_input, themed_scrollable,
 };
 use crate::style::StyleTokens;
 
@@ -405,23 +405,24 @@ impl TabModule for TimersTab {
     }
 
     fn view<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, Self::Message> {
-        let sub_nav = row![
-            plan_fmt_btn(
-                tokens,
-                text("Standard Timers").size(tokens.fs(12.0)),
-                self.sub_tab == TimersSubTab::Timers,
-                TimersMsg::SwitchSubTab(TimersSubTab::Timers),
-            )
-            .width(Length::Fill),
-            plan_fmt_btn(
-                tokens,
-                text("Process Watchers").size(tokens.fs(12.0)),
-                self.sub_tab == TimersSubTab::Watchers,
-                TimersMsg::SwitchSubTab(TimersSubTab::Watchers),
-            )
-            .width(Length::Fill),
-        ]
-        .spacing(6);
+        let sub_nav = segmented_picker_row(
+            tokens,
+            vec![
+                (
+                    "Standard Timers".to_string(),
+                    self.sub_tab == TimersSubTab::Timers,
+                    TimersMsg::SwitchSubTab(TimersSubTab::Timers),
+                ),
+                (
+                    "Process Watchers".to_string(),
+                    self.sub_tab == TimersSubTab::Watchers,
+                    TimersMsg::SwitchSubTab(TimersSubTab::Watchers),
+                ),
+            ],
+            12.0,
+            6.0,
+            true,
+        );
 
         let body: Element<'a, TimersMsg> = match self.sub_tab {
             TimersSubTab::Timers => self.view_timers(tokens),
