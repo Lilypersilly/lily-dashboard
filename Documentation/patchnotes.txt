@@ -77,36 +77,90 @@ FEATURE 3: FINAL MICRO-ANIMATION & MOTION POLISH (`lily-iced-spike`)
     `0.20 → 1.0` opacity with a tight `5–6px` vertical nudge) across both
     Classic and Island layouts without breaking `Run` input focus.
 
+FEATURE 4: SELECTABLE `ModuleStorage` MODES, "SAFE RAM" & `Clipboard` STORAGE (`lily-iced-spike`)
+================================================================================
+
+- **Selectable `ModuleStorage` Modes & Crash-Surviving "Safe RAM"
+  (`lily-iced-spike/src/core/storage.rs`, `src/core/module.rs`,
+  `src/style/widgets.rs`)**:
+  - Added `StorageMode` (`RamOnly`, `SafeRam`, `Debounced`, `Immediate`) with
+    `switch_mode`, `load_best`, `load_from_mode`, `save_safe_ram`,
+    `load_safe_ram`, `save_ram_only`, `save_with_mode`, and `clear_*` helpers,
+    strictly honoring the active mode across `save`, `save_immediate`,
+    `save_debounced`, and `flush`.
+  - Implemented `tmpfs`-backed `SafeRam`
+    (`$XDG_RUNTIME_DIR/lily-dashboard/safe-ram/` with
+    `/dev/shm/lily-dashboard-<uid>/safe-ram/` fallback, `0700`
+    owner/symlink-checked dirs) so state survives dashboard exits or crashes
+    with zero SSD writes (cleared on reboot).
+  - Hardened `write_atomic` with per-process monotonic temp-file suffixes
+    (`json.tmp-{pid}-{seq}`) and Unix `0600` creation permissions
+    (`OpenOptionsExt::mode(0o600)`) for sensitive storage.
+  - Added `storage_with_mode`, `sensitive_storage_with_mode`,
+    `safe_ram_storage`, and `ram_only_storage` on `ModuleContext` and
+    `ShellContext`, plus ready-made `storage_mode_picker` /
+    `storage_mode_picker_subset` gliding segmented widgets.
+
+- **`Clipboard` Storage Modes & Configurable Limits
+  (`lily-iced-spike/modules/clipboard.rs`, `modules/system/settings.rs`,
+  `src/core/config.rs`, `src/core/module_loader.rs`)**:
+  - Added `ClipboardConfig` to `AppConfig` and a collapsible `CLIPBOARD`
+    section in `System -> Settings` with independent `StorageMode` pickers for
+    History (default `RamOnly`) and Pinned Items (default `Debounced`), plus
+    configurable limits for text history count (`10–1000`), max text entry size
+    (`256 KB–4 MB`), image history count (`0–64` / `Off`), max PNG size
+    (`2–32 MB`), and total PNG memory budget (`8–256 MB`), with reset-to-defaults.
+  - Wired live config sync (`register_clipboard_config_hook`) so mode
+    migrations, stale `SafeRam` cleanup, and limit evictions take effect
+    immediately even while the stateless `Clipboard` tab is unmounted, and
+    updated `Clipboard`'s header badge and empty state to reflect the active
+    mode (`RAM` / `SAFE RAM` / `DEBOUNCE` / `SSD`).
+
 BUG FIXES & MAINTENANCE (`lily-iced-spike`, `README.md`)
 ================================================================================
 
-- **`Music` Dock Scrolling Title & Transport Button Wrapping
-  (`lily-iced-spike/src/widgets/marquee_text.rs`, `modules/music.rs`)**:
+- **`Music` Dock Scrolling Title, Home Row Clipping & Transport Polish
+  (`lily-iced-spike/src/widgets/marquee_text.rs`, `src/widgets/confirm_pulse.rs`,
+  `modules/music.rs`, `src/surfaces/media_popout.rs`)**:
   - Added a reusable single-line `MarqueeText` widget restoring ping-pong
     scrolling (`28 px/s`, `1.5s` end dwell / `1.75s` start dwell scheduled via
     `RedrawNeed::At`) for long now-playing titles and artists in the `Music`
     dock, staying strictly `0 Hz` idle when labels fit, clipping safely with
     translated viewport bounds, and fading cleanly under `SlideOffset::opacity`
     (preserving the color-coded left vertical row accent bar).
+  - Fixed single-line clipping (`Wrapping::None` + `.clip(true)`) on
+    `Music -> Home` rows (`COMMONLY PLAYED PLAYLISTS` and
+    `COMMONLY PLAYED SONGS`).
   - Rebalanced transport controls from equal widths to `1:2:1`
-    (`FillPortion`) so `"Play / Pause"` stays on a single line.
+    (`FillPortion`) with monochrome glyphs (`󰒮`, `󰐊`/`󰏤`, `󰒭`), and extended
+    `ConfirmPulse` with `.soft(true)`, `.trigger_on_click(true)`, and
+    `.nudge(dx, dy)` for soft directional click pulses on `Music` and
+    `media_popout` buttons.
 
-- **Documentation Consolidation & Roadmap (`lily-iced-spike/README.md`,
+- **Documentation Consolidation & Full Authoring Guide (`lily-iced-spike/README.md`,
   `GUIDE.txt`, `polish.txt`, root `README.md`)**:
-  - Consolidated documentation to cover the zero-idle micro-animation engine,
-    3-step reload telemetry, `src/style/motion.rs`, `src/style/smooth_scroll.rs`,
-    `src/widgets/`, anchored `media_popout` exclusion, `Clipboard` keyboard
-    navigation, and `polish.txt` links (root `README.md` intro section only).
+  - Expanded `lily-iced-spike/GUIDE.txt` into a complete 12-section developer
+    handbook covering `TabModule`, `OverlayModule`, `ShellModule`, and
+    `ThemeModule` templates, `ModuleStorage` / `StorageMode` toggle recipes,
+    shared zero-idle UI widgets, shaders, and trust hashes.
+  - Consolidated `lily-iced-spike/README.md` (and root `README.md` intro
+    section only) for the zero-idle micro-animation engine, 3-step reload
+    telemetry, `src/style/motion.rs`, `src/style/smooth_scroll.rs`,
+    `src/widgets/`, anchored `media_popout` exclusion, and `Clipboard` keyboard
+    navigation.
   - Logged the Full Display Manager, `Fix: Per-monitor dashboard placement`,
-    and follow-up feature ideas in `lily-iced-spike/polish.txt`.
+    Minimal Animations Toggle, and `## Implemented 2 [x]` progress in
+    `lily-iced-spike/polish.txt`.
 
-- **Periodic Unit Test Audit (`lily-iced-spike/src/`)**:
+- **Periodic Unit Test Audit (`lily-iced-spike/src/`, `modules/`)**:
   - Updated `official_migrated_modules_scan_and_match_hashes` so third-party
     drop-in modules (such as `modules/orbital_deck.rs`) do not cause false
     failures, removed host-filesystem-dependent GLSL test
-    (`src/shader/glsl.rs`), and consolidated redundant tests in
-    `gliding_indicator.rs`, `stickies.rs`, `osd.rs`, and `tokens.rs`
-    (**234 passed, 0 failed**).
+    (`src/shader/glsl.rs`), consolidated redundant tests in
+    `gliding_indicator.rs`, `stickies.rs`, `osd.rs`, and `tokens.rs`, added
+    unit tests for `core::storage`, `clipboard` storage modes/limits, and
+    `settings` filtering, and updated `OFFICIAL_MODULE_HASHES` for
+    `clipboard.rs` and `system/mod.rs` (**245 passed, 0 failed**).
 
 ================================================================================
 

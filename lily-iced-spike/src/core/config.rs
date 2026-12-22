@@ -840,6 +840,83 @@ fn sanitize_audio_and_switcher(cfg: &mut AppConfig) {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    pub history_storage_mode: crate::core::storage::StorageMode,
+    pub pins_storage_mode: crate::core::storage::StorageMode,
+    pub max_text_history: usize,
+    pub max_text_kb: usize,
+    pub max_image_history: usize,
+    pub max_image_mb: usize,
+    pub max_total_image_mb: usize,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            history_storage_mode: crate::core::storage::StorageMode::RamOnly,
+            pins_storage_mode: crate::core::storage::StorageMode::Debounced,
+            max_text_history: 200,
+            max_text_kb: 1024,
+            max_image_history: 16,
+            max_image_mb: 10,
+            max_total_image_mb: 48,
+        }
+    }
+}
+
+impl ClipboardConfig {
+    pub fn clamped(&self) -> Self {
+        let max_image_mb = self.max_image_mb.clamp(1, 32);
+        let max_total_image_mb = self.max_total_image_mb.clamp(8, 256).max(max_image_mb);
+        Self {
+            history_storage_mode: self.history_storage_mode,
+            pins_storage_mode: self.pins_storage_mode,
+            max_text_history: self.max_text_history.clamp(10, 1000),
+            max_text_kb: self.max_text_kb.clamp(64, 4096),
+            max_image_history: self.max_image_history.clamp(0, 64),
+            max_image_mb,
+            max_total_image_mb,
+        }
+    }
+
+    pub fn max_text_bytes(&self) -> usize {
+        self.max_text_kb.clamp(64, 4096).saturating_mul(1024)
+    }
+
+    pub fn max_image_bytes(&self) -> usize {
+        self.max_image_mb.clamp(1, 32).saturating_mul(1024 * 1024)
+    }
+
+    pub fn max_total_image_bytes(&self) -> usize {
+        let single_mb = self.max_image_mb.clamp(1, 32);
+        self.max_total_image_mb
+            .clamp(8, 256)
+            .max(single_mb)
+            .saturating_mul(1024 * 1024)
+    }
+}
+
+static CLIPBOARD_CONFIG_HOOK: OnceLock<Mutex<Option<fn(&ClipboardConfig)>>> = OnceLock::new();
+
+pub fn register_clipboard_config_hook(hook: fn(&ClipboardConfig)) {
+    let lock = CLIPBOARD_CONFIG_HOOK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(hook);
+    }
+}
+
+pub fn notify_clipboard_config_changed(cfg: &ClipboardConfig) {
+    let hook = CLIPBOARD_CONFIG_HOOK
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| *guard);
+    if let Some(f) = hook {
+        f(cfg);
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct AppConfig {
@@ -899,6 +976,7 @@ pub struct AppConfig {
     pub notifications: NotificationsConfig,
     pub switcher: SwitcherConfig,
     pub audio: AudioConfig,
+    pub clipboard: ClipboardConfig,
 }
 
 impl Default for AppConfig {
@@ -937,6 +1015,7 @@ impl Default for AppConfig {
             notifications: NotificationsConfig::default(),
             switcher: SwitcherConfig::default(),
             audio: AudioConfig::default(),
+            clipboard: ClipboardConfig::default(),
         }
     }
 }
@@ -1093,6 +1172,7 @@ pub fn update_in_memory<F: FnOnce(&mut AppConfig)>(f: F) -> AppConfig {
     guard.notifications.max_visible_toasts =
         guard.notifications.max_visible_toasts.clamp(1, 8);
     guard.notifications.max_history = guard.notifications.max_history.clamp(10, 500);
+    guard.clipboard = guard.clipboard.clamped();
     sanitize_audio_and_switcher(&mut guard);
     guard.clone()
 }

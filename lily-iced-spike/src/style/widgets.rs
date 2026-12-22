@@ -673,6 +673,33 @@ pub fn segmented_picker_grid<'a, M: Clone + 'a>(
         .into()
 }
 
+pub fn storage_mode_picker<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    current: crate::core::storage::StorageMode,
+    on_select: impl Fn(crate::core::storage::StorageMode) -> M,
+) -> Element<'a, M> {
+    storage_mode_picker_subset(
+        tokens,
+        &crate::core::storage::StorageMode::ALL,
+        current,
+        on_select,
+    )
+}
+
+pub fn storage_mode_picker_subset<'a, M: Clone + 'a>(
+    tokens: &'a StyleTokens,
+    modes: &[crate::core::storage::StorageMode],
+    current: crate::core::storage::StorageMode,
+    on_select: impl Fn(crate::core::storage::StorageMode) -> M,
+) -> Element<'a, M> {
+    let items = modes
+        .iter()
+        .copied()
+        .map(|mode| (mode.short_label().to_string(), mode == current, on_select(mode)))
+        .collect();
+    segmented_picker_row(tokens, items, 11.0, 4.0, true)
+}
+
 pub fn style_pack_preview_btn<'a, M: Clone + 'a>(
     tokens: &'a StyleTokens,
     preview: Option<&StylePackPreview>,

@@ -4,9 +4,10 @@
 // @dash-lifecycle: stateless
 // @dash-hooks: search
 
-//! RAM-only clipboard history (`200` text items capped at 1 MB each; `16` PNG
-//! images capped at 10 MB each / 48 MB total) with `wl-paste --watch` when active,
-//! persistent `clipboard_pins.json` via `ModuleStorage`, and `SearchRegistry` (`c ` / `clip `).
+//! Clipboard history with selectable `ModuleStorage` persistence modes
+//! (`RamOnly` default, `SafeRam` tmpfs, `Debounced`, or `Immediate` SSD) and
+//! configurable limits in `System -> Settings`. Uses `wl-paste --watch` when
+//! active, persistent pins via `ModuleStorage`, and `SearchRegistry` (`c ` / `clip `).
 
 use iced::alignment;
 use iced::futures::SinkExt;
@@ -25,13 +26,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::chrome::spawn_blocking_task;
+use crate::core::config::{self, ClipboardConfig};
 use crate::core::events::{BusEvent, CoreEvent};
 use crate::core::icons;
 use crate::core::module::{
     DynTabModule, ModuleContext, ModuleKind, ModuleLifecycle, SearchProvider, SearchRegistry,
     SearchResult, TabMeta, TabModule,
 };
-use crate::core::storage::ModuleStorage;
+use crate::core::storage::{ModuleStorage, StorageMode};
 use crate::core::{bin_exists, lily_config_dir};
 use crate::style::frame::{rgba_image, CachedBgImage, ImageFit};
 use crate::style::widgets::{
@@ -139,25 +141,65 @@ struct SavedPinsFile {
     pins: Vec<SavedPin>,
 }
 
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq, Eq)]
+struct SavedHistoryFile {
+    #[serde(default)]
+    entries: Vec<SavedPin>,
+}
+
 pub struct ClipboardStore {
     next_id: u64,
     items: VecDeque<ClipItem>,
     storage: ModuleStorage,
+    history_storage: ModuleStorage,
+    config: ClipboardConfig,
 }
 
 impl ClipboardStore {
     pub fn new() -> Self {
-        let storage = ModuleStorage::at_path(lily_config_dir().join("clipboard_pins.json"), false);
-        Self::with_storage(storage)
+        config::register_clipboard_config_hook(on_clipboard_config_changed);
+        let cfg = config::get().clipboard.clamped();
+        let pins_storage = ModuleStorage::at_path(
+            lily_config_dir().join("clipboard_pins.json"),
+            true,
+        )
+        .mode(cfg.pins_storage_mode);
+        let history_storage =
+            ModuleStorage::with_mode("clipboard_history", cfg.history_storage_mode, true);
+        Self::with_storages_and_config(pins_storage, history_storage, cfg)
     }
 
     pub fn with_storage(storage: ModuleStorage) -> Self {
+        let hist_ssd = storage.path().with_extension("history.json");
+        let hist_ram = storage.path().with_extension("history.ram.json");
+        let history_storage = ModuleStorage::at_path(hist_ssd, false)
+            .with_safe_ram_path(hist_ram)
+            .mode(StorageMode::RamOnly);
+        let cfg = ClipboardConfig {
+            pins_storage_mode: storage.current_mode(),
+            ..ClipboardConfig::default()
+        };
+        Self::with_storages_and_config(storage, history_storage, cfg)
+    }
+
+    pub fn with_storages_and_config(
+        storage: ModuleStorage,
+        history_storage: ModuleStorage,
+        cfg: ClipboardConfig,
+    ) -> Self {
+        let cfg = cfg.clamped();
+        storage.set_mode(cfg.pins_storage_mode);
+        history_storage.set_mode(cfg.history_storage_mode);
+        let max_text_bytes = cfg.max_text_bytes();
+        let max_image_bytes = cfg.max_image_bytes();
         let mut st = Self {
             next_id: 1,
             items: VecDeque::new(),
             storage,
+            history_storage,
+            config: cfg,
         };
-        for payload in load_saved_pins_from(&st.storage) {
+        for payload in load_saved_pins_from(&st.storage, max_text_bytes, max_image_bytes) {
             let id = st.next_id;
             st.next_id = st.next_id.wrapping_add(1);
             st.items.push_back(ClipItem {
@@ -166,19 +208,116 @@ impl ClipboardStore {
                 pinned: true,
             });
         }
+        if st.history_storage.current_mode() != StorageMode::RamOnly {
+            for payload in
+                load_saved_history_from(&st.history_storage, max_text_bytes, max_image_bytes)
+            {
+                if st.items.iter().any(|it| it.same_payload(&payload)) {
+                    continue;
+                }
+                let id = st.next_id;
+                st.next_id = st.next_id.wrapping_add(1);
+                st.items.push_back(ClipItem {
+                    id,
+                    payload,
+                    pinned: false,
+                });
+            }
+            st.enforce_limits();
+        }
         st
+    }
+
+    pub fn config(&self) -> &ClipboardConfig {
+        &self.config
     }
 
     pub fn items(&self) -> &VecDeque<ClipItem> {
         &self.items
     }
 
+    pub fn apply_config(&mut self, new_cfg: ClipboardConfig) -> bool {
+        let clamped = new_cfg.clamped();
+        if clamped == self.config {
+            return false;
+        }
+        let prev_hist_mode = self.config.history_storage_mode;
+        let prev_pins_mode = self.config.pins_storage_mode;
+        self.config = clamped;
+
+        let evicted = self.enforce_limits();
+
+        if self.config.history_storage_mode != prev_hist_mode {
+            if self.config.history_storage_mode == StorageMode::RamOnly {
+                self.history_storage.set_mode(StorageMode::RamOnly);
+                self.history_storage.clear_safe_ram();
+            } else {
+                let hist = self.build_history_file();
+                self.history_storage
+                    .switch_mode(self.config.history_storage_mode, &hist);
+            }
+        } else if evicted {
+            self.save_history();
+        }
+
+        if self.config.pins_storage_mode != prev_pins_mode {
+            if self.config.pins_storage_mode == StorageMode::RamOnly {
+                self.storage.set_mode(StorageMode::RamOnly);
+                self.storage.clear_safe_ram();
+            } else {
+                let pins = self.build_pins_file();
+                self.storage
+                    .switch_mode(self.config.pins_storage_mode, &pins);
+            }
+        }
+
+        true
+    }
+
+    fn enforce_limits(&mut self) -> bool {
+        let before_len = self.items.len();
+        let max_text = self.config.max_text_history;
+        let max_img = self.config.max_image_history;
+        let max_img_bytes = self.config.max_total_image_bytes();
+        let mut unpinned_text = 0usize;
+        let mut unpinned_img = 0usize;
+        let mut unpinned_img_bytes = 0usize;
+
+        self.items.retain(|it| {
+            if it.pinned {
+                return true;
+            }
+            match &it.payload {
+                ClipPayload::Text(_) => {
+                    unpinned_text += 1;
+                    unpinned_text <= max_text
+                }
+                ClipPayload::ImagePng(bytes) => {
+                    if max_img == 0 {
+                        return false;
+                    }
+                    unpinned_img += 1;
+                    unpinned_img_bytes = unpinned_img_bytes.saturating_add(bytes.len());
+                    unpinned_img <= max_img && unpinned_img_bytes <= max_img_bytes
+                }
+            }
+        });
+
+        self.items.len() < before_len
+    }
+
     pub fn push_payload(&mut self, payload: ClipPayload) -> (bool, bool) {
+        let max_text_bytes = self.config.max_text_bytes();
+        let max_image_bytes = self.config.max_image_bytes();
         match &payload {
-            ClipPayload::Text(t) if t.trim().is_empty() || t.len() > MAX_TEXT_BYTES => {
+            ClipPayload::Text(t) if t.trim().is_empty() || t.len() > max_text_bytes => {
                 return (false, false);
             }
-            ClipPayload::ImagePng(b) if b.is_empty() || b.len() > MAX_IMAGE_BYTES => {
+            ClipPayload::ImagePng(b)
+                if b.is_empty()
+                    || self.config.max_image_history == 0
+                    || b.len() > max_image_bytes =>
+            {
                 return (false, false);
             }
             _ => {}
@@ -202,30 +341,12 @@ impl ClipboardStore {
             pinned: was_pinned,
         });
 
-        let before_len = self.items.len();
-        let mut unpinned_text = 0usize;
-        let mut unpinned_img = 0usize;
-        let mut unpinned_img_bytes = 0usize;
-
-        self.items.retain(|it| {
-            if it.pinned {
-                return true;
-            }
-            match &it.payload {
-                ClipPayload::Text(_) => {
-                    unpinned_text += 1;
-                    unpinned_text <= MAX_TEXT_HISTORY
-                }
-                ClipPayload::ImagePng(bytes) => {
-                    unpinned_img += 1;
-                    unpinned_img_bytes = unpinned_img_bytes.saturating_add(bytes.len());
-                    unpinned_img <= MAX_IMAGE_HISTORY
-                        && unpinned_img_bytes <= MAX_TOTAL_IMAGE_BYTES
-                }
-            }
-        });
-
-        let evicted = self.items.len() < before_len;
+        let evicted = self.enforce_limits();
+        if was_pinned {
+            self.save_pins_debounced();
+        } else {
+            self.save_history();
+        }
         (true, evicted)
     }
 
@@ -235,6 +356,7 @@ impl ClipboardStore {
         };
         item.pinned = !item.pinned;
         self.save_pins_debounced();
+        self.save_history();
         true
     }
 
@@ -245,6 +367,8 @@ impl ClipboardStore {
         let was_pinned = self.items.remove(pos).is_some_and(|it| it.pinned);
         if was_pinned {
             self.save_pins_debounced();
+        } else {
+            self.save_history();
         }
         true
     }
@@ -252,7 +376,11 @@ impl ClipboardStore {
     pub fn clear_unpinned(&mut self) -> usize {
         let before = self.items.len();
         self.items.retain(|it| it.pinned);
-        before.saturating_sub(self.items.len())
+        let removed = before.saturating_sub(self.items.len());
+        if removed > 0 {
+            self.save_history();
+        }
+        removed
     }
 
     pub fn stats(&self) -> (usize, usize, usize, usize) {
@@ -288,29 +416,55 @@ impl ClipboardStore {
         SavedPinsFile { pins }
     }
 
+    fn build_history_file(&self) -> SavedHistoryFile {
+        let entries = self
+            .items
+            .iter()
+            .filter(|it| !it.pinned)
+            .map(|it| match &it.payload {
+                ClipPayload::Text(s) => SavedPin::Text(s.clone()),
+                ClipPayload::ImagePng(b) => SavedPin::ImagePngB64(encode_base64(b)),
+            })
+            .collect();
+        SavedHistoryFile { entries }
+    }
+
     pub fn save_pins_debounced(&self) {
+        if self.storage.current_mode() == StorageMode::RamOnly {
+            return;
+        }
         let file = self.build_pins_file();
         self.storage.save(&file);
     }
 
+    pub fn save_history(&self) {
+        if self.history_storage.current_mode() == StorageMode::RamOnly {
+            return;
+        }
+        let file = self.build_history_file();
+        self.history_storage.save(&file);
+    }
+
     pub fn flush(&self) {
         self.storage.flush();
+        self.history_storage.flush();
     }
 }
 
-fn load_saved_pins_from(storage: &ModuleStorage) -> Vec<ClipPayload> {
-    let Some(parsed) = storage.load::<SavedPinsFile>() else {
-        return Vec::new();
-    };
+fn decode_saved_entries(
+    entries: Vec<SavedPin>,
+    max_text_bytes: usize,
+    max_image_bytes: usize,
+) -> Vec<ClipPayload> {
     let mut out = Vec::new();
-    for pin in parsed.pins {
+    for pin in entries {
         match pin {
-            SavedPin::Text(s) if !s.trim().is_empty() && s.len() <= MAX_TEXT_BYTES => {
+            SavedPin::Text(s) if !s.trim().is_empty() && s.len() <= max_text_bytes => {
                 out.push(ClipPayload::Text(s));
             }
             SavedPin::ImagePngB64(b64) => {
                 if let Some(bytes) = decode_base64(&b64) {
-                    if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES {
+                    if !bytes.is_empty() && bytes.len() <= max_image_bytes {
                         out.push(ClipPayload::ImagePng(bytes));
                     }
                 }
@@ -319,6 +473,36 @@ fn load_saved_pins_from(storage: &ModuleStorage) -> Vec<ClipPayload> {
         }
     }
     out
+}
+
+fn load_saved_pins_from(
+    storage: &ModuleStorage,
+    max_text_bytes: usize,
+    max_image_bytes: usize,
+) -> Vec<ClipPayload> {
+    let Some(parsed) = storage.load::<SavedPinsFile>() else {
+        return Vec::new();
+    };
+    decode_saved_entries(parsed.pins, max_text_bytes, max_image_bytes)
+}
+
+fn load_saved_history_from(
+    storage: &ModuleStorage,
+    max_text_bytes: usize,
+    max_image_bytes: usize,
+) -> Vec<ClipPayload> {
+    let Some(parsed) = storage.load::<SavedHistoryFile>() else {
+        return Vec::new();
+    };
+    decode_saved_entries(parsed.entries, max_text_bytes, max_image_bytes)
+}
+
+fn on_clipboard_config_changed(cfg: &ClipboardConfig) {
+    if let Some(lock) = STORE.get() {
+        if let Ok(mut st) = lock.lock() {
+            st.apply_config(cfg.clone());
+        }
+    }
 }
 
 fn shared_store() -> &'static Mutex<ClipboardStore> {
@@ -349,6 +533,7 @@ pub struct ClipboardTab {
     items: Vec<ClipItem>,
     thumbs: HashMap<u64, Option<Arc<CachedBgImage>>>,
     stats: (usize, usize, usize, usize),
+    history_mode: StorageMode,
     wl_paste_available: bool,
     selected_index: usize,
     scroll_y: f32,
@@ -366,6 +551,7 @@ impl ClipboardTab {
             items: Vec::new(),
             thumbs: HashMap::new(),
             stats: (0, 0, 0, 0),
+            history_mode: StorageMode::RamOnly,
             wl_paste_available: bin_exists("wl-paste"),
             selected_index: 0,
             scroll_y: 0.0,
@@ -383,6 +569,7 @@ impl ClipboardTab {
         if let Ok(st) = shared_store().lock() {
             self.items = st.items().iter().cloned().collect();
             self.stats = st.stats();
+            self.history_mode = st.config().history_storage_mode;
         }
         let alive: HashSet<u64> = self.items.iter().map(|it| it.id).collect();
         self.thumbs.retain(|k, _| alive.contains(k));
@@ -584,6 +771,9 @@ impl TabModule for ClipboardTab {
         self.wl_paste_available = bin_exists("wl-paste");
         self.selected_index = 0;
         self.scroll_y = 0.0;
+        if let Ok(mut st) = shared_store().lock() {
+            st.apply_config(config::get().clipboard);
+        }
         self.sync_from_store();
         self.clamp_selection();
         let thumb_task = self.decode_missing_thumbs_task();
@@ -624,6 +814,13 @@ impl TabModule for ClipboardTab {
             BusEvent::Custom { topic, .. } if topic == "popovers:close" => {
                 self.action_menu_id = None;
                 self.confirm_clear = false;
+            }
+            BusEvent::Custom { topic, .. } if topic == "clipboard:config_changed" => {
+                if let Ok(mut st) = shared_store().lock() {
+                    st.apply_config(config::get().clipboard);
+                }
+                self.sync_from_store();
+                self.clamp_selection();
             }
             _ => {}
         }
@@ -749,8 +946,9 @@ impl TabModule for ClipboardTab {
             line_del_btn(tokens, "Clear", ClipboardMsg::AskClearConfirm).into()
         };
 
+        let mode_badge = format!("CLIPBOARD ({})", self.history_mode.short_label().to_uppercase());
         let header_row = row![
-            section_header(tokens, "CLIPBOARD (RAM)"),
+            section_header(tokens, &mode_badge),
             Space::new().width(Length::Fill),
             clear_btn,
         ]
@@ -826,7 +1024,11 @@ impl TabModule for ClipboardTab {
 
         if no_matches {
             let empty_msg = if self.query.trim().is_empty() {
-                "Clipboard RAM history is empty."
+                match self.history_mode {
+                    StorageMode::RamOnly => "Clipboard RAM history is empty.",
+                    StorageMode::SafeRam => "Clipboard Safe RAM history is empty.",
+                    StorageMode::Debounced | StorageMode::Immediate => "Clipboard history is empty.",
+                }
             } else {
                 "No matching clipboard entries."
             };
@@ -1015,6 +1217,7 @@ pub fn build() -> Box<dyn DynTabModule> {
 }
 
 pub fn register_search(registry: &SearchRegistry) {
+    config::register_clipboard_config_hook(on_clipboard_config_changed);
     registry.register(
         SearchProvider::new(
             "clipboard",
@@ -1557,5 +1760,106 @@ mod tests {
         let _ = TabModule::update(&mut tab, ClipboardMsg::QueryChanged("alpha".to_string()), &mut ctx);
         assert_eq!(tab.selected_index, 0);
         assert_eq!(tab.visible_items().len(), 1);
+    }
+
+    #[test]
+    fn history_safe_ram_and_ssd_modes_persist_and_recover() {
+        let dir = std::env::temp_dir().join(format!("lily-clip-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let pins_ssd = dir.join("pins.json");
+        let pins_ram = dir.join("pins.ram.json");
+        let hist_ssd = dir.join("history.json");
+        let hist_ram = dir.join("history.ram.json");
+
+        let pins_st = ModuleStorage::at_path(pins_ssd.clone(), true)
+            .with_safe_ram_path(pins_ram.clone());
+        let hist_st = ModuleStorage::at_path(hist_ssd.clone(), true)
+            .with_safe_ram_path(hist_ram.clone());
+
+        let cfg = ClipboardConfig {
+            history_storage_mode: StorageMode::SafeRam,
+            pins_storage_mode: StorageMode::SafeRam,
+            ..ClipboardConfig::default()
+        };
+
+        {
+            let mut store = ClipboardStore::with_storages_and_config(pins_st.clone(), hist_st.clone(), cfg.clone());
+            store.push_payload(ClipPayload::Text("session-a".into()));
+            store.push_payload(ClipPayload::Text("session-b".into()));
+            assert!(hist_ram.exists(), "SafeRam history must write to tmpfs path");
+            assert!(!hist_ssd.exists(), "SafeRam history must not touch SSD");
+        }
+
+        // Simulate crash recovery via a fresh store instance.
+        let mut recovered = ClipboardStore::with_storages_and_config(
+            ModuleStorage::at_path(pins_ssd.clone(), true).with_safe_ram_path(pins_ram.clone()),
+            ModuleStorage::at_path(hist_ssd.clone(), true).with_safe_ram_path(hist_ram.clone()),
+            cfg,
+        );
+        assert_eq!(recovered.items().len(), 2);
+
+        // Switching to Debounced SSD migrates history and clears stale SafeRam file.
+        let ssd_cfg = ClipboardConfig {
+            history_storage_mode: StorageMode::Debounced,
+            pins_storage_mode: StorageMode::Debounced,
+            ..ClipboardConfig::default()
+        };
+        assert!(recovered.apply_config(ssd_cfg));
+        assert!(hist_ssd.exists(), "switching to Debounced should migrate history to SSD");
+        assert!(!hist_ram.exists(), "switching away from SafeRam should clear stale tmpfs file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_storage_limits_enforce_caps_and_evict_on_shrink() {
+        let dir = std::env::temp_dir().join(format!("lily-clip-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let pins_st = ModuleStorage::at_path(dir.join("pins.json"), false)
+            .with_safe_ram_path(dir.join("pins.ram.json"));
+        let hist_st = ModuleStorage::at_path(dir.join("history.json"), false)
+            .with_safe_ram_path(dir.join("history.ram.json"));
+
+        let cfg = ClipboardConfig {
+            history_storage_mode: StorageMode::RamOnly,
+            pins_storage_mode: StorageMode::RamOnly,
+            max_text_history: 50,
+            max_text_kb: 64,
+            max_image_history: 4,
+            max_image_mb: 1,
+            max_total_image_mb: 8,
+        };
+        let mut store = ClipboardStore::with_storages_and_config(pins_st, hist_st, cfg.clone());
+
+        // Single text over 64 KB rejected
+        assert_eq!(
+            store.push_payload(ClipPayload::Text("x".repeat(64 * 1024 + 1))),
+            (false, false)
+        );
+        for i in 0..25 {
+            store.push_payload(ClipPayload::Text(format!("t-{}", i)));
+        }
+        assert_eq!(store.items().len(), 25);
+
+        // Shrink text limit to 10 -> immediately evicts oldest 15 unpinned entries
+        let shrunk = ClipboardConfig {
+            max_text_history: 10,
+            max_image_history: 0,
+            ..cfg
+        };
+        assert!(store.apply_config(shrunk));
+        assert_eq!(store.items().len(), 10);
+
+        // With max_image_history == 0, images are rejected
+        assert_eq!(
+            store.push_payload(ClipPayload::ImagePng(fake_png(128, 16, 16, 3))),
+            (false, false)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

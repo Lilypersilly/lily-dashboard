@@ -9,7 +9,7 @@ use iced::{Element, Length, Padding, Size, Subscription, Task};
 
 use super::events::{BusEvent, CoreEvent, EventBus};
 use super::layout::ResolvedRect;
-use super::storage::ModuleStorage;
+use super::storage::{ModuleStorage, StorageMode};
 use crate::shader::{BackdropShader, OverlayShader};
 use crate::style::{FrameStyle, StyleTokens, StyledFrame, WidgetState};
 
@@ -300,6 +300,22 @@ impl<'a> ModuleContext<'a> {
 
     pub fn sensitive_storage(&self, module_id: &str) -> ModuleStorage {
         ModuleStorage::new(module_id, true)
+    }
+
+    pub fn storage_with_mode(&self, module_id: &str, mode: StorageMode) -> ModuleStorage {
+        ModuleStorage::with_mode(module_id, mode, false)
+    }
+
+    pub fn sensitive_storage_with_mode(&self, module_id: &str, mode: StorageMode) -> ModuleStorage {
+        ModuleStorage::with_mode(module_id, mode, true)
+    }
+
+    pub fn safe_ram_storage(&self, module_id: &str) -> ModuleStorage {
+        ModuleStorage::safe_ram(module_id, false)
+    }
+
+    pub fn ram_only_storage(&self, module_id: &str) -> ModuleStorage {
+        ModuleStorage::ram_only(module_id)
     }
 
     pub fn monitor_info(&self) -> &MonitorInfo {
@@ -969,6 +985,22 @@ impl<'a> ShellContext<'a> {
 
     pub fn sensitive_storage(&self, module_id: &str) -> ModuleStorage {
         ModuleStorage::new(module_id, true)
+    }
+
+    pub fn storage_with_mode(&self, module_id: &str, mode: StorageMode) -> ModuleStorage {
+        ModuleStorage::with_mode(module_id, mode, false)
+    }
+
+    pub fn sensitive_storage_with_mode(&self, module_id: &str, mode: StorageMode) -> ModuleStorage {
+        ModuleStorage::with_mode(module_id, mode, true)
+    }
+
+    pub fn safe_ram_storage(&self, module_id: &str) -> ModuleStorage {
+        ModuleStorage::safe_ram(module_id, false)
+    }
+
+    pub fn ram_only_storage(&self, module_id: &str) -> ModuleStorage {
+        ModuleStorage::ram_only(module_id)
     }
 
     pub fn register_search_provider(&self, provider: SearchProvider) {

@@ -41,6 +41,10 @@
 - [x] Documentation consolidation (`lily-iced-spike/README.md`, `lily-iced-spike/GUIDE.txt`, and root `README.md` intro section).
 - [x] Periodic unit test audit (pruned host-dependent & redundant tests while keeping `0 Hz` idle, state-machine, and parser invariants).
 
+## Implemented 2 [x]
+- [x] Selectable `ModuleStorage` Persistence Modes & "Safe RAM" Saving: declarative `StorageMode` (`RamOnly`, `SafeRam`, `Debounced`, `Immediate` SSD) with crash-surviving `tmpfs`-backed `SafeRam` (`$XDG_RUNTIME_DIR/lily-dashboard/safe-ram/` with `/dev/shm/lily-dashboard-<uid>/safe-ram/` fallback, `0700` dir, `0600` sensitive atomic writes, zero SSD writes), `switch_mode` / `load_best` / `save_safe_ram`, `ModuleContext` & `ShellContext` helpers, and ready-made `storage_mode_picker` / `storage_mode_picker_subset` gliding segmented widgets.
+- [x] `Clipboard` Storage Mode Toggles & Configurable Limits (`System -> Settings -> CLIPBOARD`): independent `StorageMode` pickers for history (default `RamOnly`) and pinned items (default `Debounced`), live config sync hook while unmounted, header/empty-state mode labels, and configurable text/image item counts, single-entry byte caps, and total PNG budget with automatic eviction on shrink.
+
 ## Feature Ideas [ ]
 - [ ] Full Display Manager in `System -> Displays` (linked from `Settings`): interactive 2D drag-and-snap monitor positioning canvas, resolution & refresh-rate mode picker (`availableModes`), rotation/transform (`0°/90°/180°/270°`), mirror/disable & VRR toggles, 10–15s "Keep Changes / Auto-Revert" safety timer, and Hyprlua/classic override persistence in `config.json`.
 - [ ] Fix: Per-monitor dashboard placement (currently implemented but broken — ensure `Focused` / `Primary` / pinned output selection reliably places the main dashboard and floating surfaces on the chosen monitor).
@@ -54,6 +58,7 @@
 - [ ] Clipboard Quick Transformations: right-click/shortcut actions in `Clipboard` (strip formatting, JSON pretty-print, base64 encode/decode, open URL, extract plain text) strictly in RAM.
 - [ ] Whole-UI Post-Processing (`post.wgsl`): opt-in offscreen `wgpu` post-processing pass (subtle CRT / bloom / vignette presets).
 - [ ] Module Browser / Health Panel: compact view in `System -> Settings` showing discovered modules, trust hash status (`official` / `trusted` / `untrusted`), lifecycle (`stateless` / `stateful` / `visible_only`), and one-click Kill/Restart or trust reset.
+- [ ] Minimal Animations Toggle: a single reduced-motion / minimal-animations switch in `System -> Settings` that disables or snaps non-essential micro-animations (gliding pills, pulses, crossfades, smooth scroll, marquee) while keeping core usability crisp.
 
 ## Explicitly Avoid (Anti-Patterns)
 - No global 60Hz/144Hz animation ticker subscriptions while idle.

@@ -8,16 +8,17 @@ use std::process::{Command, Stdio};
 
 use crate::chrome::spawn_blocking_task;
 use crate::core::config::{
-    self, AppConfig, HyprInputDevice, HyprMonitorDetail, DEFAULT_SIDEBAR_ITEMS,
+    self, AppConfig, ClipboardConfig, HyprInputDevice, HyprMonitorDetail, DEFAULT_SIDEBAR_ITEMS,
 };
 use crate::core::events::CoreEvent;
 use crate::core::layout::{self, SlotId};
 use crate::core::module::{ModuleContext, ModuleKind};
 use crate::core::sounds;
+use crate::core::storage::StorageMode;
 use crate::style::widgets::{
     accordion_header_btn, fav_item_btn, line_del_btn, plan_fmt_btn, primary_btn, score_badge,
-    search_bar, section_header, segmented_picker_grid, segmented_picker_row, subnote, sys_card,
-    themed_input, themed_scrollable, themed_slider_f64,
+    search_bar, section_header, segmented_picker_grid, segmented_picker_row, storage_mode_picker,
+    subnote, sys_card, themed_input, themed_scrollable, themed_slider_f64,
 };
 use crate::style::StyleTokens;
 use crate::widgets::confirm_pulse;
@@ -220,6 +221,19 @@ pub enum SettingsMsg {
     // Paths
     PathFieldChanged(usize, String),
     SavePaths,
+
+    // Clipboard Storage & Limits
+    SetClipboardHistoryMode(StorageMode),
+    SetClipboardPinsMode(StorageMode),
+    ClipMaxTextHistoryChanged(f64),
+    ClipMaxTextHistoryCommit,
+    SetClipMaxTextKb(usize),
+    ClipMaxImageHistoryChanged(f64),
+    ClipMaxImageHistoryCommit,
+    SetClipMaxImageMb(usize),
+    ClipMaxTotalImageMbChanged(f64),
+    ClipMaxTotalImageMbCommit,
+    ResetClipboardSettings,
 }
 
 pub struct SettingsState {
@@ -268,6 +282,9 @@ pub struct SettingsState {
     wallpaper_custom_cmd: String,
     clock_click_cmd: String,
     path_fields: [String; 6],
+    clip_max_text_history: f64,
+    clip_max_image_history: f64,
+    clip_max_total_image_mb: f64,
 }
 
 impl Default for SettingsState {
@@ -516,6 +533,9 @@ impl SettingsState {
                 cfg.paths.rclone_default_remote.clone(),
                 cfg.paths.source_repo_dir.clone(),
             ],
+            clip_max_text_history: cfg.clipboard.max_text_history as f64,
+            clip_max_image_history: cfg.clipboard.max_image_history as f64,
+            clip_max_total_image_mb: cfg.clipboard.max_total_image_mb as f64,
         };
         st.sync_drafts_from_config(&cfg);
         st
@@ -561,6 +581,9 @@ impl SettingsState {
             cfg.paths.rclone_default_remote.clone(),
             cfg.paths.source_repo_dir.clone(),
         ];
+        self.clip_max_text_history = cfg.clipboard.max_text_history as f64;
+        self.clip_max_image_history = cfg.clipboard.max_image_history as f64;
+        self.clip_max_total_image_mb = cfg.clipboard.max_total_image_mb as f64;
         self.folder_drafts.clear();
         for (idx, item) in cfg.layout.sidebar_items.iter().enumerate() {
             if let Some(fname) = item.strip_prefix("folder:") {
@@ -674,10 +697,12 @@ impl SettingsState {
                 ctx.play_sound("button_click");
                 let fresh = config::reload_from_disk();
                 config::apply_hyprland_settings(&fresh.hyprland);
+                config::notify_clipboard_config_changed(&fresh.clipboard);
                 self.sync_drafts_from_config(&fresh);
                 ctx.events.publish(CoreEvent::LayoutChanged);
                 ctx.events.publish(CoreEvent::StyleReloaded);
                 ctx.events.publish(CoreEvent::ThemeChanged);
+                ctx.events.publish_custom("clipboard:config_changed", "");
                 self.bump_pulse("reload_file");
                 self.status_note = Some("Reloaded config.json & applied Hyprland settings.".to_string());
                 self.trigger_refresh()
@@ -1632,6 +1657,112 @@ impl SettingsState {
                 self.status_note = Some("Saved paths!".to_string());
                 Task::none()
             }
+
+            // Clipboard Storage & Limits
+            SettingsMsg::SetClipboardHistoryMode(mode) => {
+                ctx.play_sound("button_click");
+                let updated = config::update(|c| c.clipboard.history_storage_mode = mode);
+                config::notify_clipboard_config_changed(&updated.clipboard);
+                ctx.events.publish_custom("clipboard:config_changed", "");
+                self.status_note = Some(format!(
+                    "Clipboard history storage set to {}.",
+                    mode.label()
+                ));
+                Task::none()
+            }
+            SettingsMsg::SetClipboardPinsMode(mode) => {
+                ctx.play_sound("button_click");
+                let updated = config::update(|c| c.clipboard.pins_storage_mode = mode);
+                config::notify_clipboard_config_changed(&updated.clipboard);
+                ctx.events.publish_custom("clipboard:config_changed", "");
+                self.status_note = Some(format!(
+                    "Clipboard pins storage set to {}.",
+                    mode.label()
+                ));
+                Task::none()
+            }
+            SettingsMsg::ClipMaxTextHistoryChanged(v) => {
+                self.clip_max_text_history = v.round().clamp(10.0, 1000.0);
+                Task::none()
+            }
+            SettingsMsg::ClipMaxTextHistoryCommit => {
+                let val = self.clip_max_text_history.round().clamp(10.0, 1000.0) as usize;
+                let updated = config::update(|c| c.clipboard.max_text_history = val);
+                config::notify_clipboard_config_changed(&updated.clipboard);
+                ctx.events.publish_custom("clipboard:config_changed", "");
+                self.status_note = Some(format!("Clipboard text limit set to {} items.", val));
+                Task::none()
+            }
+            SettingsMsg::SetClipMaxTextKb(kb) => {
+                ctx.play_sound("button_click");
+                let updated = config::update(|c| c.clipboard.max_text_kb = kb);
+                config::notify_clipboard_config_changed(&updated.clipboard);
+                ctx.events.publish_custom("clipboard:config_changed", "");
+                self.status_note = Some(format!(
+                    "Max clipboard text entry size set to {}.",
+                    if kb >= 1024 {
+                        format!("{} MB", kb / 1024)
+                    } else {
+                        format!("{} KB", kb)
+                    }
+                ));
+                Task::none()
+            }
+            SettingsMsg::ClipMaxImageHistoryChanged(v) => {
+                self.clip_max_image_history = v.round().clamp(0.0, 64.0);
+                Task::none()
+            }
+            SettingsMsg::ClipMaxImageHistoryCommit => {
+                let val = self.clip_max_image_history.round().clamp(0.0, 64.0) as usize;
+                let updated = config::update(|c| c.clipboard.max_image_history = val);
+                config::notify_clipboard_config_changed(&updated.clipboard);
+                ctx.events.publish_custom("clipboard:config_changed", "");
+                self.status_note = Some(if val == 0 {
+                    "Clipboard image history disabled.".to_string()
+                } else {
+                    format!("Clipboard image limit set to {} images.", val)
+                });
+                Task::none()
+            }
+            SettingsMsg::SetClipMaxImageMb(mb) => {
+                ctx.play_sound("button_click");
+                let updated = config::update(|c| c.clipboard.max_image_mb = mb);
+                self.clip_max_total_image_mb = updated.clipboard.max_total_image_mb as f64;
+                config::notify_clipboard_config_changed(&updated.clipboard);
+                ctx.events.publish_custom("clipboard:config_changed", "");
+                self.status_note = Some(format!("Max clipboard PNG size set to {} MB.", mb));
+                Task::none()
+            }
+            SettingsMsg::ClipMaxTotalImageMbChanged(v) => {
+                let min_mb = config::get().clipboard.max_image_mb.max(8) as f64;
+                self.clip_max_total_image_mb = v.round().clamp(min_mb, 256.0);
+                Task::none()
+            }
+            SettingsMsg::ClipMaxTotalImageMbCommit => {
+                let val = self.clip_max_total_image_mb.round().clamp(8.0, 256.0) as usize;
+                let updated = config::update(|c| c.clipboard.max_total_image_mb = val);
+                self.clip_max_total_image_mb = updated.clipboard.max_total_image_mb as f64;
+                config::notify_clipboard_config_changed(&updated.clipboard);
+                ctx.events.publish_custom("clipboard:config_changed", "");
+                self.status_note = Some(format!(
+                    "Clipboard total image budget set to {} MB.",
+                    updated.clipboard.max_total_image_mb
+                ));
+                Task::none()
+            }
+            SettingsMsg::ResetClipboardSettings => {
+                ctx.play_sound("button_click");
+                let defaults = ClipboardConfig::default();
+                let updated = config::update(|c| c.clipboard = defaults.clone());
+                self.clip_max_text_history = updated.clipboard.max_text_history as f64;
+                self.clip_max_image_history = updated.clipboard.max_image_history as f64;
+                self.clip_max_total_image_mb = updated.clipboard.max_total_image_mb as f64;
+                config::notify_clipboard_config_changed(&updated.clipboard);
+                ctx.events.publish_custom("clipboard:config_changed", "");
+                self.bump_pulse("reset_clipboard");
+                self.status_note = Some("Reset clipboard storage settings to defaults.".to_string());
+                Task::none()
+            }
         }
     }
 
@@ -1844,7 +1975,24 @@ impl SettingsState {
             || self.view_apps_section(tokens, &cfg),
         );
 
-        // 9. KEYBINDS & VIM
+        // 9. CLIPBOARD
+        let clip_sum = format!(
+            "{} · {} txt · {} img",
+            cfg.clipboard.history_storage_mode.short_label(),
+            cfg.clipboard.max_text_history,
+            cfg.clipboard.max_image_history
+        );
+        col = self.push_collapsible(
+            col,
+            tokens,
+            "clipboard",
+            "CLIPBOARD",
+            &clip_sum,
+            "clipboard history pins storage ram safe ram debounce ssd limits images text memory cap",
+            || self.view_clipboard_section(tokens, &cfg),
+        );
+
+        // 10. KEYBINDS & VIM
         let kbd_sum = if cfg.bindings.vim.enabled {
             "Vim ON"
         } else {
@@ -3376,6 +3524,165 @@ impl SettingsState {
         sys_card(tokens, col).into()
     }
 
+    fn view_clipboard_section<'a>(
+        &'a self,
+        tokens: &'a StyleTokens,
+        cfg: &AppConfig,
+    ) -> Element<'a, SettingsMsg> {
+        let clip = &cfg.clipboard;
+        let text_kb_items = [
+            (256usize, "256 KB"),
+            (512, "512 KB"),
+            (1024, "1 MB"),
+            (2048, "2 MB"),
+            (4096, "4 MB"),
+        ]
+        .into_iter()
+        .map(|(kb, lbl)| {
+            (
+                lbl.to_string(),
+                clip.max_text_kb == kb,
+                SettingsMsg::SetClipMaxTextKb(kb),
+            )
+        })
+        .collect();
+
+        let img_mb_items = [
+            (2usize, "2 MB"),
+            (5, "5 MB"),
+            (10, "10 MB"),
+            (20, "20 MB"),
+            (32, "32 MB"),
+        ]
+        .into_iter()
+        .map(|(mb, lbl)| {
+            (
+                lbl.to_string(),
+                clip.max_image_mb == mb,
+                SettingsMsg::SetClipMaxImageMb(mb),
+            )
+        })
+        .collect();
+
+        let img_count_label = if self.clip_max_image_history.round() as usize == 0 {
+            "Off".to_string()
+        } else {
+            format!("{} imgs", self.clip_max_image_history.round() as usize)
+        };
+
+        let modes_card = sys_card(
+            tokens,
+            column![
+                section_header(tokens, "STORAGE MODES"),
+                subnote(tokens, "History Storage"),
+                storage_mode_picker(
+                    tokens,
+                    clip.history_storage_mode,
+                    SettingsMsg::SetClipboardHistoryMode,
+                ),
+                subnote(tokens, clip.history_storage_mode.description()),
+                Space::new().height(4),
+                subnote(tokens, "Pinned Items Storage"),
+                storage_mode_picker(
+                    tokens,
+                    clip.pins_storage_mode,
+                    SettingsMsg::SetClipboardPinsMode,
+                ),
+                subnote(tokens, clip.pins_storage_mode.description()),
+            ]
+            .spacing(6),
+        );
+
+        let min_budget_mb = clip.max_image_mb.max(8) as f64;
+        let limits_card = sys_card(
+            tokens,
+            column![
+                section_header(tokens, "STORAGE LIMITS"),
+                row![
+                    text("Text History Limit")
+                        .size(tokens.fs(12.0))
+                        .color(tokens.fg_main())
+                        .width(Length::Fill),
+                    score_badge(
+                        tokens,
+                        format!("{} items", self.clip_max_text_history.round() as usize),
+                    ),
+                ]
+                .align_y(Alignment::Center),
+                themed_slider_f64(
+                    tokens,
+                    10.0..=1000.0,
+                    self.clip_max_text_history.clamp(10.0, 1000.0),
+                    SettingsMsg::ClipMaxTextHistoryChanged,
+                )
+                .step(10.0)
+                .on_release(SettingsMsg::ClipMaxTextHistoryCommit)
+                .width(Length::Fill),
+                subnote(tokens, "Max Single Text Entry"),
+                segmented_picker_row(tokens, text_kb_items, 10.5, 4.0, true),
+                Space::new().height(4),
+                row![
+                    text("Image History Limit")
+                        .size(tokens.fs(12.0))
+                        .color(tokens.fg_main())
+                        .width(Length::Fill),
+                    score_badge(tokens, img_count_label),
+                ]
+                .align_y(Alignment::Center),
+                themed_slider_f64(
+                    tokens,
+                    0.0..=64.0,
+                    self.clip_max_image_history.clamp(0.0, 64.0),
+                    SettingsMsg::ClipMaxImageHistoryChanged,
+                )
+                .step(1.0)
+                .on_release(SettingsMsg::ClipMaxImageHistoryCommit)
+                .width(Length::Fill),
+                subnote(tokens, "Max Single PNG Image"),
+                segmented_picker_row(tokens, img_mb_items, 10.5, 4.0, true),
+                Space::new().height(4),
+                row![
+                    text("Total Image Budget")
+                        .size(tokens.fs(12.0))
+                        .color(tokens.fg_main())
+                        .width(Length::Fill),
+                    score_badge(
+                        tokens,
+                        format!("{} MB", self.clip_max_total_image_mb.round() as usize),
+                    ),
+                ]
+                .align_y(Alignment::Center),
+                themed_slider_f64(
+                    tokens,
+                    min_budget_mb..=256.0,
+                    self.clip_max_total_image_mb.clamp(min_budget_mb, 256.0),
+                    SettingsMsg::ClipMaxTotalImageMbChanged,
+                )
+                .step(8.0)
+                .on_release(SettingsMsg::ClipMaxTotalImageMbCommit)
+                .width(Length::Fill),
+                Space::new().height(4),
+                confirm_pulse(
+                    plan_fmt_btn(
+                        tokens,
+                        text("Reset Clipboard Defaults").size(tokens.fs(11.0)),
+                        false,
+                        SettingsMsg::ResetClipboardSettings,
+                    )
+                    .width(Length::Fill),
+                    self.pulse_gen("reset_clipboard"),
+                    tokens.accent(1.0),
+                ),
+            ]
+            .spacing(6),
+        );
+
+        column![modes_card, limits_card]
+            .spacing(8)
+            .width(Length::Fill)
+            .into()
+    }
+
     fn view_paths_section<'a>(&'a self, tokens: &'a StyleTokens) -> Element<'a, SettingsMsg> {
         let defs: [(&str, &str); 6] = [
             ("Wallpapers Directory", "~/Pictures/Wallpapers"),
@@ -3562,6 +3869,18 @@ mod tests {
     fn settings_filter_matches_case_insensitively() {
         assert!(section_matches_filter("", "font", "UI FONT", "scale"));
         assert!(section_matches_filter("BLUR", "hyprland", "HYPRLAND", "blur size"));
+        assert!(section_matches_filter(
+            "safe ram",
+            "clipboard",
+            "CLIPBOARD",
+            "clipboard history pins storage ram safe ram debounce ssd limits images text memory cap"
+        ));
+        assert!(section_matches_filter(
+            "clipboard",
+            "clipboard",
+            "CLIPBOARD",
+            "clipboard history pins storage ram safe ram debounce ssd limits images text memory cap"
+        ));
         assert!(!section_matches_filter("bluetooth", "font", "UI FONT", "scale"));
     }
 }

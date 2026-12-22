@@ -57,7 +57,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "clipboard.rs",
-        "6643bd490e3a0c8ebd5b150388a6a58e5ecfb30341b6007e0e348975b4ebd35a",
+        "f1610b5395afb53d4dfd83a8a90975e2625608d9c896b71e10aa07dc64a94069",
     ),
     (
         "drive.rs",
@@ -101,7 +101,7 @@ pub const OFFICIAL_MODULE_HASHES: &[(&str, &str)] = &[
     ),
     (
         "system/mod.rs",
-        "f5eebc929050d0c7126580e3946883e492c248ccaaaadc31af2a57b88e96c901",
+        "d5bba0d36533a1f5ea25f9f193caf35b5558e90b34c0c2fc7caec4b2509d6373",
     ),
     (
         "tasks.rs",
